@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DIRT lab results version 1",
+  "type": "object",
+  "required": [
+    "schema_version", "run_id", "source", "host", "cache", "backend_versions",
+    "backend_settings", "repetitions", "errors", "unsupported", "measurements"
+  ],
+  "properties": {
+    "schema_version": {"const": 1},
+    "run_id": {"type": "string", "pattern": "^run-"},
+    "source": {
+      "type": "object",
+      "required": ["git_head", "dirty_experiment_tree", "harness_sha256"],
+      "properties": {
+        "git_head": {"type": "string", "pattern": "^[a-f0-9]{40,64}$"},
+        "dirty_experiment_tree": {"type": "boolean"},
+        "harness_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"}
+      }
+    },
+    "host": {"type": "object"},
+    "cache": {"type": "string"},
+    "backend_versions": {"type": "object", "required": ["git", "restic"]},
+    "backend_settings": {"type": "object", "required": ["git", "restic"]},
+    "repetitions": {"type": "integer", "minimum": 1, "maximum": 5},
+    "errors": {"type": "array", "items": {"type": "object"}},
+    "unsupported": {"type": "array", "items": {"type": "string"}},
+    "measurements": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "run_id", "experiment", "workload", "backend", "repetition", "phase", "seed",
+          "dataset_file_bytes", "regular_file_count", "mutation", "modified_bytes",
+          "wall_s", "user_s", "system_s", "peak_rss_kib", "repo_apparent_bytes",
+          "repo_allocated_bytes", "apparent_growth_bytes", "allocated_growth_bytes",
+          "workload_compressible", "tree_equivalent", "payload_equivalent", "metadata_equivalent"
+        ],
+        "properties": {
+          "backend": {"enum": ["git", "restic"]},
+          "experiment": {"enum": ["E01", "E02", "E03"]},
+          "wall_s": {"type": "number", "minimum": 0},
+          "user_s": {"type": "number", "minimum": 0},
+          "system_s": {"type": "number", "minimum": 0},
+          "peak_rss_kib": {"type": "integer", "minimum": 0},
+          "repo_apparent_bytes": {"type": "integer", "minimum": 0},
+          "repo_allocated_bytes": {"type": "integer", "minimum": 0},
+          "apparent_growth_bytes": {"type": "integer"},
+          "allocated_growth_bytes": {"type": "integer"},
+          "tree_equivalent": {"type": ["boolean", "null"]},
+          "payload_equivalent": {"type": ["boolean", "null"]},
+          "metadata_equivalent": {"type": ["boolean", "null"]}
+        }
+      }
+    }
+  }
+}
