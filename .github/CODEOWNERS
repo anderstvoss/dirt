@@ -1,0 +1,15 @@
+* @anderstvoss
+
+/.github/                @anderstvoss
+/.pre-commit-config.yaml @anderstvoss
+/SECURITY.md             @anderstvoss
+/Cargo.toml              @anderstvoss
+/Cargo.lock              @anderstvoss
+/deny.toml               @anderstvoss
+/.gitignore              @anderstvoss
+/LICENSE                 @anderstvoss
+/crates/**/Cargo.toml      @anderstvoss
+/scripts/                @anderstvoss
+/.githooks/              @anderstvoss
+/ruff.toml               @anderstvoss
+/rust-toolchain.toml     @anderstvoss

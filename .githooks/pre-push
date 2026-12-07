@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Hook-local Git variables otherwise override -C in cache/fixture repositories.
+# Keep the current working directory, but let each nested Git command discover
+# its own repository. This is also required for linked worktrees.
+while IFS= read -r git_local_variable; do
+  unset "$git_local_variable"
+done < <(git rev-parse --local-env-vars)
+
+echo "Running pre-push safety checks..."
+
+scripts/deep-scan.sh
+
+# Run pre-commit pre-push-stage hooks (cargo-deny, cargo-audit, etc.).
+# Stdin is preserved by exec so pre-commit receives git's ref info.
+if ! command -v pre-commit >/dev/null 2>&1; then
+  echo 'ERROR: `pre-commit` not found; cannot run pre-push-stage hooks. Install via pipx or pip.' >&2
+  exit 1
+fi
+
+exec pre-commit hook-impl \
+  --config=.pre-commit-config.yaml \
+  --hook-type=pre-push \
+  --hook-dir "$(cd "$(dirname "$0")" && pwd)" \
+  -- "$@"
