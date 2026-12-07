@@ -17,12 +17,12 @@ private `main`. The reference repositories were inspected read-only.
 | Python and workflow checks | Disclosure guard and manifest/mutation unit tests passed. Ruff and Actionlint passed. |
 | SBOM | Generated a per-crate CycloneDX document locally. Hosted artifact upload remains untested. |
 | Recovered planning | Reviewed summaries and evidence for public use. Raw transcripts, private URLs and raw experiment receipts are excluded from tracked docs. |
-| Issue disclosures | Removed a private template URL from the current tracking issue. The original issue revision remains visible to authorized readers pending edit-history removal and verification. This blocks changing visibility. |
+| Issue disclosures | Removed the private template URL from the current tracking issue. The owner deleted the older revision in GitHub. GitHub's API confirmed the deletion and returned no template reference in the current issue body or remaining edit diffs. |
 | Hosted CI and server controls | Core hosted workflows were skipped by the private-repository gates. No equivalent hosted result is claimed for CodeQL, dependency review, Scorecard, native desktop jobs or protections. |
 
 ## Public activation sequence
 
-After issue history is clean and the publication gate is rerun, independently
+Keep DIRT private pending public activation. Before changing visibility, independently
 review the checked-out tree, reachable history, remote mirror, issue and PR
 content. Verify the selected visibility only for DIRT. Run the public workflows
 on the resulting default branch and a small validation PR. Record actual job
