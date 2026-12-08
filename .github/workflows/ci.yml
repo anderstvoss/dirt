@@ -19,7 +19,11 @@ env:
 jobs:
   rust-lint:
     name: Rust lint
-    # Private repositories use the local hooks for these checks.
+    # All remote-CI jobs are gated on the repo being public.
+    # While private, rely on the local pre-commit / pre-push hooks for
+    # the same gates (cargo fmt, clippy, check, test, deny, audit,
+    # gitleaks). Skipping at job level costs zero runner time and the
+    # jobs auto-activate the moment the repo flips to public.
     if: ${{ !github.event.repository.private }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -65,8 +69,7 @@ jobs:
 
   rust-test:
     name: Rust build and test (${{ matrix.os }})
-    # Write-access manual runs validate the desktop matrix before publication.
-    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
+    if: ${{ !github.event.repository.private }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
