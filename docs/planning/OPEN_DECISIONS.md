@@ -1,20 +1,28 @@
-# Open decisions
+# Decision register
 
-| Decision | Status and alternatives | Evidence or resolution gate |
+Owner directions are recorded in [architecture](../../ARCHITECTURE.md). Status distinguishes accepted direction, provisional implementation, open experiment question and deferred feature. Issue numbers refer to the DIRT repository.
+
+| Decision | Current status | Resolution gate |
 | --- | --- | --- |
-| Capture identity | Open. Offline-generated UUID, canonical manifest hash, or distinct IDs with content digests. | Test replay, same-ID mismatches, equivalent content and conversion. |
-| Dataset identity and discovery | Open. Generated ID with explicit join versus provider-mediated discovery. | Prove offline creation and authorized subscription. |
-| Canonical manifest | Open. Choose versioned encoding, path rules, metadata and deterministic ordering. | E01, E06, E12 and byte-identical serialization fixtures. |
-| Named references | Open. Defer writable named refs, retain concurrent values, or define explicit reconciliation. | E08 conflict tests. No wall-clock winner assumption. |
-| Metadata persistence and transactions | Open. Repository-backed records plus rebuildable index and journal versus other durable local storage. | E10 and interruption/recovery in E11. |
-| Live capture consistency | Open. Quiescence, filesystem snapshots, or explicit best-effort capture with change detection. | E11 proves detection and recovery under concurrent modifications. |
-| Filesystem fidelity | Open. Exact and portable profiles, explicit rejection and optional authorized loss. | E01 exposes mode, sparse and overlay gaps. Use E06/E12 before production adapters. |
-| Peer authorization and membership | Open. Define join, revocation, metadata visibility and deletion authority. | Authorization tests before transport and remote deletion. |
-| Provider roles and trust | Open. Active peer, passive store or broker with explicit boundaries. | E07/E08/E10 plus threat and recovery review. |
-| Retention and last copy | Open. Pins, protected heads, leases, online acknowledgments or policy-specific guarantees. | E09; partitions prevent treating uncertain inventory as global proof. |
-| Tombstone compaction and recovery | Open. Retain by default pending safe membership or acknowledgment model. | E09/E11 including retired and offline peers. |
-| Daemon IPC and ownership | Open. Choose transport, caller identity and single writer coordination. | Stabilize local runtime actions and durable scheduling requirements. |
-| Backend adapter and capture actions | Open. Define capability checks, import/export, idempotence, staged publication and errors. | E01/E06/E11. |
-| Canonical executable | Open. `dirtcli`, `dirt-cli`, `dirtutil`, `dirt-util`. | Ownership and collision checks across native platforms; conditional `drt`. |
-| Public API | Open. Stabilize vocabulary and action contracts before freezing Rust, CLI or IPC interfaces. | Model and adapter conformance. |
-| Project license | Selected. AGPL-3.0-only. | Confirmed by the owner and verified with Cargo Deny. |
+| Dataset/capture identity | Provisional generated UUIDs; state/content digests separate; persistent repo/instance/workspace IDs. | #14; validate replay, distinct equal states, missing parents, aliases and catalog rebuild. |
+| Graph | Accepted immutable DAG, arbitrary parent vector, independent roots, ordinary checkout-base parent; pending node not capture. | Pure Rust model; reject cycles/conflicting IDs. |
+| Logical state and encoding | Accepted actual filesystem state, not a storage-shaped package. Open canonical encoding/hash/domain separation and supplemental metadata. | #13/#14/#16; deterministic round trips, SHA-256/BLAKE3 measurement. |
+| Repository representation | Open Git independent refs/root commits vs layouts, Restic combined vs paired snapshots; capture independence and native catalog recovery required. | #16, E01/E06/E07/E10/E11. |
+| Placement | Accepted configurable per-capture many-to-many; pending inherits predecessor desired placement; actual availability separate. | #8/#16; detail root defaults, multi-target success and policy with agent. |
+| Local staging | Accepted local workspace init/attach preference, capability-aware destination plan and override; provenance not portable config. | #15/#16; compare live, linked, copy, CoW, snapshot and object staging. |
+| Source consistency | Open provider capabilities, acquisition guarantees, hooks and validation; reject detected incomplete/inconsistent required state. | #15/E11; open/locked/changing files, multi-file consistency and failure. |
+| Filesystem fidelity | Matching supported source materialization profiles for 1.0; exact bytes, define supported metadata subset; no silent loss. | #13/E01/E12; seven initial profiles and five OS/architecture targets. |
+| Persistence and transactions | Open journal, staging, publication and rebuildable index contract. | #15/E11; interruption, restart, safe release/restore. |
+| Backend interface | Open capability checks, stream/stable-path acquisition, encode/decode, verify, import, errors. | #16/#15; conformance before public API freeze. |
+| Storage forecasting | Required direction; measurement method/accuracy open. | #8; actual vs forecast peak/final, transfer, reclaimable, unknowns. |
+| Local removal | Baseline safe explicit removal, recoverability preview/protection; no global deletion. | #15/#8; last-copy safeguards and local failure tests. |
+| Peer discovery/auth/communication | Deferred to distributed phase; no authoritative host. | #8; explicit scope, authorization, replay and reachability design. |
+| Distributed reconciliation | Deferred to distributed phase; tree-only before transfer; owner-attributed inventory, reversible lost state, monitor-only placement. | #8/#11/E08/E10; formal solver and queue equivalence later. |
+| Named references, tags, config/CLI/API, daemon IPC | Resolve incrementally with agent; replacement tags/automation later. | #10, native contract and security review. Canonical CLI shortlist dirtcli, dirt-cli, dirtutil, dirt-util; conditional drt alias. |
+| Distributed lifecycle | Post-1.0 research; delete-wins/tombstone proposals not baseline. | #9; no terminal purge in 1.0. |
+| Cross-filesystem translation and cross-backend conversion | Exploratory/follow-up; same-backend compatible replication for 1.0. | #13/#16/E06; preserve state and IDs, no hypothetical metadata inheritance. |
+| Temporal manipulation and merging | Post-1.0 after GUI; supersession is future tagging, not a dedicated edge. | #7. |
+| IPFS and intelligent defaults | Future benchmark/profile research, not release gates. | #12/#17. |
+| License | Selected AGPL-3.0-only. | Existing license and Cargo Deny. |
+
+See [recovered requirements](ORIGINAL_REQUIREMENTS.md) for earlier proposals, including superseded directions. No final wire protocol, storage schema, hash algorithm, public command/API or full filesystem fidelity guarantee is implied by this register.
