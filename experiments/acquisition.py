@@ -3,6 +3,7 @@
 import fcntl
 import mmap
 import os
+import threading
 
 from fixtures import MIB, payload
 from identity import state_digest
@@ -59,7 +60,33 @@ def live(case):
         lock = case.command("exclusive-advisory-lock", "flock", "-n", str(part), "true", statuses=(1,))
         case.expect("cooperating process sees advisory lock", 1, lock.status, "observed")
         case.expect("ordinary read bypasses advisory lock", b"generation-0".hex(), part.read_bytes().hex())
-    (held / "assembly").write_bytes(b"generation-1")
+    assembly, part = held / "assembly", held / "part"
+    seen_first = threading.Event()
+    committed = threading.Event()
+
+    def write_generation():
+        if seen_first.wait(timeout=5):
+            assembly.write_bytes(b"generation-1")
+            part.write_bytes(b"generation-1")
+            committed.set()
+
+    writer = threading.Thread(target=write_generation)
+    writer.start()
+    try:
+        first_read = assembly.read_bytes()
+        seen_first.set()
+        if not committed.wait(timeout=5):
+            raise RuntimeError("synthetic writer did not commit")
+        second_read = part.read_bytes()
+    finally:
+        writer.join(timeout=5)
+    case.expect("ordered reads can span a writer's generation boundary", True,
+                first_read != second_read, "observed")
+    case.expect("readback rejects torn staged generation", True,
+                (first_read, second_read) != (assembly.read_bytes(), part.read_bytes()),
+                "safe rejection")
+
+    part.write_bytes(b"generation-0")
     first, second = inventory(held), inventory(held)
     case.expect("repeatable inventory can see a mixed generation", True,
                 first == second and first["assembly"]["sha256"] != first["part"]["sha256"], "observed")

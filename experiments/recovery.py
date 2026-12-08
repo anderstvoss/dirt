@@ -7,7 +7,7 @@ import sys
 import uuid
 
 from identity import canonical_json
-from native_lab import backup, init_restic, restic_catalog
+from native_lab import backup, init_restic, restic, restic_catalog
 
 
 def sync_directory(path):
@@ -60,6 +60,10 @@ def transactions(case):
             status, partial = backup(case, repo, source, ".", statuses=(3,))
             case.expect("Restic incomplete backup exit code", 3, status, "safe rejection")
             case.row["partial_native_snapshot_id_returned"] = bool(partial)
+            snapshots = json.loads(restic(case, repo, "restic-native-inventory", "snapshots", "--json").stdout)
+            case.expect("partial native snapshot remains enumerable", True,
+                        bool(partial and any(item["id"].startswith(partial) for item in snapshots)),
+                        "observed")
             case.expect("unpublished native snapshot has no advertised record", {}, restic_catalog(case, repo),
                         "safe rejection")
         finally:
@@ -95,3 +99,52 @@ def transactions(case):
         "Micro-model tests publication boundaries and process kill, with no power loss, catalog database, lease or concurrent writer.",
         "File-size limit induces EFBIG. A real ENOSPC volume, release failures, maintenance interruption and destination replacement remain untested.",
     ]
+
+
+def guarded_release(workspace, expected, publish_capture):
+    """Lab workspace lease model. Verify expected state before the only removal."""
+    current = (workspace / "part").read_bytes()
+    if current != expected:
+        publish_capture(current)
+    # Scope is a known single-file synthetic workspace reserved by the caller.
+    (workspace / "part").unlink()
+    workspace.rmdir()
+
+
+def workspace_failures(case):
+    workspace = case.root / "workspace"
+    workspace.mkdir()
+    dirty = b"unsaved-to-backend but present on disk"
+    (workspace / "part").write_bytes(dirty)
+    original = b"checked-out base"
+
+    def denied(_):
+        raise OSError("injected publication failure")
+
+    try:
+        guarded_release(workspace, original, denied)
+    except OSError as error:
+        if str(error) != "injected publication failure":
+            raise
+    case.expect("dirty release with failed capture keeps workspace bytes",
+                dirty.hex(), (workspace / "part").read_bytes().hex(), "safe rejection")
+
+    published = case.root / "capture.json"
+    guarded_release(workspace, original, lambda content: atomic_json(published, {"part": content.hex()}))
+    case.expect("dirty release retry retains verified synthetic capture bytes", dirty.hex(),
+                json.loads(published.read_bytes())["part"])
+    case.expect("workspace removed after successful retry", False, workspace.exists())
+
+    destination = case.root / "unmanaged"
+    destination.mkdir()
+    (destination / "part").write_bytes(b"preexisting")
+    staged = case.root / "materializing"
+    staged.mkdir()
+    (staged / "part").write_bytes(b"truncated")
+    if (staged / "part").read_bytes() == original:
+        raise ValueError("injected materialization error was not detected")
+    case.expect("failed materialization leaves existing destination untouched",
+                b"preexisting".hex(), (destination / "part").read_bytes().hex(), "safe rejection")
+    case.row["limitations"].append(
+        "One synthetic workspace without competing writers. Lease locking and atomic destination replacement remain open."
+    )

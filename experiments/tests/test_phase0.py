@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from identity import state_digest
 from manifest import inventory
+from recovery import guarded_release
 from run import measure
 
 
@@ -58,3 +59,19 @@ class CommandMeasurement(unittest.TestCase):
                 sys.executable, "-c", "import os, signal; os.kill(os.getpid(), signal.SIGKILL)",
             ], statuses=(128 + signal.SIGKILL,))
             self.assertEqual(job.status, 128 + signal.SIGKILL)
+
+
+class WorkspaceRelease(unittest.TestCase):
+    def test_failed_dirty_capture_preserves_workspace(self):
+        with tempfile.TemporaryDirectory() as temp:
+            workspace = Path(temp) / "workspace"
+            workspace.mkdir()
+            part = workspace / "part"
+            part.write_bytes(b"dirty")
+
+            def failed_capture(_):
+                raise OSError("injected failure")
+
+            with self.assertRaisesRegex(OSError, "injected failure"):
+                guarded_release(workspace, b"base", failed_capture)
+            self.assertEqual(part.read_bytes(), b"dirty")

@@ -3,7 +3,7 @@
 import subprocess
 
 from acquisition import filesystem, live, staging
-from recovery import transactions
+from recovery import transactions, workspace_failures
 from fixtures import MIB
 from identity import checksums
 from mutations import mutate_snapshot
@@ -64,6 +64,7 @@ CASES = {
     "live": ("E11", "Deterministic two-file generations and source mutation checkpoints", live),
     "staging": ("E11", "16 MiB linked, hardlinked, full copy and reflink staging", staging),
     "transactions": ("E11", "Synthetic journal, incomplete native backup, process kill and size cap", transactions),
+    "workspace-failures": ("E11", "Single-file dirty release and staged materialization", workspace_failures),
     "filesystem": ("E12", "Linux filename and normalization probes", filesystem),
     "mutations": ("E04", "8 MiB random and repeated inputs, insert/append/truncate/rename", mutate_snapshot),
     "checksums": ("E01", "Single streaming pass over 16 MiB of seeded random bytes", checksums),
