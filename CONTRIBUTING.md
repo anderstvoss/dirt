@@ -1,4 +1,4 @@
-# Contributing to DIRT
+# Contributing to dirt
 
 Use one focused change per pull request after the bootstrap. Include the
 verification performed, backend limitations and test evidence. Use synthetic

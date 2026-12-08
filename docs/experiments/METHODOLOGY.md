@@ -42,9 +42,41 @@ disabled during captures and an explicit GC follows; Restic runs a repository
 check after capture and restore, with no prune. Compression, deduplication,
 encryption and packing effects are not isolated by this smoke profile.
 
-Runs use ordinary OS cache conditions. Restic's own cache is off. Git always
-runs before Restic in a case. A substantive benchmark needs five or more
+Runs use ordinary OS cache conditions. Restic's own cache is off. In the historical bootstrap run, Git always
+ran before Restic in a case. A substantive benchmark needs five or more
 repetitions, controlled or balanced order, comparable maintenance states and
 a specified cache protocol. Each run produces JSON and CSV, per-case fixture
 metadata and restore comparisons. Keep those raw files local. The results
 schema is [version 1](../../experiments/schemas/results-v1.json).
+
+## Phase 0 extension
+
+The original `all` selector still runs E01–E03 and emits v1 JSON and CSV.
+The runner now alternates Git and Restic order by workload and repetition.
+Use the separate selector for [v2 JSON](../../experiments/schemas/results-v2.json)
+and per-case native artifacts.
+
+```sh
+python3 experiments/run.py --lab-root "$HOME/dirt-lab/phase0" --experiment phase0 --repetitions 5
+python3 experiments/run.py --lab-root "$HOME/dirt-lab/phase0" --experiment phase0 --case transactions
+python3 experiments/run.py --help
+```
+
+The extension also uses `b3sum`, `sha256sum`, `findmnt`, `flock`,
+`prlimit`, and GNU file utilities. On Debian use `b3sum util-linux coreutils`
+in addition to the earlier packages. The environment probe reports `findmnt`
+filesystem type and options separately from the legacy GNU `stat -f` label
+(which groups ext2/3/4). Use an unprivileged account to exercise read denial.
+Native commands run with a private HOME and a 120-second timeout. Phase 0
+layout and failure commands that modify a repository receive only paths
+created by that case inside the run. Native artifacts and generated Restic
+access files stay in the run directory.
+
+Schema v2 stores named subcases, workload summaries, command measurements,
+statuses, expected and observed classifications, and limitations. Restore
+comparisons include per-entry differences when relevant. Native command
+timings include process startup and exclude independent readback unless
+readback is the named command. Storage deltas compare allocated blocks before
+and after a phase. They cannot resolve peak allocation or physical sharing
+between link names. Start with a dedicated empty root, run suites
+sequentially, and retain the results and the recorded source commit together.

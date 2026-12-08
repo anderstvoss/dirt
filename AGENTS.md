@@ -1,4 +1,9 @@
-# Working on DIRT
+# Working on dirt
+
+- Use `dirt` as the project name in prose and branding; `Dirt` is acceptable
+  at sentence starts and in title-case headings. The expansion remains
+  DIrectory Revision Tree. Preserve case-sensitive identifiers, paths,
+  environment variables and verbatim historical references.
 
 - Keep changes small and independently reviewable. Use branches and pull
   requests after the bootstrap. Merge only with owner authorization.

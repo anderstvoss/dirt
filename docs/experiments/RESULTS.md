@@ -25,7 +25,7 @@ deleted file and unrelated preexisting file on both backends. Restic's explicit
 `--delete` removed all three extras in the disposable overlay. The sparse
 allocation difference persisted. Results establish neither foreign ownership
 restoration nor exact hole boundaries. Git will need a supplemental metadata
-strategy for stronger fidelity. DIRT should stage and compare a restoration
+strategy for stronger fidelity. Dirt should stage and compare a restoration
 before making it available as an exact workspace.
 
 ## E02 and E03 · Capturing a 4 KiB change
@@ -49,6 +49,9 @@ layout can change incremental behavior, so chunk-boundary evidence belongs in
 E04. Neither timing nor growth establishes a backend crossover. OS caching was
 uncontrolled, order was fixed and there were fewer than five repetitions.
 See [methodology](METHODOLOGY.md) for the exact run command and measurement scope.
+
+See the [Phase 0 report](PHASE0.md) for the baseline reproduction, extended
+lab results and native-host follow-up.
 
 ## Prior planning evidence
 

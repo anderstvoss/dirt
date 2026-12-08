@@ -7,7 +7,7 @@
 
 The image is a static reconstruction of an earlier conversation mockup. It is
 not a screenshot of implemented software, and no control in it works. It
-predates the DIRT name, so it shows the earlier working name WorkspaceState
+predates the dirt name, so it shows the earlier working name WorkspaceState
 and the earlier term checkpoint for a capture.
 
 It illustrates the intended late-stage surface:
