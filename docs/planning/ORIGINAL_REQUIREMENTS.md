@@ -1,5 +1,7 @@
 # Recovered requirements
 
+> Historical source record. For current requirements use [architecture](../../ARCHITECTURE.md), [decision register](OPEN_DECISIONS.md) and [roadmap](ROADMAP.md). Earlier delete-wins/tombstone, conversion milestone, provider-centric and retention proposals below are not baseline requirements; later owner decisions defer them or revise their scope. Preserve this document as historical evidence.
+
 ## Owner directions
 
 - Build a standalone, desktop-first Rust utility. Target Linux and Windows
