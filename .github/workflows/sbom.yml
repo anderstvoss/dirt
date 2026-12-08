@@ -15,8 +15,8 @@ concurrency:
 jobs:
   generate:
     name: Generate CycloneDX SBOM
-    # Visibility-gated like the rest of the remote-CI surface.
-    if: ${{ !github.event.repository.private }}
+    # Write-access manual runs validate the artifact before publication.
+    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

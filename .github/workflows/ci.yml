@@ -19,11 +19,7 @@ env:
 jobs:
   rust-lint:
     name: Rust lint
-    # All remote-CI jobs are gated on the repo being public.
-    # While private, rely on the local pre-commit / pre-push hooks for
-    # the same gates (cargo fmt, clippy, check, test, deny, audit,
-    # gitleaks). Skipping at job level costs zero runner time and the
-    # jobs auto-activate the moment the repo flips to public.
+    # Private repositories use the local hooks for these checks.
     if: ${{ !github.event.repository.private }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -69,13 +65,24 @@ jobs:
 
   rust-test:
     name: Rust build and test (${{ matrix.os }})
-    if: ${{ !github.event.repository.private }}
+    # Write-access manual runs validate the desktop matrix before publication.
+    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-2025, windows-11-arm]
+        include:
+          - os: ubuntu-24.04
+            rust-host: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            rust-host: aarch64-unknown-linux-gnu
+          - os: macos-15
+            rust-host: aarch64-apple-darwin
+          - os: windows-2025
+            rust-host: x86_64-pc-windows-msvc
+          - os: windows-11-arm
+            rust-host: aarch64-pc-windows-msvc
 
     steps:
       - name: Harden runner
@@ -132,6 +139,15 @@ jobs:
           done
           echo "::error::cargo fetch failed after 3 attempts"
           exit 1
+
+      - name: Confirm native Rust toolchain
+        env:
+          EXPECTED_RUST_HOST: ${{ matrix.rust-host }}
+        shell: bash
+        run: |
+          rust_host_info=$(rustc --version --verbose)
+          printf '%s\n' "$rust_host_info"
+          grep -Fx "host: $EXPECTED_RUST_HOST" <<< "$rust_host_info"
 
       - name: Check build
         run: cargo check --locked --workspace --all-targets --all-features
