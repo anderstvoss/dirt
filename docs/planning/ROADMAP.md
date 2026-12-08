@@ -10,7 +10,7 @@ Latest owner direction: local-only core first. The current [architecture](../../
 | 2 · Local Git and placement | Equivalent Git adapter, multiple datasets/repositories, per-capture desired vs actual placement, safe local removal, forecasting. Direct local-instance access to remote native storage where appropriate; conversion experimental, not stable gate. |
 | 3 · Distributed architecture | Design peer communication/discovery/authentication and authorized scope; tree-only history/inventory exchange; same-backend full replication, N-way placement solver, ordered queue optimization (#8/#11). Validate partitions/replay and transfer safety. |
 | 4 · Headless stable 1.0 | Runtime/daemon IPC, scheduling and recovery, guarded local maintenance, native desktop conformance, documented supported matching filesystem profiles and same-backend replication. Resolve remaining CLI/API/config details as implementation proceeds. |
-| 5 · GUI | After headless 1.0; browse graph, availability and workspaces over stable operations. |
+| 5 · GUI | After headless 1.0; browse graph, availability and workspaces over stable operations. Earlier visual reference: [GUI concept](GUI_CONCEPT.md). |
 | Later | Temporal manipulation/merges and Multiverse Browser after GUI (#7); distributed deletion/deactivation and retention conflict research (#9); production cross-backend conversion/cross-filesystem translation, IPFS benchmark (#12), intelligent work-character profiles (#17), further ports. Relative order except explicit dependencies not fixed. |
 
 ## Current experimental gate
