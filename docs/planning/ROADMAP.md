@@ -1,21 +1,18 @@
 # Implementation roadmap
 
+Latest owner direction: local-only core first. The current [architecture](../../ARCHITECTURE.md) and [decision register](OPEN_DECISIONS.md) supersede older phase assumptions. Stages may overlap; experiments drive final format decisions.
+
 | Stage | Work and exit condition |
 | --- | --- |
-| Bootstrap and lab | Private repository preparation, scan and review, register stable experiments, and reproduce E01–E03. Public activation is gated separately. |
-| 0 · Contracts | Specify identity, manifest, filesystem profiles, safe restoration and logical/physical availability. Add a pure Rust model with synthetic providers and property tests for order, replay, divergence and deletion. Run E04–E06 feasibility work in parallel. |
-| 1 · Local Rust baseline | Restic CLI adapter, safe staged restore, independent workspaces, capture and history. Verify recoverability using native tests. Start with a retention dry run. |
-| 2 · Backend interoperability | Git adapter and verified conversion without changing logical history. Use E06 and E07 to assess interoperability and store layout. |
-| 3 · Synchronization | Selective history replication, metadata-only and on-demand retrieval, authority and crash recovery. Validate E08–E11 with simulated peers before native multi-host tests. |
-| 4 · Automation | Shared runtime ownership, authenticated daemon IPC, durable scheduling, guarded maintenance and retention. |
-| 5 · GUI | Desktop frontend over stable actions. |
-| 6 · Further ports | Reassess mobile and other platforms without changing the desktop-first scope. |
+| Bootstrap and lab | Hardened public repo and reproducible smoke evidence; preserve earlier results. Maintain ongoing experimental branch and expanded harness. |
+| 0 · Contracts and native feasibility | Pure Rust local DAG/identity/manifest contracts and synthetic adapter tests. Evaluate Git/Restic fidelity, independent capture encodings, checksums, acquisition, storage costs, catalog recovery and interruption safety (#13–#16). No transport/distributed solver gate. |
+| 1 · Local Restic baseline | Native Restic adapter; external repository registration/init, independently recoverable complete capture, browsing/extraction, verified materialization/release, local staging settings, journal and recovery. |
+| 2 · Local Git and placement | Equivalent Git adapter, multiple datasets/repositories, per-capture desired vs actual placement, safe local removal, forecasting. Direct local-instance access to remote native storage where appropriate; conversion experimental, not stable gate. |
+| 3 · Distributed architecture | Design peer communication/discovery/authentication and authorized scope; tree-only history/inventory exchange; same-backend full replication, N-way placement solver, ordered queue optimization (#8/#11). Validate partitions/replay and transfer safety. |
+| 4 · Headless stable 1.0 | Runtime/daemon IPC, scheduling and recovery, guarded local maintenance, native desktop conformance, documented supported matching filesystem profiles and same-backend replication. Resolve remaining CLI/API/config details as implementation proceeds. |
+| 5 · GUI | After headless 1.0; browse graph, availability and workspaces over stable operations. |
+| Later | Temporal manipulation/merges and Multiverse Browser after GUI (#7); distributed deletion/deactivation and retention conflict research (#9); production cross-backend conversion/cross-filesystem translation, IPFS benchmark (#12), intelligent work-character profiles (#17), further ports. Relative order except explicit dependencies not fixed. |
 
-The next milestone is Phase 0. Start with a manifest and restoration contract that
-defines required fidelity, exact deletion semantics and explicit capability
-rejection. Use the E01 fixtures as conformance inputs and extend the harness to
-locate sparse allocation differences. Native filesystem conformance across the
-five desktop targets is a cross-cutting acceptance condition throughout.
+## Current experimental gate
 
-The [setup script plan](SETUP_SCRIPT.md) covers wiring the committed hardening
-files into a local checkout.
+Start with native backend characterization and filesystem fixtures; compare physical encodings without prescribing storage layout. Extend E01–E12, preserve historical IDs and evidence. Record source profile, backend versions, acquisition consistency, exact independent byte hashes and observed metadata, timing, peak/final storage, transfer and reclamation; reject incomplete captures and unsupported required fidelity. Use bounded synthetic fixtures only. Validate the provisional identity model during actual buildout (#14) and recovery contracts (#15). Core scaffolding may proceed in parallel. See [experiment registry](../experiments/EXPERIMENT_PLAN.md), [methodology](../experiments/METHODOLOGY.md) and [setup script plan](SETUP_SCRIPT.md).

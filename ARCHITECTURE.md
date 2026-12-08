@@ -1,60 +1,37 @@
 # DIRT architecture
 
-DIRT manages revisions of opaque directory trees through interchangeable storage.
-The first implementation target is local desktop use. Git and Restic experiments
-inform the contracts described here. The Rust workspace contains a scaffold and
-has no production revision operations.
+DIRT (DIrectory Revision Tree) captures, preserves and restores opaque filesystem states independently of storage backend. The first buildout is local-only Rust on Linux/Windows x86-64 and ARM64 and macOS ARM64. Restic and Git native executables are the initial engines. This document records owner directions and provisional contracts, not implemented capabilities. See [decision register](docs/planning/OPEN_DECISIONS.md), [roadmap](docs/planning/ROADMAP.md) and [experiment registry](docs/experiments/EXPERIMENT_PLAN.md). Latest issue decisions supersede earlier recovered requirements.
 
-## Logical history, content and workspaces
+## Logical model
 
-A **dataset** identifies a logical history. A **capture** is immutable and has a
-backend-independent identity and ancestry. Capturing from an earlier base creates
-a descendant on a separate lineage. A **workspace** is a writable directory
-associated with a dataset and base. Multiple workspaces can share a dataset and
-diverge independently. Automatic file merging is outside the baseline.
+- A dataset is a stable namespace for an immutable revision DAG; multiple roots and parent vectors are representable from inception. Ordinary capture records the checked-out base as parent; capturing an earlier base creates a branch. Missing parents remain unresolved IDs, never fabricated roots or rewritten ancestry.
+- A capture is an immutable historical event with an ID, ancestry, source context, filesystem state identity and provenance. The provisional identity model uses generated dataset/capture UUIDs, versioned independent content and state digests, and persistent instance/repository/workspace IDs (#14). Identical states may have distinct capture IDs. Native Git OIDs and Restic snapshot IDs are locators, not identity.
+- The filesystem state is the actual organization of entries, exact opaque binary file bytes and supported filesystem metadata, not a synthetic directory or archive. The manifest is a candidate canonical description; its serialization, hashing and metadata coverage are to be tested. Do not embed changing provenance in file bytes. Distinguish content digest, content-tree digest, full state digest and capture identity. Replication/encoding changes do not mutate state or historical records.
+- Complete capture is the minimum durable placement/replication unit: capture record, manifest and file data (including required supplemental attributes) recoverable together. Physical objects may be shared or separately encoded. File listing and selective read/extraction are separate access operations. History catalog records may survive without any copy of a complete capture. A catalog-only instance does not claim to store a complete capture.
+- A workspace is an optional materialized directory with a base capture. Multiple workspaces may diverge; backup-only instances need no workspace. Release/unmaterialize safely, with explicit dirty-state capture/discard and lease protection. The pending (+) node is a workspace's prospective capture, not a historical event. Full ephemeral/persistent checkouts first; future virtual mounts/lazy writable views deferred.
 
-A **store** supplies recoverable payloads through a backend. Backend locators, such
-as Git commit IDs or Restic snapshot IDs, are separate from logical capture IDs.
-A known capture can lack available content. Converting a backend must preserve
-capture IDs and ancestry, verify the required fidelity and report unsupported
-properties before a new locator is advertised. Test both directions.
+## Repositories and placement
 
-Restic is the preferred initial general-purpose backend. Git is an early
-alternative. Use both native executables first. Evaluate native library
-integration once the workloads and adapter requirements are measurable.
+A DIRT instance manages external native repositories through adapters. Separate backend (format), engine (executable/library), repository identity, endpoint, executor, physical storage/failure domain and workspace path. Never initialize Git in the managed directory as DIRT storage. Existing .git content is captured by default, subject to explicit exclusions and consistency; do not apply nested Git ignore rules or content filters. Treat DIRT's association metadata explicitly to avoid self-reference.
 
-## Filesystem contract
+Many datasets may share a repository; multiple repositories (including on the same drive) may serve a dataset. Desired placement is many-to-many per capture, independent of verified actual availability. Pending captures inherit predecessor's desired selection by default, configurable before capture; root defaults configurable. No implicit redirection to unauthorized targets. Require durable complete storage for success; define multi-destination partial-success semantics in #15. Dataset defaults are conveniences, not constraints. Local removal must not rewrite history.
 
-A versioned manifest should describe dataset-relative paths, entry types, content
-and supported metadata. Define exact and portable comparison profiles and required
-capabilities before implementing adapters. Restore into staging, verify the
-result, then expose it as a workspace. Recoverability and workspace replacement
-depend on separate checks, including dirty state and active writes. See the
-[initial fidelity evidence](docs/experiments/RESULTS.md).
+Backend compatibility planning encodes/decodes the abstract state losslessly within the supported profile; physical layout is an efficiency decision. Independent Git refs/root commits and Restic single/paired snapshots are candidates (#16), not requirements. Retaining F must not require ancestor A's unique data. Git object staging for remote pushes may be substantial. Support repository reconstruction of its captures and known ancestry without original local catalog. Shared native credentials are not per-dataset authorization; distinguish dedicated, shared managed namespace and foreign read-only/import access; avoid maintenance of unmanaged data. Local or remote storage endpoints do not require a DIRT process at the physical storage host. Cross-backend conversion is experimental/follow-up, not required for 1.0.
 
-## Synchronization and retention
+## Source acquisition and filesystem contract
 
-Peers can create captures offline, exchange logical history in both directions
-and hold different subsets of payloads. Given an identical valid event set,
-history must converge independent of delivery order, duplicates and local content.
-An immutable event model is a proposal. Resolve missing parents, interrupted
-publication, reference conflicts and authorization before networked sync.
+Use a backend-neutral acquisition layer with interchangeable validated live reads, linked/staged views, native filesystem snapshots and cooperative application preparation. Distinguish source consistency from binary fidelity: live-read checks cannot prove atomicity, a filesystem snapshot is not automatically application-consistent, and unsaved process memory is outside scope. Capture exact bytes, reject detected inconsistent or unreadable required files, do not publish incomplete native snapshots. All selected backends consume the same acquired state or verified equivalent staged data. Acquire metadata from original source view, not staging filesystem. Stream and hash where practical; no mandatory full copy or unbounded RAM. Provide stable path access for path-oriented engines as needed. Backend staging and source preparation are separate concerns.
 
-Local eviction and provider-specific retention change content availability. A
-global deletion propagates across peers and must survive stale offline replay.
-The design candidate uses delete-wins tombstones for the deleted identity and
-keeps minimal ancestry for surviving descendants. Physical erasure and
-cross-provider last-copy guarantees require separate contracts. Keep tombstones
-until safe reclamation can be demonstrated.
+Staging/acquisition preferences are local workspace init/attach configuration, resolved against filesystem/backend/workload and overridable. Actual strategy may be recorded as provenance but must not automatically apply on another host. Trusted opt-in local hooks can prepare/quiesce and resume apps; never execute replicated hook configuration. Future intelligent defaults/work-character profiles #17.
 
-## Consumer boundary
+1.0 materialization requires matching supported source workspace filesystem/capability profiles; reject incompatible targets explicitly. Early test profiles: ext4, Btrfs, ZFS, NTFS, APFS case-sensitive and case-insensitive, exFAT. SMB/NFS are protocol profiles, investigate where practical. Repository storage filesystem is independent, subject to backend requirements. Replication preserves original state; later cross-filesystem materialization translates only the selected state; recapture records actual observed metadata, never inferred ancestor permissions. Capture rich metadata/provenance initially and evaluate costs/privacy (#13). Restore safely into staging where needed, verify against independent hashes and required metadata before exposure. Journal intent, verification, publication and workspace association; recover safely on failure (#15).
 
-Higher-level applications provision isolated writable workspaces from opaque
-captures. They own application semantics, classification, identity, session
-orchestration, launch policy, isolation and domain-specific merging. Inventory,
-restoration and lease contracts need to fit quiesced consumers without coupling
-DIRT to their runtimes.
+## Future synchronization and availability
 
-See [original requirements](docs/planning/ORIGINAL_REQUIREMENTS.md),
-[open decisions](docs/planning/OPEN_DECISIONS.md) and the
-[implementation roadmap](docs/planning/ROADMAP.md).
+Develop local core first; defer peer transport/discovery/authentication, distributed solver and queue optimization to distributed phase (#8, #11). No authoritative host, primary or mandatory central registry. DIRT instances are logical participants; raw repositories are storage resources, not peers. Tree-only sync is an independent low-bandwidth first phase: union valid immutable capture records (same ID different immutable record is an integrity error), exchange attributed inventory observations, then optionally solve placement, transfer verified complete captures and perform explicitly authorized local cleanup. Same accepted event set yields same logical DAG regardless of delivery order. 1.0 replication uses compatible same-backend repositories; cross-backend replication/conversion remains experimental.
+
+Only a holder updates its own inventory observations (instance/repository, capture, present/removed, sequence/epoch, last verified time); others relay unchanged, no timestamp refresh. Reachability is separate, observer/session-specific. Partial inventory absence or unreachable host is not removal. Display accessible local (precedence), accessible remote, inaccessible remote and lost (all known previous holders report removal); pending workspace separate. Lost is reversible on discovery of a copy; no terminal purge in 1.0. Monitoring-only instances can relay history/inventory with zero desired content; no removal or redundancy credit. Ordinary tree sync directory-listing depth remains open. Advanced deletion/deactivation, tombstones and retention conflict semantics #9 post-1.0; safe local removal, explicit protection of unreplicated content and last-copy cautions remain baseline. Forecast peak/final bytes, transfer and reclamation with uncertainty; no destructive estimation.
+
+## Boundaries and deferred work
+
+Local core and native adapter experiments now; distributed phase later before headless stable 1.0. GUI after 1.0, temporal transfers/merges/arbitrary placement after GUI (#7); supersession is future tagging/visualization, not a core edge. IPFS architectural benchmark #12 and work-character profiles #17 are future research. External consumers own application semantics, isolation and orchestration; use generic hooks/leases without coupling DIRT to consumers. See [original recovered requirements](docs/planning/ORIGINAL_REQUIREMENTS.md) for historical context.
