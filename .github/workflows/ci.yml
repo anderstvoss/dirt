@@ -374,3 +374,6 @@ jobs:
             exit 0
           fi
           python -m unittest discover -v -s scripts/tests
+          if [ -d experiments/tests ]; then
+            python -m unittest discover -v -s experiments/tests
+          fi
