@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DIRT lab results version 2",
+  "type": "object",
+  "required": ["schema_version", "run_id", "source", "host", "backend_versions", "reproduction_command", "workload_budget", "cases", "errors"],
+  "properties": {
+    "schema_version": {"const": 2},
+    "run_id": {"type": "string", "pattern": "^run-"},
+    "source": {"$ref": "results-v1.json#/properties/source"},
+    "host": {"type": "object"},
+    "backend_versions": {"type": "object"},
+    "reproduction_command": {"type": "string"},
+    "workload_budget": {"type": "object"},
+    "errors": {"type": "array", "items": {"type": "string"}},
+    "cases": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["experiment", "subcase", "repetition", "workload", "observations", "measurements", "limitations"],
+        "properties": {
+          "experiment": {"type": "string", "pattern": "^E(0[1-9]|1[0-2])$"},
+          "subcase": {"type": "string"},
+          "repetition": {"type": "integer", "minimum": 1, "maximum": 5},
+          "workload": {"type": "string"},
+          "error": {"type": "string"},
+          "observations": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["property", "expected", "observed", "classification"],
+              "properties": {
+                "classification": {
+                  "enum": ["exact", "unsupported source", "permission restricted", "backend loss", "destination incompatible", "safe rejection", "experimental translation", "observed"]
+                }
+              }
+            }
+          },
+          "measurements": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["phase", "wall_s", "user_s", "system_s", "peak_rss_kib", "status"],
+              "properties": {
+                "phase": {"type": "string"},
+                "wall_s": {"type": "number", "minimum": 0},
+                "user_s": {"type": "number", "minimum": 0},
+                "system_s": {"type": "number", "minimum": 0},
+                "peak_rss_kib": {"type": "integer", "minimum": 0},
+                "status": {"type": "integer"}
+              }
+            }
+          },
+          "limitations": {"type": "array", "items": {"type": "string"}}
+        }
+      }
+    }
+  }
+}

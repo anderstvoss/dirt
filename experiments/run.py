@@ -8,9 +8,11 @@ import json
 import os
 import platform
 import shutil
+import shlex
 import signal
 import subprocess
 import tempfile
+import sys
 import time
 import uuid
 from dataclasses import dataclass
@@ -18,6 +20,7 @@ from pathlib import Path
 
 from backends import Git, Restic
 from fixtures import MIB, MUTATION_BYTES, fidelity, mutate, payload, stamp
+from phase0 import CASES, run_cases
 from manifest import compare, inventory
 
 SOURCE = Path(__file__).resolve().parents[1]
@@ -55,29 +58,34 @@ def store_json(path, value):
 
 @dataclass
 class Job:
-    stdout: str
+    stdout: str | bytes
     elapsed: float
     user: float
     system: float
     rss: int
+    status: int
+    stderr: str
 
 
-def measure(env, time_path, args, cwd=None):
+def measure(env, time_path, args, cwd=None, *, binary=False, input_data=None, statuses=(0,)):
     started = time.perf_counter()
-    command = [env["DIRT_LAB_TIME"], "-f", "%U %S %M", "-o", str(time_path), "--", *args]
+    command = [env["DIRT_LAB_TIME"], "-q", "-f", "%U %S %M", "-o", str(time_path), "--", *args]
     with subprocess.Popen(command, cwd=cwd, env=env, start_new_session=True,
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
+                          stdin=subprocess.PIPE if input_data is not None else subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
         try:
-            stdout, stderr = process.communicate(timeout=120)
+            stdout, stderr = process.communicate(input=input_data, timeout=120)
         except (subprocess.TimeoutExpired, KeyboardInterrupt):
             os.killpg(process.pid, signal.SIGKILL)
             process.communicate()
             raise
-        if process.returncode:
+        stderr = stderr.decode("utf-8", errors="replace")
+        if process.returncode not in statuses:
             raise RuntimeError(f"{args[0]} exited {process.returncode}: {stderr.strip()}")
     elapsed = time.perf_counter() - started
     user, system, rss = time_path.read_text().split()
-    return Job(stdout, elapsed, float(user), float(system), int(rss))
+    return Job(stdout if binary else stdout.decode("utf-8", errors="replace"),
+               elapsed, float(user), float(system), int(rss), process.returncode, stderr)
 
 
 def command_text(args, env=None):
@@ -205,11 +213,11 @@ def run_backend(case, backend_name, folder, env, run_id, repetition, root, rows)
         raise RuntimeError("clean restoration changed the payload")
 
 
-def execute(root, selection, repetitions, timer):
+def execute(root, selection, repetitions, timer, subcase=None):
     check_space(root, 16 * MIB)
     path = Path(tempfile.mkdtemp(prefix="run-", dir=root))
     print(path, flush=True)
-    store_json(path / ".dirt-lab-run.json", {"run_id": path.name, "format": 1})
+    store_json(path / ".dirt-lab-run.json", {"run_id": path.name, "format": 2 if selection == "phase0" else 1})
     work_env = {
         "PATH": os.environ["PATH"], "HOME": str(path), "TMPDIR": str(path),
         "XDG_CONFIG_HOME": str(path), "LC_ALL": "C", "TZ": "UTC",
@@ -232,10 +240,35 @@ def execute(root, selection, repetitions, timer):
         "backend_settings": {"git": Git.settings, "restic": Restic.settings},
         "repetitions": repetitions, "errors": [], "unsupported": [],
     }
+    metadata["reproduction_command"] = shlex.join([sys.executable, "experiments/run.py", *sys.argv[1:]])
+    metadata["host"].update({
+        "mount_profile": command_text(["findmnt", "-T", str(path), "-no", "FSTYPE,OPTIONS"]),
+        "effective_uid": os.geteuid(),
+        "effective_gid": os.getegid(),
+        "effective_capabilities": next(
+            line.split()[1] for line in Path("/proc/self/status").read_text().splitlines()
+            if line.startswith("CapEff:")
+        ),
+    })
+    if selection == "phase0":
+        metadata["schema_version"] = 2
+        metadata["backend_versions"]["b3sum"] = command_text(["b3sum", "--version"], work_env)
+        metadata["workload_budget"] = {
+            "max_case_input_bytes": 16 * MIB,
+            "estimated_root_limit_bytes": MAX_STORAGE,
+            "minimum_free_bytes": MIN_FREE,
+            "command_timeout_seconds": 120,
+        }
+        metadata["cases"] = run_cases(path, repetitions, subcase, check_space, measure, work_env)
+        metadata["errors"] = [row["error"] for row in metadata["cases"] if "error" in row]
+        store_json(path / "results.json", metadata)
+        return bool(metadata["errors"])
+    metadata["cache"] += "; backend order alternates by case and repetition"
     rows = []
-    for case in cases(selection):
+    for index, case in enumerate(cases(selection)):
         for repetition in range(1, repetitions + 1):
-            for backend in ("git", "restic"):
+            order = ("git", "restic") if (index + repetition) % 2 else ("restic", "git")
+            for backend in order:
                 folder = path / case["experiment"] / case["workload"] / f"{repetition:02d}" / backend
                 try:
                     run_backend(case, backend, folder, work_env, path.name, repetition, root, rows)
@@ -262,10 +295,13 @@ def execute(root, selection, repetitions, timer):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--lab-root", required=True, type=Path, help="dedicated external runs directory")
-    parser.add_argument("--experiment", choices=("all", "E01", "E02", "E03"), default="all")
+    parser.add_argument("--experiment", choices=("all", "E01", "E02", "E03", "phase0"), default="all")
+    parser.add_argument("--case", choices=CASES, help="select one Phase 0 subcase")
     parser.add_argument("--repetitions", type=int, default=1)
     parser.add_argument("--time", default="/usr/bin/time", help="path to the GNU time executable")
     args = parser.parse_args()
+    if args.case and args.experiment != "phase0":
+        parser.error("--case requires --experiment phase0")
     if platform.system() != "Linux":
         parser.error("the current smoke profiles require a native Linux filesystem")
     if not 1 <= args.repetitions <= 5:
@@ -279,7 +315,10 @@ def main():
     )
     if root.is_relative_to(SOURCE) or SOURCE.is_relative_to(root) or git_context.returncode == 0:
         parser.error("the lab root must be outside Git checkouts and must not contain the source")
-    for command in ("git", "restic", "setfacl", args.time):
+    commands = ["git", "restic", "setfacl", "findmnt", args.time]
+    if args.experiment == "phase0":
+        commands.append("b3sum")
+    for command in commands:
         if not shutil.which(command):
             parser.error(f"required executable missing: {command}")
     timer = str(Path(shutil.which(args.time)).resolve())
@@ -291,7 +330,7 @@ def main():
     with lock.open("x", encoding="utf-8") as handle:
         handle.write(f"{os.getpid()}\n")
     try:
-        return execute(root, args.experiment, args.repetitions, timer)
+        return execute(root, args.experiment, args.repetitions, timer, args.case)
     finally:
         lock.unlink()
 
