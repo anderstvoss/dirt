@@ -7,7 +7,7 @@
 - Build a standalone, desktop-first Rust utility. Target Linux and Windows
   x86-64 and ARM64, and macOS ARM64. Revisit Intel macOS on explicit demand.
   Mobile is a later porting experiment.
-- DIRT expands to DIrectory Revision Tree. Install the short alias `drt`
+- Dirt expands to DIrectory Revision Tree. Install the short alias `drt`
   only when unoccupied or explicitly authorized. The canonical name is open.
   Both names should eventually invoke the same implementation.
 - Keep dataset and capture identities independent of any backend. Retain
@@ -49,7 +49,7 @@ daemon, GUI and packaging remains staged.
 ## Source coverage
 
 The owner handoff, original architecture conversation and consolidated
-architecture tracker supplied DIRT-specific decisions. Two broader architecture
+architecture tracker supplied dirt-specific decisions. Two broader architecture
 documents supplied integration context. The separate creative-naming conversation
 could be located but its messages could not be read through the chat connection.
 The persistence reference index was not located in the accessible sources.
