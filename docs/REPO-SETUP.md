@@ -18,3 +18,20 @@ Run the full checklist on the actual publish candidate and on a separately
 fetched mirror of the remote. Private workflows gate public-only jobs on
 visibility. Hosted runner, security dashboard and protection checks require
 public workflow observations. See [hardening checklist](HARDENING-CHECKLIST.md).
+
+
+## GitHub protections
+
+Changes to `main` go through pull requests and squash merges. The branch
+rules prevent deletion and force pushes, require linear history and enforce
+the observed GitHub Actions checks. These cover Rust lint and native builds,
+policy and disclosure, Python tests, dependency review, the supply-chain
+audit, Gitleaks, both CodeQL analyses, SARIF upload and the CodeQL result.
+Keep pull request branches up to date with `main`. Use the project CODEOWNERS file to route
+reviews. Independent approval is optional while there is one maintainer.
+
+Release tags matching `v*` are protected against modification and deletion.
+Dependabot security alerts and updates, secret scanning, push protection and
+private vulnerability reporting are enabled. The default Actions token is
+read-only and cannot approve pull requests. SBOM and Scorecard are verified
+on the default branch and run independently of PR merge requirements.
