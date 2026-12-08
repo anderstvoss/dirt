@@ -1,5 +1,9 @@
 # Publication readiness
 
+This document records the private preflight. DIRT subsequently became public,
+and [PR #6](https://github.com/anderstvoss/dirt/pull/6) verified the protected
+workflow and documented the active controls in [repository setup](../REPO-SETUP.md).
+
 December 7, 2026. GitHub confirmed DIRT is private and its default branch is
 `main`. The owner selected AGPL-3.0-only. The licensed bootstrap was pushed to
 private `main`. The reference repositories were inspected read-only.
@@ -22,8 +26,8 @@ private `main`. The reference repositories were inspected read-only.
 
 ## Public activation sequence
 
-Keep DIRT private pending public activation. Before changing visibility, independently
-review the checked-out tree, reachable history, remote mirror, issue and PR
+The preflight sequence called for an independent review before changing visibility. Review the
+checked-out tree, reachable history, remote mirror, issue and PR
 content. Verify the selected visibility only for DIRT. Run the public workflows
 on the resulting default branch and a small validation PR. Record actual job
 contexts and CodeQL upload/comparison results before configuring requirements.
@@ -39,5 +43,5 @@ enforcing codeowner approval on owner-authored pull requests.
 
 Private main protection and ruleset read endpoints returned HTTP 403 with a
 plan/visibility restriction. The default Actions token already read back as
-read-only with PR approvals disabled. Public activation, rules, native
-validation and the protected-workflow validation PR remain pending.
+read-only with PR approvals disabled. At the time of the preflight, public activation and hosted
+validation remained pending.

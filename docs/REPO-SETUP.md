@@ -18,6 +18,3 @@ Run the full checklist on the actual publish candidate and on a separately
 fetched mirror of the remote. Private workflows gate public-only jobs on
 visibility. Hosted runner, security dashboard and protection checks require
 public workflow observations. See [hardening checklist](HARDENING-CHECKLIST.md).
-
-The [setup script plan](planning/SETUP_SCRIPT.md) covers wiring these files
-into a checkout using only the copies committed in DIRT.

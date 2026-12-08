@@ -16,3 +16,6 @@ defines required fidelity, exact deletion semantics and explicit capability
 rejection. Use the E01 fixtures as conformance inputs and extend the harness to
 locate sparse allocation differences. Native filesystem conformance across the
 five desktop targets is a cross-cutting acceptance condition throughout.
+
+The [setup script plan](SETUP_SCRIPT.md) covers wiring the committed hardening
+files into a local checkout.
