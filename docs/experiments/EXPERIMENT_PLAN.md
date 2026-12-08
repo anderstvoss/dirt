@@ -32,7 +32,7 @@ all five desktop targets.
 
 ## Current local-first expansion
 
-Preserve E01–E12 and all historical smoke evidence; the original table describes the initial registry, not new results. Current owner decisions are in [architecture](../../ARCHITECTURE.md), [roadmap](../planning/ROADMAP.md) and issues #13–#16. The following are planned extensions, not executed tests.
+Preserve E01–E12 and all historical smoke evidence; the original table describes the initial registry, not new results. Current owner decisions are in [architecture](../../ARCHITECTURE.md), [roadmap](../planning/ROADMAP.md) and issues #13–#16. The following are extension targets. See the [Phase 0 report](PHASE0.md) for executed subcases and remaining work.
 
 | Existing ID | Local-first extension |
 | --- | --- |

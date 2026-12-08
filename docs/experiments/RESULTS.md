@@ -49,3 +49,6 @@ layout can change incremental behavior, so chunk-boundary evidence belongs in
 E04. Neither timing nor growth establishes a backend crossover. OS caching was
 uncontrolled, order was fixed and there were fewer than five repetitions.
 See [methodology](METHODOLOGY.md) for the exact run command and measurement scope.
+
+See the [Phase 0 report](PHASE0.md) for the baseline reproduction, extended
+lab results and native-host follow-up.
