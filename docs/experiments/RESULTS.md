@@ -50,6 +50,9 @@ E04. Neither timing nor growth establishes a backend crossover. OS caching was
 uncontrolled, order was fixed and there were fewer than five repetitions.
 See [methodology](METHODOLOGY.md) for the exact run command and measurement scope.
 
+See the [Phase 0 report](PHASE0.md) for the baseline reproduction, extended
+lab results and native-host follow-up.
+
 ## Prior planning evidence
 
 These observations came from planning on December 6 and 7, 2026, before this
