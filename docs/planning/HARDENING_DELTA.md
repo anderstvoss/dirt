@@ -9,10 +9,10 @@ Default branches inspected on December 7, 2026. All four used `main`.
 | GamepadCapture | `51e4ac3385516553e4564462e252881b4e36b6aa` |
 | Web Controller | `4f09b47d7333f4e812571744c0b3d9a5a2040a3e` |
 
-The baseline files retain attribution and the upstream license text. DIRT did
+The baseline files retain attribution and the upstream license text. Dirt did
 not import history, generated Python bytecode or controller implementation.
 
-| Control | Hardened baseline | VirtualGamepad | GamepadCapture | Web Controller | DIRT | Rationale | Validation |
+| Control | Hardened baseline | VirtualGamepad | GamepadCapture | Web Controller | Dirt | Rationale | Validation |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | Action pins and token scope | SHA pins, job-specific token permissions, credential-free checkout | Newer runner, Cargo Deny, dependency review and Scorecard pins | Pinned actions and isolated jobs | Baseline lineage and pinned actions | Adopt reviewed VirtualGamepad pins, read-only base and scoped writers | Limit change and token exposure | Actionlint, validate pins and observe hosted jobs |
 | Network and Windows TLS | Linux allowlists, audit mode elsewhere, bounded fetch retries | #221 established 20/40-second delays; #266 fixed pre-step egress behavior | Native core jobs without equivalent allowlists | Baseline retries and audit behavior | Block on Linux jobs with established endpoint lists; audit on Windows/macOS and Scorecard; three Windows fetch attempts | Preserve certificate revocation and accommodate pre-step behavior | Public native matrix |
@@ -25,7 +25,7 @@ not import history, generated Python bytecode or controller implementation.
 | CycloneDX | Root artifact path for single crate | #37 fixes per-member paths | SBOM workflow using Anchore | Template source | Pinned generator and per-crate artifact paths | Actual workspace layout | Generate locally and download hosted artifact |
 | Scorecard | Public push/schedule and publication | Newer pin | Fixed supported action pin | Scorecard badge and template workflow | Reviewed pin and dedicated job permissions | Preserve OIDC/JWT workflow constraints | Observe hosted and external result |
 | Ownership and updates | CODEOWNERS and Cargo/Actions/Python updates | Sensitive-path ownership and release tag rules | Owner file, alerts/rules observed separately | Similar ownership, active release tag rules | Owner declaration and Dependabot config; apply protections after measuring checks | Avoid stale check names and reviewer deadlocks | Review active rules and exercise validation PR |
-| Contributor and security guidance | Setup, checklist, policy and contributor docs | Evidence and fixture rigor in agent docs | Reviewable stage gates and tests | Operational setup and boundaries | DIRT-specific setup, security, lab and agent instructions | Limit unsafe or out-of-scope experiments | Review tracked files and actual gate outcomes |
+| Contributor and security guidance | Setup, checklist, policy and contributor docs | Evidence and fixture rigor in agent docs | Reviewable stage gates and tests | Operational setup and boundaries | dirt-specific setup, security, lab and agent instructions | Limit unsafe or out-of-scope experiments | Review tracked files and actual gate outcomes |
 
 Hosted reference settings were read separately. VirtualGamepad and Web Controller
 had linear-history main protection and active release-tag rules; GamepadCapture
@@ -33,4 +33,4 @@ had four required checks, no returned release ruleset and no linear-history
 requirement. All references returned read-only default workflow tokens with
 Actions PR approvals disabled. The private blueprint's ruleset and protection
 endpoints responded with a plan/visibility restriction. Reference protection
-contexts are observations, not DIRT configuration.
+contexts are observations, not dirt configuration.

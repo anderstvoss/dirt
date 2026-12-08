@@ -1,6 +1,6 @@
 # Hardening checklist
 
-- [x] Owner confirmed AGPL-3.0-only for DIRT.
+- [x] Owner confirmed AGPL-3.0-only for dirt.
 - [ ] Confirm project metadata and publication readiness.
 - [ ] Review the candidate tree, all ref names and commit and tag identities.
 - [ ] Scan candidate working tree, tracked files, all local history and a freshly

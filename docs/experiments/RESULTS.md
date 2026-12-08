@@ -25,7 +25,7 @@ deleted file and unrelated preexisting file on both backends. Restic's explicit
 `--delete` removed all three extras in the disposable overlay. The sparse
 allocation difference persisted. Results establish neither foreign ownership
 restoration nor exact hole boundaries. Git will need a supplemental metadata
-strategy for stronger fidelity. DIRT should stage and compare a restoration
+strategy for stronger fidelity. Dirt should stage and compare a restoration
 before making it available as an exact workspace.
 
 ## E02 and E03 · Capturing a 4 KiB change
