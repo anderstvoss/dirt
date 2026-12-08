@@ -75,7 +75,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-2025, windows-11-arm]
+        include:
+          - os: ubuntu-24.04
+            rust-host: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            rust-host: aarch64-unknown-linux-gnu
+          - os: macos-15
+            rust-host: aarch64-apple-darwin
+          - os: windows-2025
+            rust-host: x86_64-pc-windows-msvc
+          - os: windows-11-arm
+            rust-host: aarch64-pc-windows-msvc
 
     steps:
       - name: Harden runner
@@ -132,6 +142,15 @@ jobs:
           done
           echo "::error::cargo fetch failed after 3 attempts"
           exit 1
+
+      - name: Confirm native Rust toolchain
+        env:
+          EXPECTED_RUST_HOST: ${{ matrix.rust-host }}
+        shell: bash
+        run: |
+          rust_host_info=$(rustc --version --verbose)
+          printf '%s\n' "$rust_host_info"
+          grep -Fx "host: $EXPECTED_RUST_HOST" <<< "$rust_host_info"
 
       - name: Check build
         run: cargo check --locked --workspace --all-targets --all-features
