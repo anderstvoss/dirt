@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "DIRT lab results version 2",
+  "title": "Dirt lab results version 2",
   "type": "object",
   "required": ["schema_version", "run_id", "source", "host", "backend_versions", "reproduction_command", "workload_budget", "cases", "errors"],
   "properties": {
