@@ -1,6 +1,6 @@
 # Decision register
 
-Owner directions are recorded in [architecture](../../ARCHITECTURE.md). Status distinguishes accepted direction, provisional implementation, open experiment question and deferred feature. Issue numbers refer to the DIRT repository.
+Owner directions are recorded in [architecture](../../ARCHITECTURE.md). Status distinguishes accepted direction, provisional implementation, open experiment question and deferred feature. Issue numbers refer to the dirt repository.
 
 | Decision | Current status | Resolution gate |
 | --- | --- | --- |
