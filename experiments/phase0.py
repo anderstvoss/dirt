@@ -2,8 +2,11 @@
 
 import subprocess
 
+from acquisition import filesystem, live, staging
+from recovery import transactions
 from fixtures import MIB
 from identity import checksums
+from mutations import mutate_snapshot
 from native_lab import git_layouts, native_fidelity, restic_layouts
 
 
@@ -58,5 +61,10 @@ CASES = {
     "native-fidelity": ("E01", "Byte encodings, Linux metadata and nested Git fixture", native_fidelity),
     "git-layouts": ("E06", "Two datasets and three captures, shared and split Git stores", git_layouts),
     "restic-layouts": ("E07", "Two datasets and three captures, paired and combined snapshots", restic_layouts),
+    "live": ("E11", "Deterministic two-file generations and source mutation checkpoints", live),
+    "staging": ("E11", "16 MiB linked, hardlinked, full copy and reflink staging", staging),
+    "transactions": ("E11", "Synthetic journal, incomplete native backup, process kill and size cap", transactions),
+    "filesystem": ("E12", "Linux filename and normalization probes", filesystem),
+    "mutations": ("E04", "8 MiB random and repeated inputs, insert/append/truncate/rename", mutate_snapshot),
     "checksums": ("E01", "Single streaming pass over 16 MiB of seeded random bytes", checksums),
 }
