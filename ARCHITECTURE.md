@@ -2,6 +2,12 @@
 
 DIRT (DIrectory Revision Tree) captures, preserves and restores opaque filesystem states independently of storage backend. The first buildout is local-only Rust on Linux/Windows x86-64 and ARM64 and macOS ARM64. Restic and Git native executables are the initial engines. This document records owner directions and provisional contracts, not implemented capabilities. See [decision register](docs/planning/OPEN_DECISIONS.md), [roadmap](docs/planning/ROADMAP.md) and [experiment registry](docs/experiments/EXPERIMENT_PLAN.md). Latest issue decisions supersede earlier recovered requirements.
 
+## Scope and non-goals
+
+DIRT manages modest, frequently changing, high-value filesystem trees whose history matters: saves, application configuration and profiles, documents and CAD project variants. It is not a universal persistence layer. Outside default scope: ordinary deployment configuration, operational databases and live database files, secrets and credentials, reproducible software installations, caches and scratch directories, state owned by a cloud provider or another synchronization service, full-system and VM disk images, and large application or game installations. A consumer may still capture such a tree explicitly; DIRT then gives it no special handling or default policy. Filesystem content merging is research only.
+
+Expose composable capabilities, not fixed lifecycle types: dataset create/import, materialize/release, capture, ancestry/fork/label/select, inspect/compare, repository attach/replicate/reconcile, retention/pin and observe. Consumer scenarios such as a disposable workspace, a shared baseline or a per-user fork are workloads and test cases, not public types. Disposable means the consumer materializes and later releases; there is no separate disposable-storage subsystem. Scheduling, watches, automatic synchronization, retention and hooks are enabled and scoped independently. Mandatory correctness and security guarantees (lease protection, non-destructive publication, verified availability) cannot be disabled.
+
 ## Logical model
 
 - A dataset is a stable namespace for an immutable revision DAG; multiple roots and parent vectors are representable from inception. Ordinary capture records the checked-out base as parent; capturing an earlier base creates a branch. Missing parents remain unresolved IDs, never fabricated roots or rewritten ancestry.
