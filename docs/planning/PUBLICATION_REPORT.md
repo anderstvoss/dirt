@@ -1,10 +1,10 @@
 # Publication readiness
 
-This document records the private preflight. DIRT subsequently became public,
+This document records the private preflight. Dirt subsequently became public,
 and [PR #6](https://github.com/anderstvoss/dirt/pull/6) verified the protected
 workflow and documented the active controls in [repository setup](../REPO-SETUP.md).
 
-December 7, 2026. GitHub confirmed DIRT is private and its default branch is
+December 7, 2026. GitHub confirmed dirt is private and its default branch is
 `main`. The owner selected AGPL-3.0-only. The licensed bootstrap was pushed to
 private `main`. The reference repositories were inspected read-only.
 
@@ -28,7 +28,7 @@ private `main`. The reference repositories were inspected read-only.
 
 The preflight sequence called for an independent review before changing visibility. Review the
 checked-out tree, reachable history, remote mirror, issue and PR
-content. Verify the selected visibility only for DIRT. Run the public workflows
+content. Verify the selected visibility only for dirt. Run the public workflows
 on the resulting default branch and a small validation PR. Record actual job
 contexts and CodeQL upload/comparison results before configuring requirements.
 
