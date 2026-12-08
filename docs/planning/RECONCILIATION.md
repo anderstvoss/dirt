@@ -7,7 +7,7 @@ This consolidation incorporates owner decisions in issues #7–#17 as of the loc
 | Delete-wins global tombstones in baseline | Post-1.0 #9; local removal and reversible loss relative to known inventories only. |
 | Git–Restic conversion as stable phase gate | Experimental/follow-up, same-backend compatible replication baseline. |
 | Portable/lossy restoration profiles | Matching supported source filesystem capability profile for 1.0; experimental translation only. Repository physical filesystem is separate. |
-| Provider-centric or passive repository sync | DIRT instances are logical peers; repositories are storage resources. Local-only core first, peer transport/solver later. |
+| Provider-centric or passive repository sync | Dirt instances are logical peers; repositories are storage resources. Local-only core first, peer transport/solver later. |
 | Identity choice open | Provisional UUID + independent canonical content/state digests; validate #14. |
 | Dataset-level placement | Per-capture many-to-many, pending inherits predecessor desired placement, actual inventory separate. |
 | Persistent workspaces only | Optional materialization, full checkout and safe release; storage-only and catalog-only roles. |
