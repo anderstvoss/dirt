@@ -1,0 +1,50 @@
+# Experiment methodology
+
+On native Linux install the distribution's Git, Restic, GNU Time and ACL tools.
+Debian package names are `git restic time acl`. The first run used Python 3.13,
+Git 2.47.3, Restic 0.18.0 and GNU Time 1.9. Hyperfine, jq, attr and rsync are
+useful for follow-up work and are optional for the runner.
+
+```sh
+python3 experiments/run.py --lab-root "$HOME/dirt-lab/runs" --experiment all
+python3 -m unittest discover -v -s experiments/tests
+```
+
+Select `E01`, `E02` or `E03` to run one profile. Use `--time` for GNU Time
+outside the default path and add the local Restic executable to `PATH` if
+necessary. Allocate an external directory dedicated to lab runs. The runner
+locks that root, creates private uniquely named run directories and does no
+tree cleanup. It checks a conservative per-case reservation against 1 GiB per
+dataset, 10 GiB combined storage under the run root and 15 GiB free space.
+Those checks estimate usage before the case. They do not impose a filesystem
+quota or reserve blocks against other applications. Run benchmarks sequentially.
+
+The synthetic payload uses seed 701 and identical generation rules for both
+backends. E02 holds 16 MiB constant across counts and 16 files constant across
+16/32 MiB totals. E03 XORs 4096 bytes in one block or in 64 separate blocks,
+using pseudorandom and repeated-byte inputs. E01 adds exact mode, mtime,
+symlink, hardlink, xattr, ACL, sparse, empty-directory, deletion and rename
+fixtures. Same-owner observations do not establish restoration of foreign
+ownership. The lab manifest covers descendants and excludes root-directory
+metadata. Sparse comparison uses allocated versus logical bytes as its
+indicator. It does not verify exact hole extents.
+
+The runner records initial, unchanged and modified capture, clean restoration,
+and separate maintenance or repository check phases. Overlay checks use an
+already restored target with both stale and unrelated files. Git uses its
+disposable index to materialize current tracked entries. Restic tests its
+default overlay policy and explicit deletion inside the lab. The verification
+reads restored content separately from timed commands. Capture timings sum
+sequential subprocess wall and CPU time and use the maximum subprocess RSS.
+Apparent and allocated sizes include repository directory entries and use
+512-byte units for reported filesystem allocation. Git automatic packing is
+disabled during captures and an explicit GC follows; Restic runs a repository
+check after capture and restore, with no prune. Compression, deduplication,
+encryption and packing effects are not isolated by this smoke profile.
+
+Runs use ordinary OS cache conditions. Restic's own cache is off. Git always
+runs before Restic in a case. A substantive benchmark needs five or more
+repetitions, controlled or balanced order, comparable maintenance states and
+a specified cache protocol. Each run produces JSON and CSV, per-case fixture
+metadata and restore comparisons. Keep those raw files local. The results
+schema is [version 1](../../experiments/schemas/results-v1.json).
