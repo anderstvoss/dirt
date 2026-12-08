@@ -6,8 +6,10 @@ import os
 import uuid
 
 from fixtures import fidelity
+from fs_profiles import PROFILES
 from identity import canonical_json, state_digest
 from manifest import compare, inventory
+from profile_observations import check_source_metadata, compare_profile_metadata, reject_rich_fixture
 
 
 def git(case, repo, phase, *args, **options):
@@ -45,7 +47,8 @@ def backup(case, repo, source, *paths, tags=(), statuses=(0,)):
 
 def fixture(case, source):
     source.mkdir(parents=True)
-    case.row["limitations"].extend(fidelity(source, {**os.environ, "LC_ALL": "C"}))
+    portable = case.profile and not PROFILES[case.profile].unix_metadata
+    case.row["limitations"].extend(fidelity(source, {**os.environ, "LC_ALL": "C"}, portable=portable))
     for name, raw in {
         "fixture.step": b"ISO-10303-21;\r\nHEADER;\r\nENDSEC;\r\nEND-ISO-10303-21;\r\n",
         "mixed.txt": b"one\r\ntwo\nthree\r\nfour\r",
@@ -78,6 +81,8 @@ def fingerprint(raw):
 
 def native_fidelity(case):
     source = case.root / "source"
+    if case.profile and not PROFILES[case.profile].unix_metadata:
+        reject_rich_fixture(case)
     expected = fixture(case, source)
     repo = case.root / "git"
     init_git(case, repo)
@@ -95,6 +100,9 @@ def native_fidelity(case):
     report = git(case, repo, "git-literal-fsck", "fsck", "--strict", literal, statuses=(0, 1, 2))
     case.expect("Git strict validation flags literal .git", True, "hasDotgit" in report.stderr,
                 "safe rejection")
+    if case.profile:
+        check_source_metadata(case, expected)
+        git_profile_checkout(case, repo, source, expected)
 
     store = case.root / "restic"
     init_restic(case, store)
@@ -104,21 +112,68 @@ def native_fidelity(case):
     actual = inventory(restored)
     result = compare(expected, actual)
     case.expect("Restic file bytes and complete directory structure", True, result["tree_equivalent"])
-    for prop in ("mode", "mtime_ns", "uid", "gid", "hardlinks", "xattrs", "acls", "sparse"):
-        differences = [name for name, fields in result["metadata"].items() if prop in fields]
-        unknown = [name for name, fields in result["unverified"].items() if prop in fields]
-        case.row["observations"].append({
-            "property": f"Restic {prop}", "expected": [],
-            "observed": differences + unknown,
-            "classification": "unsupported source" if unknown else "backend loss" if differences else "exact",
-        })
+    classify_metadata(case, "Restic", result)
+    if case.profile:
+        case.record("Restic empty directory", True, "empty" in actual, "exact")
+        if "symlink" in expected:
+            case.expect("Restic symlink target", expected["symlink"]["target"], actual["symlink"]["target"])
+        compare_profile_metadata(case, "Restic", source, restored)
     case.row["verification"] = result
     case.row["source_digest"] = state_digest(expected, metadata=False)
     case.row["restored_digest"] = state_digest(actual, metadata=False)
     case.row["workload_bytes"] = sum(entry.get("size", 0) for entry in expected.values())
     case.row["regular_file_count"] = sum(entry["type"] == "file" for entry in expected.values())
-    case.row["limitations"] += ["Git probe uses plumbing and strict fsck; native checkout overlay is in E01 v1.",
-                                "Extent maps, birth time, root metadata and alternate streams are unverified."]
+    if not case.profile:
+        case.row["limitations"] += ["Git probe uses plumbing and strict fsck; native checkout overlay is in E01 v1.",
+                                    "Extent maps, birth time, root metadata and alternate streams are unverified."]
+    else:
+        case.row["limitations"] += [
+            "Birth time equality is observational; matching values can occur at coarse timestamp precision.",
+            "SEEK_DATA and SEEK_HOLE describe reported logical ranges. Root metadata and alternate streams are untested.",
+        ]
+
+
+def git_profile_checkout(case, repo, source, expected):
+    # Native index paths exclude the nested Git directory after the strict fsck probe.
+    data = {name: info for name, info in expected.items() if ".git" not in name.split("/")}
+    entries = []
+    for name, info in data.items():
+        if info["type"] == "directory":
+            continue
+        if info["type"] == "symlink":
+            mode, raw = "120000", os.fsencode(info["target"])
+        else:
+            mode = "100755" if info["mode"] & 0o100 else "100644"
+            raw = (source / name).read_bytes()
+        oid = new_blob(case, repo, raw)
+        entries.append(os.fsencode(f"{mode} {oid}\t{name}\0"))
+    target = case.root / "git-restored"
+    target.mkdir()
+    git(case, repo, "git-index", "--work-tree", str(source), "update-index", "-z", "--index-info",
+        input_data=b"".join(entries), cwd=source)
+    git(case, repo, "git-checkout", "--work-tree", str(target), "-c", "core.autocrlf=false",
+        "-c", "core.symlinks=true", "checkout-index", "--all", cwd=target)
+    result = compare(data, inventory(target))
+    case.expect("Git direct blobs and checkout payload", True, result["payload_equivalent"])
+    classify_metadata(case, "Git", result)
+    case.row["git_verification"] = result
+    compare_profile_metadata(case, "Git", source, target)
+    case.row["limitations"].append("Git checkout excludes the rejected nested .git paths.")
+
+
+def classify_metadata(case, backend, result):
+    for prop in ("mode", "mtime_ns", "uid", "gid", "hardlinks", "xattrs", "acls", "sparse"):
+        if case.profile and not PROFILES[case.profile].unix_metadata and prop in {
+            "mode", "uid", "gid", "hardlinks", "xattrs", "acls"
+        }:
+            continue  # The rich fixture was explicitly rejected on this profile.
+        differences = [name for name, fields in result["metadata"].items() if prop in fields]
+        unknown = [name for name, fields in result["unverified"].items() if prop in fields]
+        case.record(f"{backend} {prop}", [], differences + unknown,
+                    "unsupported source" if unknown else "backend loss" if differences else "exact")
+    if backend == "Git":
+        case.record("Git missing directories", [], result["missing"],
+                    "backend loss" if result["missing"] else "exact")
 
 
 def allocation(path):
