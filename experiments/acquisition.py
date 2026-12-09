@@ -160,8 +160,11 @@ def name_probes(case, root, label=""):
         })
     raw = os.fsdecode(b"byte-\xff")
     if case.profile:
+        invalid_name = (errno.EINVAL, errno.EILSEQ)
+        if case.profile == "exfat":
+            invalid_name += (errno.EOVERFLOW,)
         feature(case, label + "arbitrary filename bytes", lambda: (root / raw).touch(),
-                lambda: raw in inventory(root), extra_errors=(errno.EINVAL, errno.EILSEQ))
+                lambda: raw in inventory(root), extra_errors=invalid_name)
         return
     (root / raw).touch()
     case.expect("arbitrary filename bytes survive enumeration", True, raw in inventory(root))

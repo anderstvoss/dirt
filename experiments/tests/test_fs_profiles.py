@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from acquisition import name_probes
 from fs_profiles import MOUNT, PROFILES, UMOUNT, invoke, mounted_profile, within
 from native_lab import git_profile_checkout, init_git
 from manifest import inventory
@@ -109,6 +110,24 @@ class ProfileLifecycle(unittest.TestCase):
 
 
 class ProfileObservations(unittest.TestCase):
+    def test_exfat_invalid_byte_name_is_an_explicit_source_rejection(self):
+        with tempfile.TemporaryDirectory() as folder:
+            row = {"observations": []}
+            case = Case(Path(folder), None, 1, row, "exfat")
+            touch = Path.touch
+
+            def reject_invalid(path, *args, **kwargs):
+                if os.fsencode(path.name) == b"byte-\xff":
+                    raise OSError(errno.EOVERFLOW, "synthetic exFAT name rejection")
+                return touch(path, *args, **kwargs)
+
+            with patch.object(Path, "touch", reject_invalid):
+                name_probes(case, case.root)
+            result = row["observations"][-1]
+            self.assertEqual(result["property"], "arbitrary filename bytes")
+            self.assertEqual(result["classification"], "unsupported source")
+            self.assertFalse(result["observed"])
+
     def test_unsupported_metadata_rejects_rich_fixture(self):
         with tempfile.TemporaryDirectory() as folder:
             row = {"observations": [], "measurements": []}
