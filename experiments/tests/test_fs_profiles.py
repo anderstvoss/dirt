@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from fs_profiles import MOUNT, PROFILES, UMOUNT, mounted_profile, within
+from fs_profiles import MOUNT, PROFILES, UMOUNT, invoke, mounted_profile, within
 from native_lab import git_profile_checkout, init_git
 from manifest import inventory
 from phase0 import Case
@@ -39,6 +39,13 @@ class ProfileCLI(unittest.TestCase):
                     self.assertIn(f"{UMOUNT} -i", result)
                     self.assertIn("native-fidelity, filesystem", result)
                     self.assertFalse(root.exists())
+
+    def test_commands_keep_terminal_session_in_a_separate_process_group(self):
+        session, group = map(int, invoke([
+            sys.executable, "-c", "import os; print(os.getsid(0), os.getpgrp())",
+        ]).split())
+        self.assertEqual(session, os.getsid(0))
+        self.assertNotEqual(group, os.getpgrp())
 
     def test_paths_must_be_inside_the_runner_directory(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -79,14 +86,14 @@ class ProfileLifecycle(unittest.TestCase):
                 self.assertTrue(mounted.lab.is_dir())
                 raise RuntimeError("injected case error")
         self.assertIn(UMOUNT, self.calls[-3])
-        self.assertIn("--detach", self.calls[-1])
+        self.assertEqual(self.calls[-1][-2:], ("--detach", self.device))
         self.assertEqual(list(self.root.iterdir()), [])
 
     def test_failed_mount_detaches_verified_loop_and_removes_image(self):
         self.failed_command = MOUNT
         with self.assertRaises(subprocess.CalledProcessError), mounted_profile("btrfs", self.root):
             self.fail("mount unexpectedly succeeded")
-        self.assertIn("--detach", self.calls[-1])
+        self.assertEqual(self.calls[-1][-2:], ("--detach", self.device))
         self.assertEqual(list(self.root.iterdir()), [])
 
     def test_failed_unmount_keeps_backing_image(self):

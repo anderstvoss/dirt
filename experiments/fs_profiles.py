@@ -81,7 +81,7 @@ class Plan:
         return (*SUDO, UMOUNT, "-i", "--", self.mountpoint)
 
     def detach(self, loop):
-        return (*SUDO, LOSETUP, "--detach", "--", loop)
+        return (*SUDO, LOSETUP, "--detach", loop)
 
 
 def require_profile(name):
@@ -125,7 +125,9 @@ def dry_run(name, root, cases):
 
 
 def invoke(argv):
-    return subprocess.run(argv, capture_output=True, text=True, check=True, start_new_session=True).stdout
+    # Keep sudo's terminal-scoped authentication while isolating setup from Ctrl-C.
+    return subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                          check=True, process_group=0).stdout
 
 
 def verify_backing(plan, loop):

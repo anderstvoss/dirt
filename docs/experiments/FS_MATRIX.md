@@ -4,7 +4,8 @@ The Phase 0 runner can plan and provision one disposable Linux filesystem
 image per invocation. Run it as an ordinary user with authorized noninteractive
 sudo for loop attach and detach and for mount and unmount. Use a dedicated,
 runner-owned directory outside Git checkouts, with at least 15 GiB of free
-host space after reserving the image.
+host space after reserving the image. On a password-protected sudo account,
+run `sudo -v` from the same terminal before starting each profile.
 
 ```sh
 python3 experiments/run.py --lab-root "$LAB_ROOT" --fs-profile ext4 --repetitions 5 --dry-run
