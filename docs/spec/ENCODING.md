@@ -154,6 +154,24 @@ birth empty -1.500000000
 These values are captured for inspection. Restore verification and ownership
 mapping do not use them. The object contains no ctime, inode numbers or atime.
 
+## Capture consistency
+
+For a complete capture, validate these rules across its record, manifest
+and optional observations object.
+
+- The record's `state` equals the manifest's full-state digest using the
+  algorithm named by that field.
+- An `observations` reference is present exactly when the object is supplied.
+  Its digest uses the algorithm named by the reference and matches the object.
+- Every birth-time path names an entry in the manifest.
+- Every user or group ID in an observations row appears in the corresponding
+  UID or GID field of at least one manifest entry's `owner`. An ownership ID
+  with no corresponding row is valid.
+- Unsupported sections have no rows, as required by the observations grammar.
+
+Catalog rebuild uses record objects alone for capture history. A complete
+capture read also needs the referenced objects and verifies their consistency.
+
 ## Digest inputs
 
 File content digests hash the exact file bytes with no prefix. Structured

@@ -14,6 +14,9 @@
 //! A record refers to a manifest by its full-state digest and may reference
 //! observations by their own digest. Catalog rebuild requires only the records
 //! and their digest sidecars.
+//! Use [`Store::put_capture`] to validate and publish a complete set of these
+//! objects. File payload storage is outside this API. A write interrupted
+//! before record publication may leave unreferenced objects.
 //!
 //! The sidecar contains the tagged canonical v1 record digest and a trailing
 //! LF. The record file is the publication point. Readers ignore an orphan
@@ -40,6 +43,7 @@ use std::{
 };
 
 use dirt_core::{
+    capture::{CaptureError, validate_capture},
     digest::{DigestValue, FullStateDigest, ObservationsDigest, RecordDigest},
     encoding::{
         DecodeError, EncodeError, decode_digest, decode_manifest, decode_observations,
@@ -87,6 +91,19 @@ pub enum StoreError {
         expected: ObservationsDigest,
         actual: ObservationsDigest,
     },
+    MissingCaptureRecord(CaptureId),
+    MissingCaptureManifest {
+        id: CaptureId,
+        digest: FullStateDigest,
+    },
+    MissingCaptureObservations {
+        id: CaptureId,
+        digest: ObservationsDigest,
+    },
+    InconsistentCapture {
+        id: CaptureId,
+        source: CaptureError,
+    },
     Conflict(PathBuf),
     Catalog(CatalogError),
 }
@@ -131,6 +148,14 @@ impl fmt::Display for StoreError {
                     "observations digest mismatch: expected {expected:?}, got {actual:?}"
                 )
             }
+            Self::MissingCaptureRecord(id) => write!(out, "missing record for capture {id}"),
+            Self::MissingCaptureManifest { id, digest } => {
+                write!(out, "missing manifest {digest:?} for capture {id}")
+            }
+            Self::MissingCaptureObservations { id, digest } => {
+                write!(out, "missing observations {digest:?} for capture {id}")
+            }
+            Self::InconsistentCapture { id, source } => write!(out, "capture {id}: {source}"),
             Self::Conflict(path) => {
                 write!(out, "different bytes already stored at {}", path.display())
             }
@@ -146,6 +171,7 @@ impl Error for StoreError {
             Self::Encode(error) => Some(error),
             Self::InvalidUtf8 { source, .. } => Some(source),
             Self::Decode { source, .. } => Some(source),
+            Self::InconsistentCapture { source, .. } => Some(source),
             Self::Catalog(error) => Some(error),
             _ => None,
         }
@@ -162,6 +188,14 @@ impl From<EncodeError> for StoreError {
     fn from(error: EncodeError) -> Self {
         Self::Encode(error)
     }
+}
+
+/// The record, manifest and optional observations returned by a complete read.
+#[derive(Debug, Eq, PartialEq)]
+pub struct Capture {
+    pub record: CaptureRecord,
+    pub manifest: Manifest,
+    pub observations: Option<Observations>,
 }
 
 /// A local store whose directories are created on the first write.
@@ -182,6 +216,9 @@ impl Store {
     }
 
     /// Writes the digest sidecar and publishes the canonical record at its capture ID.
+    ///
+    /// This operation supports record-only history. Use [`Self::put_capture`]
+    /// to guarantee that the referenced objects exist and agree.
     ///
     /// # Errors
     ///
@@ -222,6 +259,84 @@ impl Store {
         files::put(&records, &name, text.as_bytes())
     }
 
+    /// Validates the capture and writes its objects before publishing the record.
+    ///
+    /// Object keys use the algorithms named by the record. The record digest
+    /// sidecar uses this store's configured algorithm.
+    ///
+    /// # Errors
+    ///
+    /// Returns a consistency, encoding, I/O, file type or publication error.
+    pub fn put_capture(
+        &self,
+        record: &CaptureRecord,
+        manifest: &Manifest,
+        observations: Option<&Observations>,
+    ) -> Result<(), StoreError> {
+        validate_capture(record, manifest, observations).map_err(|source| {
+            StoreError::InconsistentCapture {
+                id: record.id(),
+                source,
+            }
+        })?;
+        self.put_addressed("manifests", &record.state().0, &encode_manifest(manifest)?)?;
+        if let (Some(digest), Some(observations)) = (record.observations(), observations) {
+            self.put_addressed(
+                "observations",
+                &digest.0,
+                &encode_observations(observations)?,
+            )?;
+        }
+        // Persist the object directories before the record can point to them.
+        files::sync_dir(&self.root)?;
+        self.put_record(record)
+    }
+
+    /// Reads and verifies a capture's record and the objects referenced by it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed error for missing referenced objects or inconsistency.
+    /// Other errors from reading or verifying individual objects are preserved.
+    pub fn get_capture(&self, id: CaptureId) -> Result<Capture, StoreError> {
+        let record = match self.get_record(id) {
+            Err(StoreError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(StoreError::MissingCaptureRecord(id));
+            }
+            result => result?,
+        };
+        let state = record.state();
+        let manifest = match self.get_manifest(state) {
+            Err(StoreError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(StoreError::MissingCaptureManifest {
+                    id,
+                    digest: state.clone(),
+                });
+            }
+            result => result?,
+        };
+        let observations = match record.observations() {
+            Some(digest) => match self.get_observations(digest) {
+                Ok(observations) => Some(observations),
+                Err(StoreError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+                    return Err(StoreError::MissingCaptureObservations {
+                        id,
+                        digest: digest.clone(),
+                    });
+                }
+                Err(error) => return Err(error),
+            },
+            None => None,
+        };
+        validate_capture(&record, &manifest, observations.as_ref())
+            .map_err(|source| StoreError::InconsistentCapture { id, source })?;
+        Ok(Capture {
+            record,
+            manifest,
+            observations,
+        })
+    }
+
     /// Writes a canonical manifest and returns its full-state digest.
     ///
     /// # Errors
@@ -260,7 +375,10 @@ impl Store {
         let dir = objects.join(algorithm);
         files::ensure_dir(&objects)?;
         files::ensure_dir(&dir)?;
-        files::put(&dir, &hex, text.as_bytes())
+        files::put(&dir, &hex, text.as_bytes())?;
+        // A prior attempt may have created the algorithm directory but
+        // stopped before syncing its entry in the parent.
+        Ok(files::sync_dir(&objects)?)
     }
 
     /// Reads a canonical record and verifies its capture ID and digest.
@@ -366,7 +484,7 @@ impl Store {
         Ok(ids)
     }
 
-    /// Verifies records and rebuilds the catalog for the requested dataset.
+    /// Rebuilds the catalog from records and their digest sidecars alone.
     ///
     /// # Errors
     ///

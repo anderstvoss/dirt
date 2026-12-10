@@ -5,6 +5,7 @@ use std::{
 };
 
 use dirt_core::{
+    capture::CaptureError,
     digest::{ContentDigest, FullStateDigest, ObservationsDigest},
     encoding::{
         DecodeErrorKind, decode_manifest, decode_observations, digest_parts, encode_manifest,
@@ -17,7 +18,7 @@ use dirt_core::{
     observations::Observations,
     state::{content_tree_digest, full_state_digest, observations_digest, record_digest},
 };
-use dirt_store::{Store, StoreError};
+use dirt_store::{Capture, Store, StoreError};
 
 const ALGORITHM: HashAlgorithm = HashAlgorithm::Sha256;
 const DATASET: DatasetId = DatasetId::from_bytes([1; 16]);
@@ -159,6 +160,169 @@ fn observations(seconds: u32) -> Observations {
         "dirt-observations 1\nusers supported\nuser 1000 name=user-a\ngroups unsupported\nbirth-times supported\nbirth dir {seconds}.000000000\n"
     ))
     .unwrap()
+}
+
+fn capture_manifest() -> Manifest {
+    decode_manifest("dirt-manifest 1\ndir d mode=755 owner=1000:1000\n").unwrap()
+}
+
+fn capture_record(
+    value: u8,
+    manifest: &Manifest,
+    observations: Option<&Observations>,
+) -> CaptureRecord {
+    let state = full_state_digest(manifest, ALGORITHM).unwrap();
+    let record = CaptureRecord::try_new(id(value), DATASET, vec![], state).unwrap();
+    match observations {
+        Some(observations) => {
+            record.with_observations(observations_digest(observations, ALGORITHM).unwrap())
+        }
+        None => record,
+    }
+}
+
+#[test]
+fn complete_captures_round_trip_with_and_without_observations() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let manifest = capture_manifest();
+    for (value, observations) in [(1, None), (2, Some(observations(0)))] {
+        let record = capture_record(value, &manifest, observations.as_ref());
+        store
+            .put_capture(&record, &manifest, observations.as_ref())
+            .unwrap();
+        assert_eq!(
+            store.get_capture(record.id()).unwrap(),
+            Capture {
+                record,
+                manifest: manifest.clone(),
+                observations,
+            }
+        );
+    }
+}
+
+#[test]
+fn complete_write_rejects_inconsistent_objects_before_creating_any_files() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let manifest = capture_manifest();
+    let observations = observations(0);
+    let record = capture_record(1, &manifest, Some(&observations));
+    let error = store.put_capture(&record, &manifest, None).unwrap_err();
+    assert!(matches!(
+        error,
+        StoreError::InconsistentCapture { id, source: CaptureError::MissingObservations }
+            if id == record.id()
+    ));
+    assert_eq!(fixture.0.read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn complete_read_identifies_each_missing_object() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let manifest = capture_manifest();
+    let observations = observations(0);
+    let record = capture_record(1, &manifest, Some(&observations));
+    assert!(matches!(
+        store.get_capture(record.id()),
+        Err(StoreError::MissingCaptureRecord(id)) if id == record.id()
+    ));
+    store.put_record(&record).unwrap();
+    assert!(matches!(
+        store.get_capture(record.id()),
+        Err(StoreError::MissingCaptureManifest { id, digest })
+            if id == record.id() && &digest == record.state()
+    ));
+    store.put_manifest(&manifest).unwrap();
+    assert!(matches!(
+        store.get_capture(record.id()),
+        Err(StoreError::MissingCaptureObservations { id, digest })
+            if id == record.id() && Some(&digest) == record.observations()
+    ));
+}
+
+#[test]
+fn complete_read_checks_objects_that_pass_individual_verification() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let manifest = manifest(0o755);
+    let observations = observations(0);
+    let record = capture_record(1, &manifest, Some(&observations));
+    let state = store.put_manifest(&manifest).unwrap();
+    let key = store.put_observations(&observations).unwrap();
+    store.put_record(&record).unwrap();
+    assert_eq!(store.get_record(record.id()).unwrap(), record);
+    assert_eq!(store.get_manifest(&state).unwrap(), manifest);
+    assert_eq!(store.get_observations(&key).unwrap(), observations);
+    assert!(matches!(
+        store.get_capture(record.id()),
+        Err(StoreError::InconsistentCapture { id, source: CaptureError::UnusedUserId(1000) })
+            if id == record.id()
+    ));
+}
+
+#[test]
+fn complete_write_retries_after_interruption_before_record_publication() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let manifest = capture_manifest();
+    let observations = observations(0);
+    let record = capture_record(1, &manifest, Some(&observations));
+    let digest_directory = fixture.0.join("record-digests");
+    fs::write(&digest_directory, b"block publication").unwrap();
+    assert!(matches!(
+        store.put_capture(&record, &manifest, Some(&observations)),
+        Err(StoreError::UnexpectedFileType(path)) if path == digest_directory
+    ));
+    assert_eq!(store.get_manifest(record.state()).unwrap(), manifest);
+    assert_eq!(
+        store
+            .get_observations(record.observations().unwrap())
+            .unwrap(),
+        observations
+    );
+    assert!(!fixture.record_path(record.id()).exists());
+
+    // Also model the boundary after the digest sidecar was written.
+    fs::remove_file(&digest_directory).unwrap();
+    fs::create_dir(&digest_directory).unwrap();
+    fs::write(
+        fixture.record_digest_path(record.id()),
+        record_digest_text(&record),
+    )
+    .unwrap();
+    assert!(
+        store
+            .rebuild_catalog(DATASET)
+            .unwrap()
+            .record(record.id())
+            .is_none()
+    );
+
+    store
+        .put_capture(&record, &manifest, Some(&observations))
+        .unwrap();
+    assert_eq!(store.get_capture(record.id()).unwrap().record, record);
+}
+
+#[test]
+fn catalog_rebuild_keeps_complete_capture_history_without_the_objects() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let manifest = capture_manifest();
+    let observations = observations(0);
+    let record = capture_record(1, &manifest, Some(&observations));
+    store
+        .put_capture(&record, &manifest, Some(&observations))
+        .unwrap();
+    fs::remove_dir_all(fixture.0.join("manifests")).unwrap();
+    fs::remove_dir_all(fixture.0.join("observations")).unwrap();
+    assert_eq!(
+        store.rebuild_catalog(DATASET).unwrap().record(record.id()),
+        Some(&record)
+    );
 }
 
 #[test]
