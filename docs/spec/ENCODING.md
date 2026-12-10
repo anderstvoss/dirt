@@ -1,0 +1,119 @@
+# Canonical plaintext encoding, version 1
+
+Each object is valid UTF-8, with no BOM. Every line ends in LF (byte 0A),
+including the last. Blank lines, extra final newlines, tabs, CR and trailing
+spaces are forbidden. Tokens are separated by exactly one ASCII space, as shown
+below. There is no other whitespace between tokens. A reader must accept only
+bytes the encoder would produce for the decoded value. Unknown object types,
+versions, fields and tokens are errors. A new field requires a new version.
+
+## Byte strings
+
+For paths, symlink targets, xattr names and values, and hardlink keys, scan left
+to right. If the next bytes form one valid UTF-8 scalar, copy those bytes
+unchanged unless the scalar is U+0000–U+001F, U+007F–U+009F, ASCII space,
+`%`, `/` or `=`. For those scalars, emit each byte as `%XX` with uppercase
+hex. If no valid scalar starts at the current byte, escape that byte and
+advance one byte. This rule preserves malformed UTF-8, including a valid
+scalar immediately after a malformed byte. Escapes must be exact. For example
+`%41`, `%ff` and `%C3%A9` are invalid. No Unicode normalization applies.
+An empty byte string has an empty encoding where the field permits it.
+
+## Scalars
+
+- File size is unsigned decimal (u64). Seconds are signed decimal (i64).
+  Digits are ASCII. Use no leading zeros, plus sign or negative zero.
+- Mode is an unsigned u32 in octal, without a prefix or leading zeros,
+  except for `0` itself.
+- Modification time is `seconds.nanoseconds` with exactly nine ASCII digits
+  for the nonnegative nanosecond offset. Seconds count whole Unix seconds,
+  rounded down. For example, `-1.500000000` is half a second before the epoch.
+- UUIDs are 32 lowercase hex digits with hyphens in the 8-4-4-4-12 layout.
+  The codec preserves all 128 bits.
+- Digests use `algorithm:hex`. The recognized v1 tag is `sha256`, followed by
+  exactly 64 lowercase hex digits. Unknown tags are errors. The digest schema
+  version is implicitly 1 in both v1 objects. A digest with another schema
+  version is outside the v1 encoding.
+
+## Manifest
+
+Start with `dirt-manifest 1`. The root is implicit. An empty manifest has only
+the header. Each subsequent line is one entry, starting with its relative path.
+Escape each path component and join with literal `/`. Components must be
+nonempty and may contain neither NUL nor slash. The components `.` and `..`
+are invalid. Compare paths lexicographically as sequences of raw byte
+components. Within a component compare unsigned bytes lexicographically.
+A proper prefix sorts first. Thus `a` precedes `a/b`, which precedes `a-b`.
+Paths must be strictly increasing and each non-root parent must be present
+as a directory.
+
+After the path, write one of these kind forms.
+
+- `d` for a directory.
+- `f SIZE DIGEST` for a regular file with its byte size and content digest.
+- `l target=TARGET` for a symlink. Encode the entire target as a byte string,
+  including any slashes. Preserve absolute, dangling and empty targets.
+
+Only these kinds are supported. After the kind, write the following optional
+metadata fields in order. Omit absent fields.
+
+1. `mode=MODE`
+2. `mtime=TIME`
+3. `xattrs` followed immediately by zero or more `x=NAME=VALUE` tokens sorted
+   strictly by raw name bytes. The marker alone denotes a present, empty map.
+   Both name and value are byte strings. Duplicate names are invalid.
+4. `hardlink=KEY`, a byte string scoped to this manifest. Only regular files
+   may carry it. Members with the same key must agree on size, digest, and
+   any mode, mtime or xattrs observed on more than one member.
+
+Example, with two entries and a space in the symlink name (each line ends in LF):
+
+```text
+dirt-manifest 1
+a d mode=755
+a/link%20name l target=missing%2Ffile
+```
+
+## Capture record
+
+Start with `dirt-record 1`. Write `id UUID`, `dataset UUID`, `parents` followed
+by one space and UUID for each parent, and `state DIGEST`, each on its own
+line and in that order. Zero parents uses the line `parents` alone. Parent
+order is significant, the first parent is the capture's base, and repeated
+IDs are invalid. The catalog checks relationships once the referenced
+records are available. The state field is the full-state digest. The record
+grammar contains no manifest, payload, placement or provenance.
+
+```text
+dirt-record 1
+id 00000000-0000-7000-8000-000000000001
+dataset 00000000-0000-4000-8000-000000000001
+parents
+state sha256:0000000000000000000000000000000000000000000000000000000000000000
+```
+
+## Digest inputs
+
+File content digests hash the exact file bytes with no prefix. Structured
+digests hash the ASCII domain prefix followed immediately by the canonical
+object bytes, including the final LF. The exact v1 prefix bytes are
+`dirt/content-tree/v1`, `dirt/full-state/v1` and `dirt/record/v1`,
+respectively, with no terminator. The full-state input includes manifest
+metadata. The content-tree input includes only paths, kinds, file content
+identities and symlink targets. The record input is the canonical record.
+
+The hashing interface selects the algorithm independently of the object
+grammar and domain prefixes. SHA-256 is the current default. Adding an
+algorithm registers its tag and digest length while retaining the grammar.
+This increment provides the encoding only.
+
+## Open points
+
+- #38 and #14: confirm the exact content-tree byte projection and publish
+  structured digest vectors before freezing v1. Use the full manifest
+  bytes for full-state hashing and test metadata-only changes separately.
+- #13: define metadata profiles and effective timestamp precision. Preserve
+  the observed seconds and nanoseconds until profiles are defined.
+- #16: define Git storage name escaping for the `.git*` family and platform
+  aliases at the storage boundary.
+- #19: compare SHA-256 with alternative hashes using representative workloads.
