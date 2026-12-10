@@ -143,7 +143,12 @@ fn number<T: FromStr + ToString>(token: &str) -> Parsed<T> {
     Ok(value)
 }
 
-fn write_digest(out: &mut String, value: &DigestValue) -> Result<(), EncodeError> {
+/// Returns the algorithm tag and lowercase hex used in a canonical v1 digest.
+///
+/// # Errors
+///
+/// Returns an error if the digest version or byte length is outside v1.
+pub fn digest_parts(value: &DigestValue) -> Result<(&'static str, String), EncodeError> {
     let (tag, len) = match value.algorithm {
         HashAlgorithm::Sha256 => ("sha256", 32),
     };
@@ -156,12 +161,19 @@ fn write_digest(out: &mut String, value: &DigestValue) -> Result<(), EncodeError
             actual: value.bytes.len(),
         });
     }
-    out.push_str(tag);
-    out.push(':');
+    let mut hex = String::with_capacity(2 * len);
     // Formatting into a String cannot fail.
     for byte in &value.bytes {
-        let _ = write!(out, "{byte:02x}");
+        let _ = write!(hex, "{byte:02x}");
     }
+    Ok((tag, hex))
+}
+
+fn write_digest(out: &mut String, value: &DigestValue) -> Result<(), EncodeError> {
+    let (tag, hex) = digest_parts(value)?;
+    out.push_str(tag);
+    out.push(':');
+    out.push_str(&hex);
     Ok(())
 }
 

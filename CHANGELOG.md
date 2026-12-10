@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- Add a local canonical record and manifest store with record-only catalog rebuild.
 - Compute domain-separated v1 content-tree, full-state and record digests, with golden vectors.
 - Require the checked capture record constructor to reject repeated parents.
 - Specify and implement canonical plaintext encoding for manifests and capture records.
