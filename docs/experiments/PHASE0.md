@@ -42,6 +42,9 @@ bytes stay outside the checkout.
 
 ## E01 and E12 · Fidelity and filesystem profile
 
+Mounted ext4, Btrfs and exFAT profile results are in the
+[filesystem matrix](FS_MATRIX.md).
+
 | Property | Native Git | Native Restic | Git with supplemental record |
 | --- | --- | --- | --- |
 | ASCII STEP with CRLF | An explicit `.gitattributes` rule converted CRLF to LF. `hash-object --no-filters` preserved the original hash. | Exact | Exact |

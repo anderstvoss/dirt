@@ -20,6 +20,7 @@ from pathlib import Path
 
 from backends import Git, Restic
 from fixtures import MIB, MUTATION_BYTES, fidelity, mutate, payload, stamp
+from fs_profiles import PROFILE_CASES, PROFILES, dry_run, mounted_profile, require_profile
 from phase0 import CASES, run_cases
 from manifest import compare, inventory
 
@@ -213,10 +214,21 @@ def run_backend(case, backend_name, folder, env, run_id, repetition, root, rows)
         raise RuntimeError("clean restoration changed the payload")
 
 
-def execute(root, selection, repetitions, timer, subcase=None):
-    check_space(root, 16 * MIB)
-    path = Path(tempfile.mkdtemp(prefix="run-", dir=root))
-    print(path, flush=True)
+def profile_space(root, _size):
+    # The image supplies the hard limit. The fidelity fixtures are small.
+    if shutil.disk_usage(root).free < 32 * MIB:
+        raise ValueError("insufficient space on the filesystem profile")
+
+
+def execute(root, selection, repetitions, timer, subcase=None, *, results_root=None, profile=None):
+    space = profile_space if profile else check_space
+    space(root, 16 * MIB)
+    results = Path(tempfile.mkdtemp(prefix="run-", dir=results_root or root))
+    path = results
+    if profile:
+        path = root / results.name
+        path.mkdir(mode=0o700)
+    print(results, flush=True)
     store_json(path / ".dirt-lab-run.json", {"run_id": path.name, "format": 2 if selection == "phase0" else 1})
     work_env = {
         "PATH": os.environ["PATH"], "HOME": str(path), "TMPDIR": str(path),
@@ -252,16 +264,17 @@ def execute(root, selection, repetitions, timer, subcase=None):
     })
     if selection == "phase0":
         metadata["schema_version"] = 2
-        metadata["backend_versions"]["b3sum"] = command_text(["b3sum", "--version"], work_env)
+        if not profile:
+            metadata["backend_versions"]["b3sum"] = command_text(["b3sum", "--version"], work_env)
         metadata["workload_budget"] = {
             "max_case_input_bytes": 16 * MIB,
-            "estimated_root_limit_bytes": MAX_STORAGE,
-            "minimum_free_bytes": MIN_FREE,
+            "estimated_root_limit_bytes": PROFILES[profile].size_mib * MIB if profile else MAX_STORAGE,
+            "minimum_free_bytes": 32 * MIB if profile else MIN_FREE,
             "command_timeout_seconds": 120,
         }
-        metadata["cases"] = run_cases(path, repetitions, subcase, check_space, measure, work_env)
+        metadata["cases"] = run_cases(path, repetitions, subcase, space, measure, work_env, profile=profile)
         metadata["errors"] = [row["error"] for row in metadata["cases"] if "error" in row]
-        store_json(path / "results.json", metadata)
+        store_json(results / "results.json", metadata)
         return bool(metadata["errors"])
     metadata["cache"] += "; backend order alternates by case and repetition"
     rows = []
@@ -299,7 +312,15 @@ def main():
     parser.add_argument("--case", choices=CASES, help="select one Phase 0 subcase")
     parser.add_argument("--repetitions", type=int, default=1)
     parser.add_argument("--time", default="/usr/bin/time", help="path to the GNU time executable")
+    parser.add_argument("--fs-profile", choices=PROFILES, help="use a disposable Linux filesystem image")
+    parser.add_argument("--dry-run", action="store_true", help="print the profile plan without creating an image")
     args = parser.parse_args()
+    if args.dry_run and not args.fs_profile:
+        parser.error("--dry-run requires --fs-profile")
+    if args.fs_profile and args.experiment == "all":
+        args.experiment = "phase0"
+    if args.fs_profile and (args.experiment != "phase0" or args.case not in (None, *PROFILE_CASES)):
+        parser.error("--fs-profile supports only the native-fidelity and filesystem Phase 0 cases")
     if args.case and args.experiment != "phase0":
         parser.error("--case requires --experiment phase0")
     if platform.system() != "Linux":
@@ -315,8 +336,16 @@ def main():
     )
     if root.is_relative_to(SOURCE) or SOURCE.is_relative_to(root) or git_context.returncode == 0:
         parser.error("the lab root must be outside Git checkouts and must not contain the source")
+    if args.dry_run:
+        print(dry_run(args.fs_profile, root, (args.case,) if args.case else PROFILE_CASES))
+        return 0
+    if args.fs_profile:
+        try:
+            require_profile(args.fs_profile)
+        except ValueError as error:
+            parser.error(f"profile unavailable: {error}")
     commands = ["git", "restic", "setfacl", "findmnt", args.time]
-    if args.experiment == "phase0":
+    if args.experiment == "phase0" and not args.fs_profile:
         commands.append("b3sum")
     for command in commands:
         if not shutil.which(command):
@@ -330,6 +359,15 @@ def main():
     with lock.open("x", encoding="utf-8") as handle:
         handle.write(f"{os.getpid()}\n")
     try:
+        if args.fs_profile:
+            if shutil.disk_usage(root).free < MIN_FREE + PROFILES[args.fs_profile].size_mib * MIB:
+                parser.error("insufficient host space for the profile image")
+            try:
+                with mounted_profile(args.fs_profile, root) as mounted:
+                    return execute(mounted.lab, "phase0", args.repetitions, timer, args.case,
+                                   results_root=root, profile=args.fs_profile)
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                parser.exit(1, f"filesystem profile failed: {error}\n")
         return execute(root, args.experiment, args.repetitions, timer, args.case)
     finally:
         lock.unlink()

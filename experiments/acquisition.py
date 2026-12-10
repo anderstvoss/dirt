@@ -1,11 +1,14 @@
 """Bounded acquisition and filesystem probes using synthetic views."""
 
+import errno
 import fcntl
 import mmap
 import os
 import threading
 
 from fixtures import MIB, payload
+from fs_profiles import PROFILES
+from profile_observations import feature
 from identity import state_digest
 from manifest import inventory
 
@@ -139,10 +142,8 @@ def staging(case):
     ]
 
 
-def filesystem(case):
-    root = case.root / "names"
-    root.mkdir()
-    for first, second, label in [
+def name_probes(case, root, label=""):
+    for first, second, property_name in [
         ("Case", "case", "case pairs"),
         ("café", "cafe\u0301", "NFC/NFD pairs"),
     ]:
@@ -154,12 +155,51 @@ def filesystem(case):
         else:
             distinct = True
         case.row["observations"].append({
-            "property": label, "expected": "record host behavior", "observed": distinct,
+            "property": label + property_name, "expected": "record host behavior", "observed": distinct,
             "classification": "observed",
         })
     raw = os.fsdecode(b"byte-\xff")
+    if case.profile:
+        invalid_name = (errno.EINVAL, errno.EILSEQ)
+        if case.profile == "exfat":
+            invalid_name += (errno.EOVERFLOW,)
+        feature(case, label + "arbitrary filename bytes", lambda: (root / raw).touch(),
+                lambda: raw in inventory(root), extra_errors=invalid_name)
+        return
     (root / raw).touch()
     case.expect("arbitrary filename bytes survive enumeration", True, raw in inventory(root))
+
+
+def filesystem(case):
+    root = case.root / "names"
+    root.mkdir()
+    name_probes(case, root)
+    if case.profile:
+        profile = PROFILES[case.profile]
+        if profile.casefold:
+            folded = case.root / "casefold"
+            folded.mkdir()
+            case.command("enable-casefold", "chattr", "+F", str(folded))
+            name_probes(case, folded, "casefold directory: ")
+        source = case.root / "original"
+        source.write_bytes(b"clone fixture")
+        clone = case.root / "clone"
+        job = case.command("reflink", "cp", "--reflink=always", str(source), str(clone), statuses=(0, 1))
+        case.record("explicit reflink", profile.reflink, job.status == 0,
+                    "unsupported source" if job.status else "observed")
+        if job.status == 0:
+            source.write_bytes(b"changed bytes")
+            case.expect("reflink isolates overwrite", b"clone fixture".hex(), clone.read_bytes().hex())
+        if profile.subvolumes:
+            subvolume = case.root / "subvolume"
+            snapshot = case.root / "snapshot"
+            case.command("subvolume-create", "btrfs", "subvolume", "create", str(subvolume))
+            (subvolume / "file").write_bytes(b"before")
+            case.command("subvolume-snapshot", "btrfs", "subvolume", "snapshot", "-r",
+                         str(subvolume), str(snapshot))
+            (subvolume / "file").write_bytes(b"after")
+            case.expect("read-only subvolume snapshot preserves earlier bytes",
+                        b"before".hex(), (snapshot / "file").read_bytes().hex())
     case.row["limitations"].append(
         "Linux probe only. Alternate streams, resource forks, birth time and foreign-UID application untested."
     )
