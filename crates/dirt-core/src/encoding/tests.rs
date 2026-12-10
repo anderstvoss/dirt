@@ -296,9 +296,18 @@ fn generated_records_round_trip() {
         let parents = (0..count)
             .map(|_| CaptureId::from_bytes(generate.bytes()))
             .collect();
-        let record =
-            CaptureRecord::try_new(id, dataset, parents, FullStateDigest(generate.digest()))
-                .unwrap();
+        let captured = Timestamp {
+            seconds: i64::from_le_bytes(generate.bytes()),
+            nanoseconds: u32::from_le_bytes(generate.bytes()) % 1_000_000_000,
+        };
+        let record = CaptureRecord::try_new(
+            id,
+            dataset,
+            captured,
+            parents,
+            FullStateDigest(generate.digest()),
+        )
+        .unwrap();
         assert_eq!(
             decode_record(&encode_record(&record).unwrap()).unwrap(),
             record
@@ -346,6 +355,10 @@ fn encoder_rejects_other_digest_schema_versions() {
     let record = CaptureRecord::try_new(
         CaptureId::from_bytes([1; 16]),
         DatasetId::from_bytes([2; 16]),
+        Timestamp {
+            seconds: 0,
+            nanoseconds: 0,
+        },
         vec![],
         FullStateDigest(state),
     )
@@ -394,4 +407,44 @@ fn encoder_rejects_non_normalized_modification_time() {
         encode_manifest(&manifest),
         Err(EncodeError::NanosecondOffset(1_000_000_000))
     );
+}
+
+#[test]
+fn encoder_rejects_non_normalized_capture_time() {
+    let record = CaptureRecord::try_new(
+        CaptureId::from_bytes([1; 16]),
+        DatasetId::from_bytes([2; 16]),
+        Timestamp {
+            seconds: 0,
+            nanoseconds: 1_000_000_000,
+        },
+        Vec::new(),
+        FullStateDigest(Generate(1).digest()),
+    )
+    .unwrap();
+    assert_eq!(
+        encode_record(&record),
+        Err(EncodeError::NanosecondOffset(1_000_000_000))
+    );
+}
+
+#[test]
+fn record_timestamp_requires_canonical_digits_and_no_zone() {
+    let root = include_str!("../../../../docs/spec/vectors/record-root.txt");
+    let captured = root.lines().nth(3).unwrap();
+    for invalid in [
+        "-0.000000001",
+        "+1.000000000",
+        "01.000000000",
+        "1.00000000",
+        "1.0000000000",
+        "1.00000000x",
+        "1.000000000Z",
+        "1.000000000+00:00",
+        "9223372036854775808.000000000",
+    ] {
+        let text = root.replace(captured, &format!("captured {invalid}"));
+        let error = decode_record(&text).unwrap_err();
+        assert_eq!((error.line, error.reason), (4, Kind::Number), "{invalid}");
+    }
 }

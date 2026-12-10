@@ -43,9 +43,11 @@ field permits it.
   Digits are ASCII. Use no leading zeros, plus sign or negative zero.
 - Mode is an unsigned u32 in octal, without a prefix or leading zeros,
   except for `0` itself.
-- Modification and birth times use `seconds.nanoseconds` with exactly nine ASCII digits
-  for the nonnegative nanosecond offset. Seconds count whole Unix seconds,
-  rounded down. For example, `-1.500000000` is half a second before the epoch.
+- Capture, modification and birth times use `seconds.nanoseconds` with
+  exactly nine ASCII digits for the nonnegative nanosecond offset. Seconds
+  count whole Unix seconds in UTC, rounded down. For example,
+  `-1.500000000` is half a second before the epoch. No timezone or offset
+  is written.
 - UUIDs are 32 lowercase hex digits with hyphens in the 8-4-4-4-12 layout.
   Newly generated capture IDs are random UUIDv4 under
   [issue #51, decision 13](https://github.com/anderstvoss/dirt/issues/51#decisions-owner-2026-12-10).
@@ -100,21 +102,29 @@ a/link%20name l target=missing/file=sample
 
 ## Capture record
 
-Start with `dirt-record 1`. Write `id UUID`, `dataset UUID`, `parents` followed
-by one space and UUID for each parent, and `state DIGEST`, each on its own
-line and in that order. An optional `observations DIGEST` line follows
-`state` and references the capture's separate observations object. Omit the
-line when there is no observations object. Zero parents uses the line
+Start with `dirt-record 1`. Write `id UUID`, `dataset UUID`,
+`captured TIMESTAMP`, `parents` followed by one space and UUID for each
+parent, and `state DIGEST`, each on its own line and in that order.
+An optional `observations DIGEST` line follows `state` and references the
+capture's separate observations object. Omit the line when there is no
+observations object. Zero parents uses the line
 `parents` alone. Parent order is significant, the first parent is the
 capture's base, and repeated IDs are invalid. The catalog checks relationships
 once the referenced records are available. The state field is the full-state
 digest. The record grammar contains no manifest, observation values, payload,
 placement or provenance.
 
+The `captured` field is the logical source of capture time. It records when
+source acquisition starts at the full precision available from the clock.
+The manifest describes the acquired state at or after that time. The field
+is required in the still-unfrozen v1 grammar. The format version stays at 1
+because earlier v1 records existed only as test fixtures.
+
 ```text
 dirt-record 1
-id 00000000-0000-7000-8000-000000000001
+id 00000000-0000-4000-8000-000000000001
 dataset 00000000-0000-4000-8000-000000000001
+captured -1.123456789
 parents
 state sha256:0000000000000000000000000000000000000000000000000000000000000000
 ```
@@ -184,7 +194,8 @@ object bytes including their final LF. The prefix with its separator is
 `dirt/observations/v1\n`, respectively. Here `\n` denotes the single LF
 byte. The full-state input is the complete canonical manifest. The
 observations input is the canonical observations object. The record input
-is the canonical record, including its observations digest when present.
+is the canonical record, including its capture time and, when present, its
+observations digest.
 Observations contribute to neither the content-tree nor full-state digest.
 
 The hashing interface selects the algorithm independently of the object

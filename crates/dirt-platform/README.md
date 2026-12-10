@@ -10,6 +10,11 @@ accept a swappable source. Capture IDs use random `UUIDv4`
 ([issue #51, decision 13](https://github.com/anderstvoss/dirt/issues/51#decisions-owner-2026-12-10)). Review the `getrandom` crate and native APIs when
 adding macOS and Windows support.
 
+Use `CaptureStart::new` with a `Clock` and a `RandomSource` just before source
+acquisition. Build the record from that start value once the full-state digest
+is available. `OsClock` uses `SystemTime` and preserves the available Unix
+realtime precision, including fractional times before the epoch.
+
 Account lookup is a decision to revisit. Linux reads passwd and group files
 once, using `getent` for IDs absent from those files. Each resolver caches
 successes, misses and failures. A reviewed NSS crate could replace this

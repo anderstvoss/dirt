@@ -15,10 +15,16 @@ fn dataset() -> DatasetId {
     DatasetId::from_random_bytes([1; 16])
 }
 
+const CAPTURED: Timestamp = Timestamp {
+    seconds: -1,
+    nanoseconds: 123_456_789,
+};
+
 fn record(n: u8, parents: &[u8]) -> CaptureRecord {
     CaptureRecord::try_new(
         id(n),
         dataset(),
+        CAPTURED,
         parents.iter().copied().map(id).collect(),
         FullStateDigest(DigestValue {
             algorithm: HashAlgorithm::Sha256,
@@ -259,14 +265,26 @@ fn encoder_and_record_digest_reject_unvalidated_repeated_parents() {
 fn checked_constructor_rejects_repeated_parents() {
     let root = record(1, &[]);
     assert_eq!(
-        CaptureRecord::try_new(id(2), dataset(), vec![id(1), id(1)], root.state().clone()),
+        CaptureRecord::try_new(
+            id(2),
+            dataset(),
+            CAPTURED,
+            vec![id(1), id(1)],
+            root.state().clone()
+        ),
         Err(CatalogError::RepeatedParent {
             capture: id(2),
             parent: id(1)
         }),
     );
     assert_eq!(
-        CaptureRecord::try_new(id(2), dataset(), vec![id(1)], root.state().clone()),
+        CaptureRecord::try_new(
+            id(2),
+            dataset(),
+            CAPTURED,
+            vec![id(1)],
+            root.state().clone()
+        ),
         Ok(record(2, &[1])),
     );
 }

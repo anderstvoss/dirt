@@ -26,6 +26,7 @@ check_digest full-state worked-full.txt worked-full.txt
 check_digest full-state worked-projection.txt worked-projection.txt
 check_digest content-tree worked-projection.txt ownership-only.txt
 check_digest full-state ownership-only.txt ownership-only.txt
+check_digest record record-root.txt record-root.txt
 check_digest record record-merge.txt record-merge.txt
 check_digest record record-linear.txt record-linear.txt
 check_digest record record-without-observations.txt record-without-observations.txt

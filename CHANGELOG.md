@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- Require the UTC `captured` timestamp at full available precision in the still-unfrozen v1 capture record. The record digest now covers the acquisition start time.
 - Generate random UUIDv4 capture IDs ([issue #51, decision 13](https://github.com/anderstvoss/dirt/issues/51#decisions-owner-2026-12-10)).
 - Reapply manifest mode bits safely after a successful ownership change on Linux.
 - Add the Linux platform crate for OS randomness, owner name observations, birth time and raw xattrs.
