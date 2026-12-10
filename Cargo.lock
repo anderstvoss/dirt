@@ -5,3 +5,10 @@ version = 4
 [[package]]
 name = "dirt-core"
 version = "0.0.0"
+
+[[package]]
+name = "dirt-store"
+version = "0.0.0"
+dependencies = [
+ "dirt-core",
+]
