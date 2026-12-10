@@ -718,3 +718,352 @@ fn cache_under_source_is_refused_before_cache_creation() {
     assert!(matches!(error.error, Error::CacheInsideSource));
     assert!(!cache.exists());
 }
+
+fn observed_metadata(path: &Path) -> EntryMetadata {
+    let meta = fs::symlink_metadata(path).unwrap();
+    EntryMetadata {
+        mode: Some(meta.mode() & 0o7777),
+        owner: Some(Ownership {
+            uid: meta.uid(),
+            gid: meta.gid(),
+        }),
+        mtime: Some(Timestamp {
+            seconds: meta.mtime(),
+            nanoseconds: u32::try_from(meta.mtime_nsec()).unwrap(),
+        }),
+        xattrs: Some(dirt_platform::read_xattrs(path).unwrap().attributes),
+        ..EntryMetadata::default()
+    }
+}
+
+fn named_acl(uid: u32, user: u16, group: u16, other: u16) -> Vec<u8> {
+    // Linux v2 ACL fixture: owner, named user, owning group, mask and other.
+    let mut bytes = 2_u32.to_le_bytes().to_vec();
+    for (tag, permission, id) in [
+        (1_u16, user, u32::MAX),
+        (2, group, uid),
+        (4, group, u32::MAX),
+        (16, group, u32::MAX),
+        (32, other, u32::MAX),
+    ] {
+        bytes.extend(tag.to_le_bytes());
+        bytes.extend(permission.to_le_bytes());
+        bytes.extend(id.to_le_bytes());
+    }
+    bytes
+}
+
+#[test]
+#[ignore = "requires DIRT_TEST_RESTIC, ext4 and an ordinary user with private namespaces"]
+fn manifest_round_trips_raw_xattr_names_and_named_acls() {
+    let lab = Lab::new();
+    let source = lab.root.join("source");
+    let folder = source.join("folder");
+    let file = folder.join("file");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(&file, b"fixture").unwrap();
+    let uid = fs::metadata(&file).unwrap().uid();
+    if uid == 0 {
+        eprintln!("skipped named-ACL namespace fixture: requires an ordinary user");
+        return;
+    }
+    let foreign = if uid == 12345 { 12346 } else { 12345 };
+    let file_acl = named_acl(foreign, 6, 4, 0);
+    let default_acl = named_acl(foreign, 7, 5, 0);
+    let raw_name = b"user.raw/equals=\xff";
+    let raw_value = b"fixture\0\xff";
+    dirt_platform::set_xattr(&file, raw_name, raw_value).unwrap();
+    dirt_platform::set_xattr(&file, b"system.posix_acl_access", &file_acl).unwrap();
+    dirt_platform::set_xattr(&folder, b"system.posix_acl_default", &default_acl).unwrap();
+    let time = Timestamp {
+        seconds: 1_600_000_001,
+        nanoseconds: 123_456_789,
+    };
+    dirt_platform::set_mtime(&file, time).unwrap();
+    dirt_platform::set_mtime(&folder, time).unwrap();
+    let mut builder = ManifestBuilder::default();
+    builder.push(Entry {
+        path: EntryPath::new(vec![b"folder".to_vec()]).unwrap(),
+        kind: EntryKind::Directory,
+        metadata: observed_metadata(&folder),
+    });
+    builder.push(Entry {
+        path: EntryPath::new(vec![b"folder".to_vec(), b"file".to_vec()]).unwrap(),
+        kind: regular(b"fixture"),
+        metadata: observed_metadata(&file),
+    });
+    let manifest = builder.build().unwrap();
+    let record = record(&manifest);
+    let adapter = lab.adapter(&lab.restic);
+    let published = adapter
+        .publish_capture(&source, &record, &manifest, None)
+        .unwrap();
+    assert!(
+        published
+            .value
+            .limits
+            .contains(&dirt_platform::Limit::TrustedXattrsMayBeHidden)
+    );
+    let destination = lab.root.join("destination");
+    let report = adapter
+        .restore_capture(record.id(), &destination)
+        .unwrap()
+        .value;
+    assert!(report.is_match());
+    let actual_file = observed_metadata(&destination.join("folder/file"));
+    let actual_dir = observed_metadata(&destination.join("folder"));
+    let attrs = actual_file.xattrs.unwrap();
+    assert_eq!(
+        attrs.get(raw_name.as_slice()).unwrap().as_slice(),
+        raw_value
+    );
+    assert_eq!(
+        attrs.get(b"system.posix_acl_access".as_slice()),
+        Some(&file_acl)
+    );
+    assert_eq!(
+        actual_dir
+            .xattrs
+            .unwrap()
+            .get(b"system.posix_acl_default".as_slice()),
+        Some(&default_acl)
+    );
+    assert_eq!(actual_file.mtime, Some(time));
+    assert_eq!(actual_dir.mtime, Some(time));
+}
+
+#[test]
+#[ignore = "requires DIRT_TEST_RESTIC and an unprivileged user"]
+fn unavailable_xattr_is_reported_with_its_name() {
+    let lab = Lab::new();
+    let data = lab.root.join("data");
+    fs::create_dir(&data).unwrap();
+    let path = data.join("file");
+    fs::write(&path, b"fixture").unwrap();
+    if fs::metadata(&path).unwrap().uid() == 0 {
+        eprintln!("skipped trusted xattr denial fixture: requires an ordinary user");
+        return;
+    }
+    let name = b"trusted.fixture".to_vec();
+    let mut builder = ManifestBuilder::default();
+    builder.push(Entry {
+        path: EntryPath::new(vec![b"file".to_vec()]).unwrap(),
+        kind: regular(b"fixture"),
+        metadata: EntryMetadata {
+            xattrs: Some([(name.clone(), b"fixture".to_vec())].into()),
+            ..EntryMetadata::default()
+        },
+    });
+    let manifest = builder.build().unwrap();
+    let record = record(&manifest);
+    let meta = lab.root.join("meta");
+    seed_record(&meta, &record);
+    lab.run(&["backup", "--force", "--tag", &tags("record"), "meta"]);
+    fs::write(meta.join("manifest"), encode_manifest(&manifest).unwrap()).unwrap();
+    lab.run(&[
+        "backup",
+        "--force",
+        "--tag",
+        &tags("complete"),
+        "data",
+        "meta",
+    ]);
+    let destination = lab.root.join("destination");
+    let report = lab
+        .adapter(&lab.restic)
+        .restore_capture(record.id(), &destination)
+        .unwrap()
+        .value;
+    assert!(!report.is_match());
+    assert!(
+        report
+            .differences
+            .iter()
+            .any(|diff| diff.field == Field::Xattr { name: name.clone() })
+    );
+    assert!(report.differences.iter().any(|diff| matches!(&diff.field,
+        Field::XattrApplication { name: reported, reason: std::io::ErrorKind::PermissionDenied, .. } if reported == &name)));
+    assert_eq!(fs::read(destination.join("file")).unwrap(), b"fixture");
+}
+
+fn real_root() -> bool {
+    fs::read_to_string("/proc/self/status")
+        .ok()
+        .is_some_and(|status| {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix("Uid:"))
+                .is_some_and(|uids| uids.split_ascii_whitespace().take(2).eq(["0", "0"]))
+        })
+        && fs::read_to_string("/proc/self/uid_map")
+            .ok()
+            .is_some_and(|map| map.split_ascii_whitespace().eq(["0", "0", "4294967295"]))
+}
+
+fn privileged_xattr_round_trip(name: &[u8], fixture: impl FnOnce(&Path) -> Vec<u8>) {
+    if !real_root() {
+        eprintln!(
+            "skipped {}: requires real root outside a user namespace",
+            String::from_utf8_lossy(name)
+        );
+        return;
+    }
+    let lab = Lab::new();
+    let source = lab.root.join("source");
+    fs::create_dir(&source).unwrap();
+    let file = source.join("file");
+    fs::write(&file, b"fixture").unwrap();
+    fs::set_permissions(&file, Permissions::from_mode(0o600)).unwrap();
+    let value = fixture(&file);
+    dirt_platform::set_xattr(&file, name, &value).unwrap();
+    let mut builder = ManifestBuilder::default();
+    builder.push(Entry {
+        path: EntryPath::new(vec![b"file".to_vec()]).unwrap(),
+        kind: regular(b"fixture"),
+        metadata: observed_metadata(&file),
+    });
+    let manifest = builder.build().unwrap();
+    let record = record(&manifest);
+    let adapter = lab.adapter(&lab.restic);
+    adapter
+        .publish_capture(&source, &record, &manifest, None)
+        .unwrap();
+    let destination = lab.root.join("destination");
+    assert!(
+        adapter
+            .restore_capture(record.id(), &destination)
+            .unwrap()
+            .value
+            .is_match()
+    );
+    let restored = observed_metadata(&destination.join("file"));
+    assert_eq!(restored.xattrs.unwrap().get(name), Some(&value));
+}
+
+#[test]
+#[ignore = "requires DIRT_TEST_RESTIC and real root with CAP_SYS_ADMIN"]
+fn root_trusted_xattr_round_trip() {
+    privileged_xattr_round_trip(b"trusted.fixture", |_| b"fixture\0\xff".to_vec());
+}
+
+#[test]
+#[ignore = "requires DIRT_TEST_RESTIC and real root with CAP_SETFCAP"]
+fn root_security_capability_round_trip() {
+    privileged_xattr_round_trip(b"security.capability", |_| {
+        // Linux v2 capability xattr. The synthetic, non-executable file has
+        // empty permitted and inheritable sets.
+        let mut value = 0x0200_0000_u32.to_le_bytes().to_vec();
+        value.extend([0; 16]);
+        value
+    });
+}
+
+#[test]
+#[ignore = "requires DIRT_TEST_RESTIC, real root and an SELinux policy permitting relabel"]
+fn root_security_selinux_round_trip() {
+    privileged_xattr_round_trip(b"security.selinux", |file| {
+        let label =
+            env::var("DIRT_TEST_SELINUX_LABEL").expect("set a valid alternate SELinux test label");
+        let default = dirt_platform::read_xattrs(file)
+            .unwrap()
+            .attributes
+            .remove(b"security.selinux".as_slice())
+            .expect("the test filesystem must be SELinux labeled");
+        let mut label = label.into_bytes();
+        label.push(0);
+        assert_ne!(
+            label, default,
+            "test requires a label different from the fixture default"
+        );
+        label
+    });
+}
+
+#[test]
+fn native_acquisition_preserves_tree_metadata_and_sparse_extents() {
+    use dirt_restic::{
+        Acquisition as _, LinuxCopy,
+        tree::{PlatformXattrs, verify},
+    };
+    use std::{fs::File, os::unix::fs::FileExt as _};
+
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+    let nonce = std::process::id();
+    let root = env::temp_dir().join(format!("dirt-native-copy-fixture-{nonce}"));
+    DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let _cleanup = Cleanup(root.clone());
+    let source = root.join("source");
+    fs::create_dir_all(source.join("empty")).unwrap();
+    fs::create_dir(source.join("nested")).unwrap();
+    let sparse = source.join("nested/fixture");
+    let file = File::create_new(&sparse).unwrap();
+    file.set_len(4 * 1024 * 1024).unwrap();
+    file.write_all_at(b"fixture", 1024 * 1024).unwrap();
+    fs::set_permissions(&sparse, Permissions::from_mode(0o640)).unwrap();
+    fs::hard_link(&sparse, source.join("alias")).unwrap();
+    symlink(
+        OsStr::from_bytes(b"nested/fixture\xff"),
+        source.join("link"),
+    )
+    .unwrap();
+    dirt_platform::set_xattr(&sparse, b"user.bin/=", b"fixture\0\xff").unwrap();
+    let time = Timestamp {
+        seconds: 1_600_000_001,
+        nanoseconds: 987_654_321,
+    };
+    for name in ["empty", "nested", "nested/fixture", "link"] {
+        dirt_platform::set_mtime(&source.join(name), time).unwrap();
+    }
+    let mut builder = ManifestBuilder::default();
+    for (parts, kind) in [
+        (vec![b"empty".to_vec()], EntryKind::Directory),
+        (vec![b"nested".to_vec()], EntryKind::Directory),
+        (
+            vec![b"nested".to_vec(), b"fixture".to_vec()],
+            regular(&fs::read(&sparse).unwrap()),
+        ),
+        (
+            vec![b"alias".to_vec()],
+            regular(&fs::read(&sparse).unwrap()),
+        ),
+        (
+            vec![b"link".to_vec()],
+            EntryKind::Symlink {
+                target: b"nested/fixture\xff".to_vec(),
+            },
+        ),
+    ] {
+        let path = parts.iter().fold(source.clone(), |path, component| {
+            path.join(OsStr::from_bytes(component))
+        });
+        let mut metadata = observed_metadata(&path);
+        if matches!(kind, EntryKind::RegularFile { .. }) {
+            metadata.hardlink_group = Some(HardlinkGroup(b"pair".to_vec()));
+        }
+        builder.push(Entry {
+            path: EntryPath::new(parts).unwrap(),
+            kind,
+            metadata,
+        });
+    }
+    let manifest = builder.build().unwrap();
+    let destination = root.join("destination");
+    let report = LinuxCopy.stage(&source, &destination).unwrap();
+    assert!(report.differences.is_empty());
+    assert!(
+        verify(&destination, &manifest, &PlatformXattrs)
+            .unwrap()
+            .is_match()
+    );
+    let restored = fs::metadata(destination.join("nested/fixture")).unwrap();
+    assert!(restored.blocks() < 128);
+    assert_eq!(
+        restored.ino(),
+        fs::metadata(destination.join("alias")).unwrap().ino()
+    );
+}

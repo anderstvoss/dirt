@@ -334,7 +334,16 @@ impl Cli {
     pub(crate) fn restore_data(&self, id: &SnapshotId, root: &Path) -> Result<(), Error> {
         checked(
             self.repo_command()
-                .args(["restore", id.as_str(), "--include", "/data", "--target"])
+                .args([
+                    "restore",
+                    id.as_str(),
+                    "--include",
+                    "/data",
+                    "--exclude-xattr",
+                    "**",
+                    "--sparse",
+                    "--target",
+                ])
                 .arg(root)
                 .output()?,
             "restore",

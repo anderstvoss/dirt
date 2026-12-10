@@ -91,12 +91,11 @@ and `short_id`, which are derived from the snapshot object ID.
 ## Verification and publication
 
 Supply a quiescent source and a validated manifest from the same view.
-The acquisition trait separates materialization from Restic. The Linux
-provider runs `cp --archive --reflink=auto` for copy-on-write when supported
-and falls back to copying. It preserves raw names, links and filesystem
-metadata where allowed. The verifier checks both the source and the
-staged copy, then checks a fresh restored tree and the metadata objects.
-This is a verified copy, with no live filesystem snapshot guarantee.
+The Linux acquisition provider uses descriptor-relative traversal. It tries
+reflink first, falls back to copying sparse data extents, and preserves raw
+names, links and filesystem metadata where permitted. The adapter verifies
+the staged copy against the manifest before backup. Acquisition requires a
+quiescent source tree.
 Restic backups use `--force` in place of a parent.
 
 The complete snapshot is written first. A second backup contains only
@@ -106,20 +105,25 @@ failure with a snapshot ID returns that ID. Listing uses only published
 records and their digest sidecars. Rebuild needs neither manifest nor
 file payload. Native IDs are locators and can change on retag or copy.
 
-Restore uses private staging next to the destination. An empty report
-means the tree was restored and verified exactly. If ownership alone
-differs, the adapter installs the staged tree and returns each affected
-path with its expected and observed numeric IDs. Callers must surface
-those differences to the user. Other differences or unverified required
-metadata leave the destination untouched and return a typed error with
-the report. Publication still requires an exact readback.
+Restore uses private staging next to the destination. Restic runs with
+`--exclude-xattr '**'` and restores the payload and other filesystem
+metadata. The adapter validates the manifest against the digest referenced
+by the record and reconciles those xattrs as raw bytes outside the private
+backup namespace, after applying numeric ownership. It sets mtime after
+xattrs and verifies the result. The native snapshot retains Restic's
+best-effort xattr copy for manual recovery.
 
-The Linux `Xattrs` trait implementation reports xattrs as unavailable.
-A manifest that specifies xattrs blocks exact verification until the
-platform reader is provided. Entries without a manifest xattr field
-make no xattr fidelity claim. Birth times remain observations. Sparse
-allocation, inode flags and cross-filesystem fidelity have no adapter
-guarantee.
+A report with no differences or unverified fields means the restored fields
+matched the manifest. The adapter can install a tree with individually
+reported ownership or xattr application differences. Callers must surface
+these differences and any declared visibility limits. A content difference,
+unexplained xattr mismatch, other metadata difference, or unreadable required
+field prevents installation. Publication always requires exact readback.
+
+Entries with an omitted manifest xattr field make no xattr fidelity claim.
+Birth times and owner names are observations. The manifest does not describe
+physical allocation or inode flags. Acquisition preserves sparse extents,
+and Restic restore requests sparse output.
 
 Serialize mutation for a given capture across callers and foreign tools.
 The transaction journal and cross-process locks are tracked in #15. An
@@ -141,3 +145,16 @@ and membership in a secondary group for the foreign-group fixture. The
 normal Rust test jobs run unit tests without invoking Restic or mounting.
 The opt-in CI suite would also need a checksum-verified Linux Restic
 binary and a suitable Linux runner.
+
+
+Privileged xattr tests use a separate invocation, as real root in the initial
+user namespace. Give the runner an ext4 scratch filesystem, the verified
+Restic binary, an empty `/srv` mount point for the private mount namespace,
+`CAP_SYS_ADMIN` and `CAP_SETFCAP`, and an active SELinux policy. The policy
+must allow reading, setting and restoring an alternate valid context
+supplied by `DIRT_TEST_SELINUX_LABEL`. Run only the privileged tests in that
+invocation.
+
+```sh
+DIRT_TEST_RESTIC="$(command -v restic)" cargo test --locked -p dirt-restic --test restic root_ -- --ignored --nocapture
+```

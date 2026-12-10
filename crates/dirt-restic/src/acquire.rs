@@ -3,7 +3,6 @@ use std::{
     io,
     os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -13,27 +12,24 @@ pub trait Acquisition {
     ///
     /// # Errors
     ///
-    /// Returns an I/O error if acquisition fails.
-    fn stage(&self, source: &Path, destination: &Path) -> io::Result<()>;
+    /// Returns a typed platform error if acquisition fails.
+    fn stage(
+        &self,
+        source: &Path,
+        destination: &Path,
+    ) -> Result<dirt_platform::CopyReport, dirt_platform::PlatformError>;
 }
 
-/// GNU coreutils copy with a reflink when available and a byte copy fallback.
+/// Descriptor-relative Linux copy with reflink and sparse extent preservation.
 pub struct LinuxCopy;
 
 impl Acquisition for LinuxCopy {
-    fn stage(&self, source: &Path, destination: &Path) -> io::Result<()> {
-        let status = Command::new("cp")
-            .args(["--archive", "--reflink=auto", "--"])
-            .arg(source)
-            .arg(destination)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()?;
-        if !status.success() {
-            return Err(io::Error::other("GNU cp could not stage source"));
-        }
-        Ok(())
+    fn stage(
+        &self,
+        source: &Path,
+        destination: &Path,
+    ) -> Result<dirt_platform::CopyReport, dirt_platform::PlatformError> {
+        dirt_platform::copy_tree(source, destination)
     }
 }
 

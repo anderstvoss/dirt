@@ -1,8 +1,10 @@
 # Changelog
 
 ## Unreleased
+- Add the Linux platform crate for OS randomness, owner name observations, birth time and raw xattrs.
+- Stage Restic captures with a native reflink and sparse copier, and restore xattrs from the verified manifest.
 - Publish and verify Linux captures in Restic and rebuild catalogs from record snapshots alone.
-- Hide Restic staging paths by default and report ownership-only differences on successful restores.
+- Hide Restic staging paths by default and report ownership and xattr application differences on successful restores.
 - Use a neutral account name and UTC timestamps in private Restic snapshots while preserving numeric ownership.
 - Reuse the caller's persistent Restic cache across private backups.
 - Print canonical tagged digests and escaped entry paths in error messages.

@@ -9,7 +9,7 @@ mod restic;
 pub mod tree;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env,
     ffi::OsString,
     fmt::{self, Write as _},
@@ -32,11 +32,15 @@ use dirt_core::{
     state::record_digest,
 };
 
+use dirt_platform::{Limit, PlatformError};
+
 use acquire::Scratch;
 pub use acquire::{Acquisition, LinuxCopy};
 use namespace::{Identity, Mount};
 use restic::{Cli, Snapshot};
-use tree::{Field, Report, UnsupportedXattrs, Xattrs};
+use tree::{Field, PlatformXattrs, Report};
+#[cfg(test)]
+use tree::{UnsupportedXattrs, Xattrs};
 
 const README: &str = include_str!("../RECOVERY.txt");
 const RECORD: &str = "/meta/record";
@@ -68,6 +72,7 @@ impl SnapshotId {
 pub struct Locators {
     pub complete: SnapshotId,
     pub record: SnapshotId,
+    pub limits: BTreeSet<Limit>,
 }
 
 /// Explicit credential source. The adapter does not read or generate passwords.
@@ -109,6 +114,8 @@ impl Exit {
 #[derive(Debug)]
 pub enum Error {
     Io(io::Error),
+    Platform(PlatformError),
+    AcquisitionMetadata(Vec<PlatformError>),
     Capture(Box<CaptureError>),
     Encode(EncodeError),
     Decode(DecodeError),
@@ -123,7 +130,7 @@ pub enum Error {
     Tree {
         phase: &'static str,
         snapshot: Option<SnapshotId>,
-        report: Report,
+        report: Box<Report>,
     },
     NamespaceUnavailable,
     Shadowed(ShadowedPath),
@@ -163,6 +170,12 @@ impl std::error::Error for Error {}
 impl From<io::Error> for Error {
     fn from(error: io::Error) -> Self {
         Self::Io(error)
+    }
+}
+
+impl From<PlatformError> for Error {
+    fn from(error: PlatformError) -> Self {
+        Self::Platform(error)
     }
 }
 
@@ -345,9 +358,8 @@ impl Repository {
         acquisition: &dyn Acquisition,
     ) -> Result<Locators, Error> {
         validate_capture(record, manifest, observations)?;
-        verify(source, manifest, "source", None, &UnsupportedXattrs)?;
-        let source = source.canonicalize()?;
-        if self.scratch.starts_with(&source) {
+        let canonical_source = source.canonicalize()?;
+        if self.scratch.starts_with(&canonical_source) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "scratch must be outside source tree",
@@ -357,11 +369,13 @@ impl Repository {
         let identity = Identity::read()?;
         self.cli.check_backup_paths(&self.scratch)?;
         if let Some(cache) = &self.cli.cache {
-            namespace::check_path(&source, cache, ShadowedPath::Cache)
+            namespace::check_path(&canonical_source, cache, ShadowedPath::Cache)
                 .map_err(|_| Error::CacheInsideSource)?;
         }
         for entry in manifest.entries() {
-            check_mapped(&entry.path, owner(&source, &entry.path)?.0, identity)?;
+            if let Some(owner) = entry.metadata.owner {
+                check_mapped(&entry.path, owner, identity)?;
+            }
         }
         let bytes = encode_record(record)?;
         if self
@@ -374,8 +388,15 @@ impl Repository {
 
         let scratch = Scratch::new(&self.scratch)?;
         let data = scratch.0.join("data");
-        acquisition.stage(&source, &data)?;
-        verify(&data, manifest, "acquired view", None, &UnsupportedXattrs)?;
+        let staged = acquisition.stage(source, &data)?;
+        if !staged.differences.is_empty() {
+            return Err(Error::AcquisitionMetadata(staged.differences));
+        }
+        let staged_report = tree::verify(&data, manifest, &PlatformXattrs)?;
+        require_exact(staged_report, "acquired view", None)?;
+        for entry in manifest.entries() {
+            check_mapped(&entry.path, owner(&data, &entry.path)?.0, identity)?;
+        }
 
         let meta = scratch.0.join("meta");
         fs::create_dir(&meta)?;
@@ -421,7 +442,11 @@ impl Repository {
         let record = self
             .cli
             .promote(&pending, &tags(record.id(), record.dataset(), "record"))?;
-        Ok(Locators { complete, record })
+        Ok(Locators {
+            complete,
+            record,
+            limits: staged.limits,
+        })
     }
 
     fn read_record(&self, id: &SnapshotId) -> Result<RecordCopy, Error> {
@@ -456,11 +481,12 @@ impl Repository {
             .transpose()?;
         validate_capture(&copy.record, &manifest, observations.as_ref())?;
         self.cli.restore_data(id, root)?;
-        Ok(tree::verify(
-            &root.join("data"),
-            &manifest,
-            &UnsupportedXattrs,
-        )?)
+        let data = root.join("data");
+        let before = tree::verify_fields(&data, &manifest, None)?;
+        if !before.can_install() {
+            return Ok(before);
+        }
+        apply_manifest_metadata(&data, &manifest)
     }
 
     fn tagged(
@@ -650,14 +676,62 @@ fn sidecar(record: &CaptureRecord) -> Result<String, Error> {
     Ok(format!("{algorithm}:{hex}\n"))
 }
 
-fn verify(
-    root: &Path,
-    manifest: &Manifest,
-    phase: &'static str,
-    snapshot: Option<&SnapshotId>,
-    xattrs: &dyn Xattrs,
-) -> Result<(), Error> {
-    require_exact(tree::verify(root, manifest, xattrs)?, phase, snapshot)
+fn apply_manifest_metadata(root: &Path, manifest: &Manifest) -> Result<Report, Error> {
+    let mut applications = Report::default();
+    // Canonical manifest order places every directory ahead of its descendants.
+    for entry in manifest.entries().iter().rev() {
+        let local = local_path(root, &entry.path);
+        let current = fs::symlink_metadata(&local)?;
+        let actual = Ownership {
+            uid: current.uid(),
+            gid: current.gid(),
+        };
+        if let Some(expected) = entry.metadata.owner.filter(|owner| *owner != actual) {
+            match dirt_platform::set_owner(&local, expected) {
+                Ok(()) if !current.is_symlink() => {
+                    // A successful chown can clear set-ID bits.
+                    dirt_platform::set_mode(&local, current.mode() & 0o7777)?;
+                }
+                Ok(()) => {}
+                Err(PlatformError::Filesystem { source, .. })
+                    if source.kind() == io::ErrorKind::PermissionDenied => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        if let Some(expected) = &entry.metadata.xattrs {
+            for error in dirt_platform::apply_xattrs(&local, expected)? {
+                match error {
+                    PlatformError::Filesystem {
+                        field: dirt_platform::Field::Xattr(name),
+                        operation,
+                        source,
+                        ..
+                    } => {
+                        applications.difference(
+                            &entry.path,
+                            Field::XattrApplication {
+                                name,
+                                operation,
+                                reason: source.kind(),
+                            },
+                        );
+                    }
+                    other => return Err(other.into()),
+                }
+            }
+            let mtime = entry
+                .metadata
+                .mtime
+                .unwrap_or(dirt_core::manifest::Timestamp {
+                    seconds: current.mtime(),
+                    nanoseconds: u32::try_from(current.mtime_nsec()).map_err(io::Error::other)?,
+                });
+            dirt_platform::set_mtime(&local, mtime)?;
+        }
+    }
+    let mut report = tree::verify(root, manifest, &PlatformXattrs)?;
+    report.differences.extend(applications.differences);
+    Ok(report)
 }
 
 fn require_exact(
@@ -671,7 +745,7 @@ fn require_exact(
         Err(Error::Tree {
             phase,
             snapshot: snapshot.cloned(),
-            report,
+            report: Box::new(report),
         })
     }
 }
@@ -680,7 +754,7 @@ fn restore_error(snapshot: &SnapshotId, report: Report) -> Error {
     Error::Tree {
         phase: "restored data",
         snapshot: Some(snapshot.clone()),
-        report,
+        report: Box::new(report),
     }
 }
 
@@ -698,12 +772,16 @@ fn install_restore(
     Ok(report)
 }
 
-fn owner(root: &Path, path: &EntryPath) -> io::Result<(Ownership, u64)> {
+fn local_path(root: &Path, path: &EntryPath) -> PathBuf {
     let mut local = root.to_path_buf();
     for component in path.components() {
         local.push(std::ffi::OsStr::from_bytes(component));
     }
-    let meta = fs::symlink_metadata(local)?;
+    local
+}
+
+fn owner(root: &Path, path: &EntryPath) -> io::Result<(Ownership, u64)> {
+    let meta = fs::symlink_metadata(local_path(root, path))?;
     Ok((
         Ownership {
             uid: meta.uid(),
