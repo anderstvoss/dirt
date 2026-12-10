@@ -181,3 +181,65 @@ fn rejects_hardlinks_with_a_different_size_or_digest() {
         assert_eq!(build([first.clone(), other]), error);
     }
 }
+
+#[test]
+fn canonical_order_compares_components_before_joined_path_bytes() {
+    let parent = entry(&[b"a"], EntryKind::Directory);
+    let child = entry(&[b"a", b"b"], file(b""));
+    let sibling = entry(&[b"a-b"], file(b""));
+    assert!(parent.path < child.path);
+    assert!(child.path < sibling.path);
+    let manifest = build([sibling.clone(), child.clone(), parent.clone()]).unwrap();
+    assert_eq!(manifest.entries(), &[parent, child, sibling]);
+}
+
+#[test]
+fn compares_each_observed_hardlink_metadata_field_across_the_group() {
+    let omitted = linked(b"a", file(b"data"));
+    let mut observed = linked(b"b", file(b"data"));
+    observed.metadata.mode = Some(0o640);
+    observed.metadata.mtime = Some(ModificationTime {
+        seconds: 1,
+        nanoseconds: 2,
+    });
+    observed.metadata.xattrs = Some(BTreeMap::new());
+
+    let mut matching = observed.clone();
+    matching.path = path(&[b"c"]);
+    assert!(build([matching.clone(), omitted.clone(), observed.clone()]).is_ok());
+
+    for metadata in [
+        EntryMetadata {
+            mode: Some(0o600),
+            ..matching.metadata.clone()
+        },
+        EntryMetadata {
+            mtime: Some(ModificationTime {
+                seconds: 1,
+                nanoseconds: 3,
+            }),
+            ..matching.metadata.clone()
+        },
+        EntryMetadata {
+            xattrs: Some(BTreeMap::from([(b"user.fixture".to_vec(), vec![0xff])])),
+            ..matching.metadata.clone()
+        },
+    ] {
+        let conflicting = Entry {
+            metadata,
+            ..matching.clone()
+        };
+        let error = Err(ManifestError::InconsistentHardlinkGroup {
+            first: observed.path.clone(),
+            other: conflicting.path.clone(),
+        });
+        assert_eq!(
+            build([omitted.clone(), observed.clone(), conflicting.clone()]),
+            error
+        );
+        assert_eq!(
+            build([conflicting, observed.clone(), omitted.clone()]),
+            error
+        );
+    }
+}

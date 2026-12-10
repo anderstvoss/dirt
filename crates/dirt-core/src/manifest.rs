@@ -1,10 +1,18 @@
 //! Validated, I/O-free filesystem manifests. The root directory is implicit.
+//!
+//! A manifest is capture data and stays outside the capture record, which
+//! refers to the captured state by digest only.
 
 use std::{collections::BTreeMap, fmt};
 
 use crate::digest::ContentDigest;
 
-/// Nonempty path of raw filesystem components, ordered lexicographically by component bytes.
+/// Nonempty path ordered lexicographically by raw bytes within each component.
+///
+/// A parent sorts before its descendants. For example, `a` sorts before
+/// `a/b`, which sorts before `a-b`. Bytewise sorting of slash-joined paths
+/// would place `a-b` before `a/b`. The plaintext encoding will use the
+/// component-wise order.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct EntryPath(Vec<Vec<u8>>);
 
@@ -160,7 +168,9 @@ impl fmt::Display for ManifestError {
 
 impl std::error::Error for ManifestError {}
 
-/// Entries in raw path order, validated by the manifest builder.
+/// Validated entries in component-wise raw-byte path order (see [`EntryPath`]).
+///
+/// The plaintext encoding will use this order.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Manifest {
     entries: Vec<Entry>,
@@ -183,7 +193,9 @@ impl ManifestBuilder {
         self.entries.push(entry);
     }
 
-    /// Validates entries and returns a manifest in raw path order.
+    /// Validates entries and returns a manifest in component-wise path order.
+    /// Observed mode, modification time and xattrs must agree across hardlinks.
+    /// A missing value leaves that field unconstrained for the entry.
     ///
     /// # Errors
     ///
@@ -230,20 +242,60 @@ impl ManifestBuilder {
                 let EntryKind::RegularFile { size, digest } = &entry.kind else {
                     return Err(ManifestError::HardlinkOnNonRegularFile(path.clone()));
                 };
-                let (first, first_size, first_digest) =
-                    *hardlinks.entry(group).or_insert((path, size, digest));
-                if (size, digest) != (first_size, first_digest) {
+                let (first, first_size, first_digest, metadata) = hardlinks
+                    .entry(group)
+                    .or_insert_with(|| (path, size, digest, HardlinkMetadata::default()));
+                if (size, digest) != (*first_size, *first_digest) {
                     return Err(ManifestError::InconsistentHardlinkGroup {
-                        first: first.clone(),
+                        first: (*first).clone(),
                         other: path.clone(),
                     });
                 }
+                metadata.check(path, &entry.metadata)?;
             }
         }
         Ok(Manifest {
             entries: self.entries,
         })
     }
+}
+
+type Observation<'a, T> = Option<(&'a EntryPath, &'a T)>;
+
+#[derive(Default)]
+struct HardlinkMetadata<'a> {
+    mode: Observation<'a, u32>,
+    mtime: Observation<'a, ModificationTime>,
+    xattrs: Observation<'a, BTreeMap<Vec<u8>, Vec<u8>>>,
+}
+
+impl<'a> HardlinkMetadata<'a> {
+    fn check(
+        &mut self,
+        path: &'a EntryPath,
+        metadata: &'a EntryMetadata,
+    ) -> Result<(), ManifestError> {
+        check_observation(&mut self.mode, path, metadata.mode.as_ref())?;
+        check_observation(&mut self.mtime, path, metadata.mtime.as_ref())?;
+        check_observation(&mut self.xattrs, path, metadata.xattrs.as_ref())
+    }
+}
+
+fn check_observation<'a, T: Eq>(
+    observed: &mut Observation<'a, T>,
+    path: &'a EntryPath,
+    value: Option<&'a T>,
+) -> Result<(), ManifestError> {
+    if let Some(value) = value {
+        let (first, previous) = *observed.get_or_insert((path, value));
+        if value != previous {
+            return Err(ManifestError::InconsistentHardlinkGroup {
+                first: first.clone(),
+                other: path.clone(),
+            });
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
