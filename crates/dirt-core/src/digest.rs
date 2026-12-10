@@ -1,4 +1,4 @@
-//! Digest values for three separate domains.
+//! Typed digest values for file bytes and structured objects.
 
 use crate::hash::HashAlgorithm;
 
@@ -39,6 +39,7 @@ digest_type!(
     FullStateDigest,
     "Digest of the content tree and defined filesystem metadata."
 );
+digest_type!(RecordDigest, "Digest of a canonical capture record.");
 
 #[cfg(test)]
 mod tests {

@@ -7,3 +7,4 @@ pub mod hash;
 pub mod identity;
 pub mod manifest;
 pub mod naming;
+pub mod state;

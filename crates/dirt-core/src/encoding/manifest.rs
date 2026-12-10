@@ -22,6 +22,14 @@ const HEADER: &str = "dirt-manifest 1";
 /// Returns an error if an entry kind, digest or modification time is outside
 /// the v1 encoding.
 pub fn encode_manifest(manifest: &Manifest) -> Result<String, EncodeError> {
+    encode(manifest, true)
+}
+
+pub(crate) fn encode_content_tree(manifest: &Manifest) -> Result<String, EncodeError> {
+    encode(manifest, false)
+}
+
+fn encode(manifest: &Manifest, include_metadata: bool) -> Result<String, EncodeError> {
     // Formatting into a String cannot fail.
     let mut out = format!("{HEADER}\n");
     for entry in manifest.entries() {
@@ -39,31 +47,40 @@ pub fn encode_manifest(manifest: &Manifest) -> Result<String, EncodeError> {
             EntryKind::Unsupported(kind) => return Err(EncodeError::UnsupportedKind(*kind)),
         }
         let metadata = &entry.metadata;
-        if let Some(mode) = metadata.mode {
-            let _ = write!(out, " mode={mode:o}");
+        // Both forms require a manifest representable in v1.
+        if let Some(mtime) = metadata.mtime
+            && mtime.nanoseconds >= 1_000_000_000
+        {
+            return Err(EncodeError::NanosecondOffset(mtime.nanoseconds));
         }
-        if let Some(mtime) = metadata.mtime {
-            if mtime.nanoseconds >= 1_000_000_000 {
-                return Err(EncodeError::NanosecondOffset(mtime.nanoseconds));
-            }
-            let _ = write!(out, " mtime={}.{:09}", mtime.seconds, mtime.nanoseconds);
-        }
-        if let Some(xattrs) = &metadata.xattrs {
-            out.push_str(" xattrs");
-            for (name, value) in xattrs {
-                out.push_str(" x=");
-                escape(&mut out, name, EscapeSet::NameOrKey);
-                out.push('=');
-                escape(&mut out, value, EscapeSet::Value);
-            }
-        }
-        if let Some(group) = &metadata.hardlink_group {
-            out.push_str(" hardlink=");
-            escape(&mut out, &group.0, EscapeSet::NameOrKey);
+        if include_metadata {
+            write_metadata(&mut out, metadata);
         }
         out.push('\n');
     }
     Ok(out)
+}
+
+fn write_metadata(out: &mut String, metadata: &EntryMetadata) {
+    if let Some(mode) = metadata.mode {
+        let _ = write!(out, " mode={mode:o}");
+    }
+    if let Some(mtime) = metadata.mtime {
+        let _ = write!(out, " mtime={}.{:09}", mtime.seconds, mtime.nanoseconds);
+    }
+    if let Some(xattrs) = &metadata.xattrs {
+        out.push_str(" xattrs");
+        for (name, value) in xattrs {
+            out.push_str(" x=");
+            escape(out, name, EscapeSet::NameOrKey);
+            out.push('=');
+            escape(out, value, EscapeSet::Value);
+        }
+    }
+    if let Some(group) = &metadata.hardlink_group {
+        out.push_str(" hardlink=");
+        escape(out, &group.0, EscapeSet::NameOrKey);
+    }
 }
 
 fn write_path(out: &mut String, path: &EntryPath) {

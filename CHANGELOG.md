@@ -1,6 +1,8 @@
 # Changelog
 
 ## Unreleased
+- Compute domain-separated v1 content-tree, full-state and record digests, with golden vectors.
+- Require the checked capture record constructor to reject repeated parents.
 - Specify and implement canonical plaintext encoding for manifests and capture records.
 - Keep slashes and equals readable in encoded targets and xattr values, return typed encoding errors, and specify LF-delimited digest domains and the content-tree projection.
 - Add safe streaming SHA-256 and use a closed algorithm tag for digest values.

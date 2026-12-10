@@ -3,6 +3,7 @@
 mod manifest;
 mod record;
 
+pub(crate) use manifest::encode_content_tree;
 pub use manifest::{decode_manifest, encode_manifest};
 pub use record::{decode_record, encode_record};
 

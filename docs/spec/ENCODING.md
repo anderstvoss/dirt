@@ -119,7 +119,6 @@ the complete canonical manifest. The record input is the canonical record.
 The hashing interface selects the algorithm independently of the object
 grammar and domain prefixes. SHA-256 is the current default. Adding an
 algorithm registers its tag and digest length while retaining the grammar.
-This increment provides the encoding only.
 
 ### Content-tree projection
 
@@ -151,9 +150,6 @@ link l target=empty/missing
 
 ## Open points
 
-- #38 and #14: implement structured hashing and publish digest vectors
-  before freezing v1. Test that metadata-only changes preserve the
-  content-tree digest and change the full-state digest.
 - #13: define metadata profiles and effective timestamp precision. Preserve
   the observed seconds and nanoseconds until profiles are defined.
 - #16: define Git storage name escaping for the `.git*` family and platform
