@@ -6,17 +6,19 @@ from acquisition import filesystem, live, staging
 from recovery import transactions, workspace_failures
 from repository_identity import repository_identity
 from fixtures import MIB
+from fs_profiles import PROFILE_CASES
 from identity import checksums
 from mutations import mutate_snapshot
 from native_lab import git_layouts, native_fidelity, restic_layouts
 
 
 class Case:
-    def __init__(self, root, invoke, repetition, row):
+    def __init__(self, root, invoke, repetition, row, profile=None):
         self.root = root
         self.invoke = invoke
         self.repetition = repetition
         self.row = row
+        self.profile = profile
 
     def command(self, phase, *argv, **options):
         job = self.invoke(argv, **options)
@@ -26,19 +28,22 @@ class Case:
         })
         return job
 
-    def expect(self, property_name, expected, observed, classification="exact"):
+    def record(self, property_name, expected, observed, classification):
         self.row["observations"].append({
             "property": property_name, "expected": expected, "observed": observed,
             "classification": classification,
         })
+
+    def expect(self, property_name, expected, observed, classification="exact"):
+        self.record(property_name, expected, observed, classification)
         if expected != observed:
             raise ValueError(f"unexpected observation: {property_name}")
 
 
-def run_cases(path, repetitions, selection, check_space, measure, env):
+def run_cases(path, repetitions, selection, check_space, measure, env, *, profile=None):
     rows = []
     for name, (identifier, workload, operation) in CASES.items():
-        if selection and selection != name:
+        if (selection and selection != name) or (profile and name not in PROFILE_CASES):
             continue
         for repetition in range(1, repetitions + 1):
             row = {
@@ -51,7 +56,7 @@ def run_cases(path, repetitions, selection, check_space, measure, env):
                 check_space(path.parent, 16 * MIB)
                 folder.mkdir(mode=0o700, parents=True)
                 case = Case(folder, lambda argv, **options: measure(
-                    env, folder / "time.txt", argv, **options), repetition, row)
+                    env, folder / "time.txt", argv, **options), repetition, row, profile)
                 operation(case)
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
                 row["error"] = str(error)

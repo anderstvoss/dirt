@@ -52,6 +52,8 @@ See [methodology](METHODOLOGY.md) for the exact run command and measurement scop
 
 See the [Phase 0 report](PHASE0.md) for the baseline reproduction, extended
 lab results and native-host follow-up.
+See the [filesystem matrix](FS_MATRIX.md) for mounted ext4, Btrfs and exFAT
+profile results.
 
 ## Prior planning evidence
 
