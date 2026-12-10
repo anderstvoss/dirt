@@ -2,7 +2,7 @@ use std::{collections::BTreeSet, fs, path::Path, str};
 
 use crate::{
     digest::{ContentDigest, FullStateDigest},
-    graph::{CaptureRecord, Catalog},
+    graph::{CaptureRecord, Catalog, CatalogError},
     identity::{CaptureId, DatasetId},
     manifest::{
         Entry, EntryKind, EntryMetadata, EntryPath, HardlinkGroup, Manifest, ManifestBuilder,
@@ -32,10 +32,12 @@ fn all_indexed_vectors_match() {
                 encode_manifest(
                     &decode_manifest(&file).unwrap_or_else(|error| panic!("{name}: {error}")),
                 )
+                .unwrap()
             } else {
                 encode_record(
                     &decode_record(&file).unwrap_or_else(|error| panic!("{name}: {error}")),
                 )
+                .unwrap()
             };
             assert_eq!(canonical, file, "{name}");
             continue;
@@ -105,11 +107,13 @@ fn all_indexed_vectors_match() {
 
 #[test]
 fn every_byte_pair_round_trips() {
-    for pair in 0..=u16::MAX {
-        let raw = pair.to_be_bytes();
-        let mut encoded = String::new();
-        escape(&mut encoded, &raw);
-        assert_eq!(unescape(&encoded).unwrap(), raw);
+    for set in [EscapeSet::NameOrKey, EscapeSet::Value] {
+        for pair in 0..=u16::MAX {
+            let raw = pair.to_be_bytes();
+            let mut encoded = String::new();
+            escape(&mut encoded, &raw, set);
+            assert_eq!(unescape(&encoded, set).unwrap(), raw);
+        }
     }
 }
 
@@ -200,10 +204,10 @@ fn generated_manifests_round_trip_independent_of_push_order() {
             });
         }
         let manifest = build(entries.iter().cloned());
-        let canonical = encode_manifest(&manifest);
+        let canonical = encode_manifest(&manifest).unwrap();
         assert_eq!(decode_manifest(&canonical).unwrap(), manifest);
         assert_eq!(
-            encode_manifest(&build(entries.into_iter().rev())),
+            encode_manifest(&build(entries.into_iter().rev())).unwrap(),
             canonical
         );
     }
@@ -221,7 +225,10 @@ fn generated_records_round_trip() {
         let record =
             CaptureRecord::try_new(id, dataset, parents, FullStateDigest(generate.digest()))
                 .unwrap();
-        assert_eq!(decode_record(&encode_record(&record)).unwrap(), record);
+        assert_eq!(
+            decode_record(&encode_record(&record).unwrap()).unwrap(),
+            record
+        );
     }
 }
 
@@ -252,46 +259,65 @@ fn record_vectors_rebuild_history_without_manifest_data() {
 }
 
 #[test]
-#[should_panic(expected = "expected a v1 digest")]
 fn encoder_rejects_other_digest_schema_versions() {
     let mut state = Generate(1).digest();
     state.schema_version = 2;
-    let _ = encode_record(&CaptureRecord::new(
+    let record = CaptureRecord::try_new(
         CaptureId::from_bytes([1; 16]),
         DatasetId::from_bytes([2; 16]),
         vec![],
         FullStateDigest(state),
-    ));
+    )
+    .unwrap();
+    assert_eq!(
+        encode_record(&record),
+        Err(EncodeError::DigestSchemaVersion(2))
+    );
 }
 
 #[test]
-#[should_panic(expected = "invalid digest length")]
 fn encoder_rejects_wrong_digest_length() {
-    let mut state = Generate(1).digest();
-    state.bytes.pop();
-    let _ = encode_record(&CaptureRecord::new(
-        CaptureId::from_bytes([1; 16]),
-        DatasetId::from_bytes([2; 16]),
-        vec![],
-        FullStateDigest(state),
-    ));
+    let mut digest = Generate(1).digest();
+    digest.bytes.pop();
+    let manifest = build([Entry {
+        path: EntryPath::new(vec![b"a".to_vec()]).unwrap(),
+        kind: EntryKind::RegularFile {
+            size: 0,
+            digest: ContentDigest(digest),
+        },
+        metadata: EntryMetadata::default(),
+    }]);
+    assert_eq!(
+        encode_manifest(&manifest),
+        Err(EncodeError::DigestLength {
+            expected: 32,
+            actual: 31
+        })
+    );
 }
 
 #[test]
-#[should_panic(expected = "expected distinct parents")]
 fn encoder_rejects_unvalidated_repeated_parents() {
-    let _ = encode_record(&CaptureRecord::new(
-        CaptureId::from_bytes([1; 16]),
+    let capture = CaptureId::from_bytes([1; 16]);
+    let parent = CaptureId::from_bytes([3; 16]);
+    let record = CaptureRecord::new(
+        capture,
         DatasetId::from_bytes([2; 16]),
-        vec![CaptureId::from_bytes([3; 16]); 2],
+        vec![parent; 2],
         FullStateDigest(Generate(1).digest()),
-    ));
+    );
+    assert_eq!(
+        encode_record(&record),
+        Err(EncodeError::Record(CatalogError::RepeatedParent {
+            capture,
+            parent
+        }))
+    );
 }
 
 #[test]
-#[should_panic(expected = "invalid nanosecond offset")]
 fn encoder_rejects_non_normalized_modification_time() {
-    let _ = encode_manifest(&build([Entry {
+    let manifest = build([Entry {
         path: EntryPath::new(vec![b"a".to_vec()]).unwrap(),
         kind: EntryKind::Directory,
         metadata: EntryMetadata {
@@ -301,5 +327,9 @@ fn encoder_rejects_non_normalized_modification_time() {
             }),
             ..EntryMetadata::default()
         },
-    }]));
+    }]);
+    assert_eq!(
+        encode_manifest(&manifest),
+        Err(EncodeError::NanosecondOffset(1_000_000_000))
+    );
 }

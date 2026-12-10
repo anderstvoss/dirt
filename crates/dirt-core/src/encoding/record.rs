@@ -2,31 +2,34 @@ use std::{fmt::Write as _, str::FromStr};
 
 use crate::{digest::FullStateDigest, graph::CaptureRecord};
 
-use super::{DecodeError, Kind, Parsed, at_line, checked_line, digest, object_lines, write_digest};
+use super::{
+    DecodeError, EncodeError, Kind, Parsed, at_line, checked_line, digest, object_lines,
+    write_digest,
+};
 
 const HEADER: &str = "dirt-record 1";
 
 /// Emits the canonical v1 capture record.
 ///
-/// # Panics
+/// # Errors
 ///
-/// Panics if a parent is repeated, the state digest's schema version is not
-/// 1, or its byte length does not match its algorithm.
-#[must_use]
-pub fn encode_record(record: &CaptureRecord) -> String {
-    CaptureRecord::check_parents(record.id(), record.parents()).expect("expected distinct parents");
+/// Returns an error for repeated parents or a state digest outside the v1
+/// encoding.
+pub fn encode_record(record: &CaptureRecord) -> Result<String, EncodeError> {
+    CaptureRecord::check_parents(record.id(), record.parents()).map_err(EncodeError::Record)?;
     let mut out = format!(
         "{HEADER}\nid {}\ndataset {}\nparents",
         record.id(),
         record.dataset()
     );
+    // Formatting into a String cannot fail.
     for parent in record.parents() {
-        write!(out, " {parent}").unwrap();
+        let _ = write!(out, " {parent}");
     }
     out.push_str("\nstate ");
-    write_digest(&mut out, &record.state().0);
+    write_digest(&mut out, &record.state().0)?;
     out.push('\n');
-    out
+    Ok(out)
 }
 
 /// Reads a canonical v1 capture record.

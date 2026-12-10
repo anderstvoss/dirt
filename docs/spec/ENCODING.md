@@ -9,15 +9,30 @@ versions, fields and tokens are errors. A new field requires a new version.
 
 ## Byte strings
 
-For paths, symlink targets, xattr names and values, and hardlink keys, scan left
-to right. If the next bytes form one valid UTF-8 scalar, copy those bytes
-unchanged unless the scalar is U+0000–U+001F, U+007F–U+009F, ASCII space,
-`%`, `/` or `=`. For those scalars, emit each byte as `%XX` with uppercase
+Scan each byte string from left to right. If the next bytes form one valid
+UTF-8 scalar, copy those bytes unless the scalar must be escaped. Every field
+escapes U+0000–U+001F, U+007F–U+009F, ASCII space and `%`. The additional
+escapes depend on the field.
+
+| Field | Also escape | Leave raw |
+| --- | --- | --- |
+| Path component | `/` and `=` | |
+| Hardlink key | `/` and `=` | |
+| Xattr name | `/` and `=` | |
+| Symlink target | | `/` and `=` |
+| Xattr value | | `/` and `=` |
+
+The entire token suffix after `target=` is the symlink target. In an xattr
+token, the first `=` after `x=` separates the name from the value. Neither
+value uses a literal slash or any subsequent equals sign as a separator.
+
+For a scalar that must be escaped, emit each byte as `%XX` with uppercase
 hex. If no valid scalar starts at the current byte, escape that byte and
-advance one byte. This rule preserves malformed UTF-8, including a valid
-scalar immediately after a malformed byte. Escapes must be exact. For example
-`%41`, `%ff` and `%C3%A9` are invalid. No Unicode normalization applies.
-An empty byte string has an empty encoding where the field permits it.
+advance one byte. This preserves malformed UTF-8 and any subsequent valid
+scalars. A reader rejects escapes for bytes the field would emit raw, such
+as `%2F` in a symlink target or `%3D` in an xattr value. No Unicode
+normalization applies. An empty byte string has an empty encoding where the
+field permits it.
 
 ## Scalars
 
@@ -52,7 +67,7 @@ After the path, write one of these kind forms.
 - `d` for a directory.
 - `f SIZE DIGEST` for a regular file with its byte size and content digest.
 - `l target=TARGET` for a symlink. Encode the entire target as a byte string,
-  including any slashes. Preserve absolute, dangling and empty targets.
+  using the escape table. Preserve absolute, dangling and empty targets.
 
 Only these kinds are supported. After the kind, write the following optional
 metadata fields in order. Omit absent fields.
@@ -71,7 +86,7 @@ The following example has two entries and a space in the symlink name.
 ```text
 dirt-manifest 1
 a d mode=755
-a/link%20name l target=missing%2Ffile
+a/link%20name l target=missing/file=sample
 ```
 
 ## Capture record
@@ -95,23 +110,50 @@ state sha256:0000000000000000000000000000000000000000000000000000000000000000
 ## Digest inputs
 
 File content digests hash the exact file bytes with no prefix. Structured
-digests hash the ASCII domain prefix followed immediately by the canonical
-object bytes, including the final LF. The exact v1 prefix bytes are
-`dirt/content-tree/v1`, `dirt/full-state/v1` and `dirt/record/v1`,
-respectively, with no terminator. The full-state input includes manifest
-metadata. The content-tree input includes only paths, kinds, file content
-identities and symlink targets. The record input is the canonical record.
+digests hash the ASCII domain prefix, one LF byte (0A), then the canonical
+object bytes including their final LF. The prefix with its separator is
+`dirt/content-tree/v1\n`, `dirt/full-state/v1\n` or `dirt/record/v1\n`,
+respectively. Here `\n` denotes the single LF byte. The full-state input is
+the complete canonical manifest. The record input is the canonical record.
 
 The hashing interface selects the algorithm independently of the object
 grammar and domain prefixes. SHA-256 is the current default. Adding an
 algorithm registers its tag and digest length while retaining the grammar.
 This increment provides the encoding only.
 
+### Content-tree projection
+
+After the domain prefix and LF, write the canonical v1 manifest with all
+entry metadata omitted. Remove `mode`, `mtime`, the `xattrs` marker and all
+its `x=NAME=VALUE` tokens, and `hardlink`. Keep the `dirt-manifest 1` header,
+path order, entry kinds, regular file sizes and content digests, and raw
+symlink targets in their canonical encoding. Keep all directory entries,
+including empty directories. The root remains implicit. Every line,
+including the last, ends in LF.
+
+Full-state manifest bytes, after the prefix and separator
+
+```text
+dirt-manifest 1
+empty d mode=755
+file f 0 sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 mtime=0.000000000 xattrs x=example=tag=/path hardlink=pair
+link l target=empty/missing
+```
+
+Content-tree manifest bytes, after the prefix and separator
+
+```text
+dirt-manifest 1
+empty d
+file f 0 sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+link l target=empty/missing
+```
+
 ## Open points
 
-- #38 and #14: confirm the exact content-tree byte projection and publish
-  structured digest vectors before freezing v1. Use the full manifest
-  bytes for full-state hashing and test metadata-only changes separately.
+- #38 and #14: implement structured hashing and publish digest vectors
+  before freezing v1. Test that metadata-only changes preserve the
+  content-tree digest and change the full-state digest.
 - #13: define metadata profiles and effective timestamp precision. Preserve
   the observed seconds and nanoseconds until profiles are defined.
 - #16: define Git storage name escaping for the `.git*` family and platform

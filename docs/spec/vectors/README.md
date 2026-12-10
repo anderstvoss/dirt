@@ -15,8 +15,8 @@ storing the input literally would violate the repository's text-file checks.
 | normalization.txt | Distinct NFD and NFC spellings of é. |
 | non-utf8.txt | One invalid byte followed immediately by a valid scalar. |
 | controls.txt | Line feed and a C1 control within a name. |
-| symlinks.txt | Absolute, dangling and empty targets are preserved. |
-| metadata.txt | A hardlink pair with all metadata, including two xattrs in raw order and an empty value. |
+| symlinks.txt | Absolute, dangling and empty targets, with slash and equals raw and reserved bytes escaped. |
+| metadata.txt | A hardlink pair with all metadata, including two xattrs in raw order, an empty value, and slash and equals raw only in the value. |
 | empty-xattrs.txt | Absent xattrs and a present empty xattr map. |
 | record-root.txt | Capture with zero parents. |
 | record-linear.txt | Capture whose only parent is its base. |
@@ -70,3 +70,5 @@ storing the input literally would violate the repository's text-file checks.
 | invalid/record-order.txt | record | Field | 2 | Record fields out of order. |
 | invalid/record-extra.txt | record | Field | 6 | Unexpected content following the state digest. |
 | invalid/record-missing.txt | record | Field | 5 | Missing state digest line. |
+| invalid/escaped-target-slash.txt | manifest | Escape | 2 | Unnecessary slash escape in a symlink target. |
+| invalid/escaped-xattr-equals.txt | manifest | Escape | 2 | Unnecessary equals escape in an xattr value. |

@@ -1,3 +1,3 @@
 dirt-manifest 1
-one f 3 sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef mode=640 mtime=-1.123456789 xattrs x=a= x=%FF=%00%3D%80 hardlink=pair%20one
-two f 3 sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef mode=640 mtime=-1.123456789 xattrs x=a= x=%FF=%00%3D%80 hardlink=pair%20one
+one f 3 sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef mode=640 mtime=-1.123456789 xattrs x=a%2Fb%3Dc= x=%FF=%00=/sample%80 hardlink=pair%20one
+two f 3 sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef mode=640 mtime=-1.123456789 xattrs x=a%2Fb%3Dc= x=%FF=%00=/sample%80 hardlink=pair%20one

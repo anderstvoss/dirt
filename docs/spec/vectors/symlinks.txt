@@ -1,4 +1,4 @@
 dirt-manifest 1
-absolute l target=%2Fexample%2Froot
-dangling l target=missing%2Fa
+absolute l target=/example/root
+dangling l target=missing/a=b%20c%25%FF
 empty l target=

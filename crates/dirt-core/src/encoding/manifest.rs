@@ -9,63 +9,61 @@ use crate::{
 };
 
 use super::{
-    DecodeError, Kind, Parsed, at_line, checked_line, digest, escape, number, object_lines,
-    unescape, write_digest,
+    DecodeError, EncodeError, EscapeSet, Kind, Parsed, at_line, checked_line, digest, escape,
+    number, object_lines, unescape, write_digest,
 };
 
 const HEADER: &str = "dirt-manifest 1";
 
 /// Emits the canonical v1 manifest.
 ///
-/// # Panics
+/// # Errors
 ///
-/// Panics if a digest has a schema version other than 1 or a byte length that
-/// does not match its algorithm, or a modification time has an offset of one
-/// billion nanoseconds or more.
-#[must_use]
-pub fn encode_manifest(manifest: &Manifest) -> String {
+/// Returns an error if an entry kind, digest or modification time is outside
+/// the v1 encoding.
+pub fn encode_manifest(manifest: &Manifest) -> Result<String, EncodeError> {
+    // Formatting into a String cannot fail.
     let mut out = format!("{HEADER}\n");
     for entry in manifest.entries() {
         write_path(&mut out, &entry.path);
         match &entry.kind {
             EntryKind::Directory => out.push_str(" d"),
             EntryKind::RegularFile { size, digest } => {
-                write!(out, " f {size} ").unwrap();
-                write_digest(&mut out, &digest.0);
+                let _ = write!(out, " f {size} ");
+                write_digest(&mut out, &digest.0)?;
             }
             EntryKind::Symlink { target } => {
                 out.push_str(" l target=");
-                escape(&mut out, target);
+                escape(&mut out, target, EscapeSet::Value);
             }
-            EntryKind::Unsupported(_) => unreachable!("validated by ManifestBuilder"),
+            EntryKind::Unsupported(kind) => return Err(EncodeError::UnsupportedKind(*kind)),
         }
         let metadata = &entry.metadata;
         if let Some(mode) = metadata.mode {
-            write!(out, " mode={mode:o}").unwrap();
+            let _ = write!(out, " mode={mode:o}");
         }
         if let Some(mtime) = metadata.mtime {
-            assert!(
-                mtime.nanoseconds < 1_000_000_000,
-                "invalid nanosecond offset"
-            );
-            write!(out, " mtime={}.{:09}", mtime.seconds, mtime.nanoseconds).unwrap();
+            if mtime.nanoseconds >= 1_000_000_000 {
+                return Err(EncodeError::NanosecondOffset(mtime.nanoseconds));
+            }
+            let _ = write!(out, " mtime={}.{:09}", mtime.seconds, mtime.nanoseconds);
         }
         if let Some(xattrs) = &metadata.xattrs {
             out.push_str(" xattrs");
             for (name, value) in xattrs {
                 out.push_str(" x=");
-                escape(&mut out, name);
+                escape(&mut out, name, EscapeSet::NameOrKey);
                 out.push('=');
-                escape(&mut out, value);
+                escape(&mut out, value, EscapeSet::Value);
             }
         }
         if let Some(group) = &metadata.hardlink_group {
             out.push_str(" hardlink=");
-            escape(&mut out, &group.0);
+            escape(&mut out, &group.0, EscapeSet::NameOrKey);
         }
         out.push('\n');
     }
-    out
+    Ok(out)
 }
 
 fn write_path(out: &mut String, path: &EntryPath) {
@@ -73,7 +71,7 @@ fn write_path(out: &mut String, path: &EntryPath) {
         if index != 0 {
             out.push('/');
         }
-        escape(out, name);
+        escape(out, name, EscapeSet::NameOrKey);
     }
 }
 
@@ -124,7 +122,7 @@ fn parse_entry(line: &str) -> Parsed<Entry> {
         .next()
         .ok_or(Kind::Field)?
         .split('/')
-        .map(unescape)
+        .map(|name| unescape(name, EscapeSet::NameOrKey))
         .collect::<Parsed<_>>()?;
     let path = EntryPath::new(components).map_err(Kind::Path)?;
     let kind = match tokens.next().ok_or(Kind::Field)? {
@@ -139,39 +137,38 @@ fn parse_entry(line: &str) -> Parsed<Entry> {
                     .next()
                     .and_then(|s| s.strip_prefix("target="))
                     .ok_or(Kind::Field)?,
+                EscapeSet::Value,
             )?,
         },
         _ => return Err(Kind::EntryKind),
     };
 
     let mut tokens = tokens.peekable();
-    let mut field = |prefix| {
-        let value = tokens.peek()?.strip_prefix(prefix)?;
-        tokens.next();
-        Some(value)
-    };
-    let mode = field("mode=").map(parse_mode).transpose()?;
-    let mtime = field("mtime=").map(parse_mtime).transpose()?;
+    let mode = field_value(&mut tokens, "mode=")
+        .map(parse_mode)
+        .transpose()?;
+    let mtime = field_value(&mut tokens, "mtime=")
+        .map(parse_mtime)
+        .transpose()?;
     let xattrs = if tokens.next_if_eq(&"xattrs").is_some() {
         let mut xattrs = BTreeMap::new();
-        while let Some(token) = tokens.next_if(|token| token.starts_with("x=")) {
-            let (name, value) = token[2..].split_once('=').ok_or(Kind::Field)?;
-            let name = unescape(name)?;
+        while let Some(attribute) = field_value(&mut tokens, "x=") {
+            let (name, value) = attribute.split_once('=').ok_or(Kind::Field)?;
+            let name = unescape(name, EscapeSet::NameOrKey)?;
             if xattrs
                 .last_key_value()
                 .is_some_and(|(previous, _)| previous >= &name)
             {
                 return Err(Kind::XattrOrder);
             }
-            xattrs.insert(name, unescape(value)?);
+            xattrs.insert(name, unescape(value, EscapeSet::Value)?);
         }
         Some(xattrs)
     } else {
         None
     };
-    let hardlink_group = tokens
-        .next_if(|token| token.starts_with("hardlink="))
-        .map(|token| unescape(&token["hardlink=".len()..]).map(HardlinkGroup))
+    let hardlink_group = field_value(&mut tokens, "hardlink=")
+        .map(|key| unescape(key, EscapeSet::NameOrKey).map(HardlinkGroup))
         .transpose()?;
     if tokens.next().is_some() {
         return Err(Kind::Field);
@@ -186,6 +183,15 @@ fn parse_entry(line: &str) -> Parsed<Entry> {
             hardlink_group,
         },
     })
+}
+
+fn field_value<'a>(
+    tokens: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>,
+    prefix: &str,
+) -> Option<&'a str> {
+    let value = tokens.peek()?.strip_prefix(prefix)?;
+    tokens.next();
+    Some(value)
 }
 
 fn parse_mode(token: &str) -> Parsed<u32> {

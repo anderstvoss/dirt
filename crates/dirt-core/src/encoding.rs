@@ -10,9 +10,38 @@ use std::{fmt, fmt::Write as _, str::FromStr};
 
 use crate::{
     digest::DigestValue,
+    graph::CatalogError,
     hash::HashAlgorithm,
-    manifest::{ManifestError, PathError},
+    manifest::{ManifestError, PathError, UnsupportedKind},
 };
+
+/// A model value cannot be represented in the canonical v1 encoding.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EncodeError {
+    Record(CatalogError),
+    DigestSchemaVersion(u32),
+    DigestLength { expected: usize, actual: usize },
+    NanosecondOffset(u32),
+    UnsupportedKind(UnsupportedKind),
+}
+
+impl fmt::Display for EncodeError {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Record(error) => error.fmt(out),
+            Self::DigestSchemaVersion(version) => {
+                write!(out, "v1 encoding requires digest schema 1, got {version}")
+            }
+            Self::DigestLength { expected, actual } => {
+                write!(out, "expected {expected} digest bytes, got {actual}")
+            }
+            Self::NanosecondOffset(nanos) => write!(out, "invalid nanosecond offset {nanos}"),
+            Self::UnsupportedKind(kind) => write!(out, "unsupported entry kind {kind:?}"),
+        }
+    }
+}
+
+impl std::error::Error for EncodeError {}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DecodeError {
@@ -113,16 +142,26 @@ fn number<T: FromStr + ToString>(token: &str) -> Parsed<T> {
     Ok(value)
 }
 
-fn write_digest(out: &mut String, value: &DigestValue) {
+fn write_digest(out: &mut String, value: &DigestValue) -> Result<(), EncodeError> {
     let (tag, len) = match value.algorithm {
         HashAlgorithm::Sha256 => ("sha256", 32),
     };
-    assert_eq!(value.schema_version, 1, "expected a v1 digest");
-    assert_eq!(value.bytes.len(), len, "invalid digest length");
-    write!(out, "{tag}:").unwrap();
-    for byte in &value.bytes {
-        write!(out, "{byte:02x}").unwrap();
+    if value.schema_version != 1 {
+        return Err(EncodeError::DigestSchemaVersion(value.schema_version));
     }
+    if value.bytes.len() != len {
+        return Err(EncodeError::DigestLength {
+            expected: len,
+            actual: value.bytes.len(),
+        });
+    }
+    out.push_str(tag);
+    out.push(':');
+    // Formatting into a String cannot fail.
+    for byte in &value.bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    Ok(())
 }
 
 fn digest(token: &str) -> Parsed<DigestValue> {
@@ -131,13 +170,19 @@ fn digest(token: &str) -> Parsed<DigestValue> {
         "sha256" => (HashAlgorithm::Sha256, 32),
         _ => return Err(Kind::UnknownAlgorithm),
     };
-    if hex.len() != 2 * len || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+    if hex.len() != 2 * len {
         return Err(Kind::Digest);
     }
-    let bytes = (0..hex.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("validated hex"))
-        .collect();
+    let nibble = |byte| match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        _ => Err(Kind::Digest),
+    };
+    let (pairs, _) = hex.as_bytes().as_chunks::<2>();
+    let bytes = pairs
+        .iter()
+        .map(|&[high, low]| Ok((nibble(high)? << 4) | nibble(low)?))
+        .collect::<Parsed<_>>()?;
     Ok(DigestValue {
         algorithm,
         schema_version: 1,
@@ -145,24 +190,33 @@ fn digest(token: &str) -> Parsed<DigestValue> {
     })
 }
 
-fn escape(out: &mut String, bytes: &[u8]) {
+#[derive(Clone, Copy)]
+enum EscapeSet {
+    NameOrKey,
+    Value,
+}
+
+fn escape(out: &mut String, bytes: &[u8], set: EscapeSet) {
+    // Formatting into a String cannot fail.
     for chunk in bytes.utf8_chunks() {
         for scalar in chunk.valid().chars() {
-            if matches!(scalar, '\u{0}'..='\u{1f}' | '\u{7f}'..='\u{9f}' | ' ' | '%' | '/' | '=') {
+            if matches!(scalar, '\u{0}'..='\u{1f}' | '\u{7f}'..='\u{9f}' | ' ' | '%')
+                || (matches!(set, EscapeSet::NameOrKey) && matches!(scalar, '/' | '='))
+            {
                 for byte in scalar.encode_utf8(&mut [0; 4]).bytes() {
-                    write!(out, "%{byte:02X}").unwrap();
+                    let _ = write!(out, "%{byte:02X}");
                 }
             } else {
                 out.push(scalar);
             }
         }
         for byte in chunk.invalid() {
-            write!(out, "%{byte:02X}").unwrap();
+            let _ = write!(out, "%{byte:02X}");
         }
     }
 }
 
-fn unescape(token: &str) -> Parsed<Vec<u8>> {
+fn unescape(token: &str, set: EscapeSet) -> Parsed<Vec<u8>> {
     let mut raw = Vec::with_capacity(token.len());
     let mut bytes = token.bytes();
     while let Some(byte) = bytes.next() {
@@ -178,7 +232,7 @@ fn unescape(token: &str) -> Parsed<Vec<u8>> {
         }
     }
     let mut canonical = String::with_capacity(token.len());
-    escape(&mut canonical, &raw);
+    escape(&mut canonical, &raw, set);
     if canonical != token {
         return Err(Kind::Escape);
     }
