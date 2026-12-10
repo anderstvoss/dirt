@@ -128,6 +128,7 @@ pub enum Error {
     NamespaceUnavailable,
     Shadowed(ShadowedPath),
     SnapshotPaths(SnapshotId),
+    SnapshotMetadata(SnapshotId),
     UnmappedOwnership {
         path: EntryPath,
         owner: Ownership,
@@ -273,10 +274,11 @@ impl Repository {
         })
     }
 
-    /// Opt in to exposing the absolute staging path if namespace setup is unavailable.
+    /// Opt in to exposing the absolute staging path and native account name
+    /// if namespace setup is unavailable.
     #[must_use]
-    pub fn allow_visible_staging_path(mut self, allow: bool) -> Self {
-        self.cli.mount.allow_visible = allow;
+    pub fn allow_visible_backup_identity(mut self, allow: bool) -> Self {
+        self.cli.mount.allow_visible_identity = allow;
         self
     }
 

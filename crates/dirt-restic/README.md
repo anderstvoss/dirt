@@ -16,8 +16,21 @@ creation in the host's root filesystem, and the mount disappears with
 the namespace. Restic backs up `.` from there, so `paths` contains exactly
 `["/srv"]` and the snapshot trees still have `/data` and `/meta` roots.
 Native recovery uses `restic restore <id> --include /data`. The input-path
-check applies to the complete and record backups. Restic also has
-separate native snapshot metadata, including its own account field.
+check applies to the complete and record backups.
+
+The private namespace also bind-mounts synthetic `passwd` and `group`
+files over their standard Linux locations. Restic 0.20.0 uses Go's
+`os/user.Current`; setting environment variables alone left the native
+account name in the snapshot on the tested build. The synthetic entries
+resolve the existing numeric UID and primary GID to `dirt`. The process
+uses `USER=dirt`, `LOGNAME=dirt`, and a neutral `HOME`. Use explicit
+credentials or configuration for backend helpers that ordinarily
+search the user's home directory. An absolute `RESTIC_CACHE_DIR` is
+honored. The default private cache is outside the archived tree.
+
+Before publication, both backups must report the expected input path,
+the original numeric UID/GID, the hostname `dirt`, no exclude patterns,
+and UTC timestamps. Private backups must also report username `dirt`.
 
 Non-root backups use `--user --map-current-user --keep-caps --mount`,
 and drop the namespace capabilities before starting Restic. The adapter
@@ -33,11 +46,35 @@ adapter checks direct paths and aliases. It requires an empty `/srv` to
 avoid shadowing indirect dependencies of opaque commands and backends.
 
 A missing or unavailable namespace returns `Error::NamespaceUnavailable`.
-A caller may choose `allow_visible_staging_path(true)` to back up directly
-if namespace setup is unavailable. This exposes the absolute scratch
-path to readers of the repository. Shadowing and backup or verification
-failures still return errors. Restore, listing and other reads use Restic
-directly and require no namespace tools.
+A caller may choose `allow_visible_backup_identity(true)` to back up
+directly if namespace setup is unavailable. This exposes the absolute
+scratch path and native account name to readers of the repository.
+Shadowing and backup or verification failures still return errors.
+Restore, listing and other reads use Restic directly and require no
+namespace tools.
+
+### Snapshot metadata inventory
+
+Inventory from a synthetic complete snapshot and its promoted record
+using Restic 0.20.0. `restic snapshots --json` includes every field shown
+here when present. `restic cat snapshot <id>` omits the list-only `id`
+and `short_id`, which are derived from the snapshot object ID.
+
+| Field | Placeholder or default | Meaning and privacy treatment |
+| --- | --- | --- |
+| `username` | `<account>` → `dirt` | Native account name is replaced for private backups. |
+| `hostname` | `<host>` → `dirt` | Fixed label supplied to Restic. |
+| `paths` | `["<staging-path>"]` → `["/srv"]` | Private backups use a fixed input path. The tree retains native `/data` and `/meta`. |
+| `uid`, `gid` | `<uid>`, `<gid>` | Real numeric identity. Restic omits zero values. |
+| `time`, `summary.backup_start`, `summary.backup_end` | `<UTC timestamp>` | Backup timing is retained. The local timezone offset is removed. |
+| `excludes` | `<absent>` | Patterns could disclose names or paths. The adapter supplies none and rejects a nonempty list. |
+| `program_version` | `<Restic version>` | Backend version retained for interpretation. |
+| `id`, `short_id`, `tree` | `<snapshot ID>`, `<short ID>`, `<tree ID>` | Native object identifiers. |
+| `original` | `<previous snapshot ID>` | Present on the promoted record in the observed output. |
+| `parent` | `<absent>` | Full-read backups use no parent. |
+| `tags` | `<capture tags>` | Capture and dataset UUIDs, format, and publication role. |
+| Other `summary` fields | `<counts and byte totals>` | `files_new`, `files_changed`, `files_unmodified`, `dirs_new`, `dirs_changed`, `dirs_unmodified`, `data_blobs`, `tree_blobs`, `data_added`, `data_added_packed`, `total_files_processed`, `total_bytes_processed`. |
+
 
 ## Verification and publication
 

@@ -234,9 +234,11 @@ fn mount_commands_select_identity_and_private_propagation() {
     let backup = std::process::Command::new("restic");
     let mount = Mount::default();
     let stage = Path::new("fixture-stage");
-    let root = mount.command(stage, &backup, Identity { uid: 0, gid: 0 });
+    let accounts = Path::new("fixture-accounts");
+    let root = mount.command(stage, accounts, &backup, Identity { uid: 0, gid: 0 });
     let user = mount.command(
         stage,
+        accounts,
         &backup,
         Identity {
             uid: 1000,
@@ -266,14 +268,45 @@ fn mount_commands_select_identity_and_private_propagation() {
         "fixture-stage".into(),
         "/srv".into(),
         "root".into(),
+        "fixture-accounts".into(),
         "restic".into()
     ]));
     assert!(args(&user).ends_with(&[
         "fixture-stage".into(),
         "/srv".into(),
         "user".into(),
+        "fixture-accounts".into(),
         "restic".into()
     ]));
+    for command in [&root, &user] {
+        let environment = command
+            .get_envs()
+            .collect::<std::collections::BTreeMap<_, _>>();
+        for (name, value) in [
+            ("USER", "dirt"),
+            ("LOGNAME", "dirt"),
+            ("HOME", "/nonexistent"),
+            ("TZ", "UTC"),
+        ] {
+            assert_eq!(
+                environment
+                    .get(std::ffi::OsStr::new(name))
+                    .copied()
+                    .flatten(),
+                Some(std::ffi::OsStr::new(value))
+            );
+        }
+        assert!(
+            args(command)
+                .iter()
+                .any(|arg| arg.contains(r#""$accounts/passwd" /etc/passwd"#))
+        );
+        assert!(
+            args(command)
+                .iter()
+                .any(|arg| arg.contains(r#""$accounts/group" /etc/group"#))
+        );
+    }
 }
 
 #[test]
@@ -344,7 +377,7 @@ fn visible_path_is_an_explicit_opt_in() {
             .mount
             .allows_fallback(&Error::NamespaceUnavailable)
     );
-    let opted_in = make_repo().allow_visible_staging_path(true);
+    let opted_in = make_repo().allow_visible_backup_identity(true);
     assert!(
         opted_in
             .cli
@@ -480,4 +513,74 @@ fn restic_json_ownership_matches_raw_collisions_by_inode() {
         report.differences[0].field,
         Field::Ownership { .. }
     ));
+}
+
+#[test]
+fn generated_account_files_preserve_process_ids() {
+    let scratch = Scratch::new(&env::temp_dir()).unwrap();
+    for (identity, passwd, group) in [
+        (
+            Identity { uid: 0, gid: 0 },
+            "dirt:x:0:0:dirt:/nonexistent:/bin/false\n",
+            "dirt:x:0:\n",
+        ),
+        (
+            Identity {
+                uid: 1234,
+                gid: 4321,
+            },
+            "dirt:x:1234:4321:dirt:/nonexistent:/bin/false\n",
+            "dirt:x:4321:\n",
+        ),
+    ] {
+        identity.write_accounts(&scratch.0).unwrap();
+        assert_eq!(
+            fs::read_to_string(scratch.0.join("passwd")).unwrap(),
+            passwd
+        );
+        assert_eq!(fs::read_to_string(scratch.0.join("group")).unwrap(), group);
+    }
+}
+
+#[test]
+fn backup_metadata_refuses_unexpected_identity_or_offset() {
+    let make = |extra: &str, path: &str, user: &str, host: &str, times: &str| {
+        let json = format!(
+            r#"{{"id":"{}","paths":["{path}"],"username":"{user}","hostname":"{host}","time":"{times}","summary":{{"backup_start":"{times}","backup_end":"{times}"}}{extra}}}"#,
+            test_snapshot().as_str()
+        );
+        Snapshot::from_metadata(json::parse(json.as_bytes()).unwrap()).unwrap()
+    };
+    let target = Path::new("/srv");
+    let root = Identity { uid: 0, gid: 0 };
+    let utc = "2026-01-01T00:00:00Z";
+    make("", "/srv", "dirt", "dirt", utc)
+        .verify_backup_metadata(target, root, true)
+        .unwrap();
+    for snapshot in [
+        make("", "/srv", "fixture-user", "dirt", utc),
+        make("", "/srv", "dirt", "fixture-host", utc),
+        make("", "/srv", "dirt", "dirt", "2026-01-01T00:00:00-05:00"),
+        make(r#","uid":12"#, "/srv", "dirt", "dirt", utc),
+        make(r#","gid":12"#, "/srv", "dirt", "dirt", utc),
+        make(
+            r#","excludes":["fixture-pattern"]"#,
+            "/srv",
+            "dirt",
+            "dirt",
+            utc,
+        ),
+    ] {
+        assert!(matches!(
+            snapshot.verify_backup_metadata(target, root, true),
+            Err(Error::SnapshotMetadata(_))
+        ));
+    }
+    assert!(matches!(
+        make("", "/fixture", "dirt", "dirt", utc).verify_backup_metadata(target, root, true),
+        Err(Error::SnapshotPaths(_))
+    ));
+    make("", "/fixture", "fixture-user", "dirt", utc)
+        .verify_backup_metadata(Path::new("/fixture"), root, false)
+        .unwrap();
 }

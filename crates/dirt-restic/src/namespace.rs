@@ -1,6 +1,7 @@
 //! Run backups with a stable input path without changing the host mount table.
 
 use std::{
+    env,
     ffi::OsStr,
     fs, io,
     os::unix::ffi::OsStrExt,
@@ -11,6 +12,8 @@ use std::{
 use crate::{Error, ShadowedPath};
 
 pub(crate) const TARGET: &str = "/srv";
+pub(crate) const ACCOUNT: &str = "dirt";
+const HOME: &str = "/nonexistent";
 pub(crate) const READY: &[u8] = b"dirt-restic namespace ready\n";
 
 const SCRIPT: &str = r#"
@@ -18,8 +21,11 @@ set -eu
 stage=$1
 target=$2
 kind=$3
-shift 3
+accounts=$4
+shift 4
 mount -i -n --bind -- "$stage" "$target"
+mount -i -n --bind -- "$accounts/passwd" /etc/passwd
+mount -i -n --bind -- "$accounts/group" /etc/group
 cd "$target"
 # Emit the marker only after namespace setup and privilege dropping succeeded.
 run='printf "dirt-restic namespace ready\n"; exec "$@"'
@@ -37,6 +43,22 @@ pub(crate) struct Identity {
 }
 
 impl Identity {
+    fn passwd(self) -> String {
+        format!(
+            "{ACCOUNT}:x:{}:{}:{ACCOUNT}:{HOME}:/bin/false\n",
+            self.uid, self.gid
+        )
+    }
+
+    fn group(self) -> String {
+        format!("{ACCOUNT}:x:{}:\n", self.gid)
+    }
+
+    pub(crate) fn write_accounts(self, directory: &Path) -> io::Result<()> {
+        fs::write(directory.join("passwd"), self.passwd())?;
+        fs::write(directory.join("group"), self.group())
+    }
+
     pub(crate) fn read() -> io::Result<Self> {
         let status = fs::read_to_string("/proc/self/status")?;
         let id = |label| {
@@ -116,24 +138,30 @@ pub(crate) fn check_words(
 
 pub(crate) struct Mount {
     pub(crate) program: PathBuf,
-    pub(crate) allow_visible: bool,
+    pub(crate) allow_visible_identity: bool,
 }
 
 impl Default for Mount {
     fn default() -> Self {
         Self {
             program: "unshare".into(),
-            allow_visible: false,
+            allow_visible_identity: false,
         }
     }
 }
 
 impl Mount {
     pub(crate) fn allows_fallback(&self, error: &Error) -> bool {
-        self.allow_visible && matches!(error, Error::NamespaceUnavailable)
+        self.allow_visible_identity && matches!(error, Error::NamespaceUnavailable)
     }
 
-    pub(crate) fn command(&self, stage: &Path, backup: &Command, identity: Identity) -> Command {
+    pub(crate) fn command(
+        &self,
+        stage: &Path,
+        accounts: &Path,
+        backup: &Command,
+        identity: Identity,
+    ) -> Command {
         let mut command = Command::new(&self.program);
         let kind = if identity.uid == 0 {
             "root"
@@ -155,6 +183,7 @@ impl Mount {
             ])
             .arg(stage)
             .args([TARGET, kind])
+            .arg(accounts)
             .arg(backup.get_program())
             .args(backup.get_args())
             .stdin(Stdio::null());
@@ -164,6 +193,16 @@ impl Mount {
             } else {
                 command.env_remove(name);
             }
+        }
+        command
+            .env("USER", ACCOUNT)
+            .env("LOGNAME", ACCOUNT)
+            .env("HOME", HOME)
+            .env("TZ", "UTC");
+        // A neutral HOME may not exist. Keep a default cache outside the
+        // archived staging tree, while honoring an explicit Restic cache.
+        if env::var_os("RESTIC_CACHE_DIR").is_none_or(|value| !Path::new(&value).is_absolute()) {
+            command.env("RESTIC_CACHE_DIR", accounts.join("cache"));
         }
         command
     }

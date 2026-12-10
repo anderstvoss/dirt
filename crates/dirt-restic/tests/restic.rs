@@ -224,6 +224,13 @@ fn publish_list_restore_round_trip() {
     for id in [complete, publication.value.record.as_str()] {
         let snapshot = String::from_utf8(lab.run(&["snapshots", "--json", id]).stdout).unwrap();
         assert!(snapshot.contains(r#""paths":["/srv"]"#));
+        assert!(snapshot.contains(r#""username":"dirt""#));
+        assert!(snapshot.contains(r#""hostname":"dirt""#));
+        assert!(!snapshot.contains(r#""excludes":"#));
+        assert_eq!(snapshot.matches("Z\"").count(), 3);
+        let native = String::from_utf8(lab.run(&["cat", "snapshot", id]).stdout).unwrap();
+        assert!(native.contains(r#""username": "dirt""#));
+        assert!(native.contains(r#""hostname": "dirt""#));
         assert!(!snapshot.contains(lab.root.to_str().unwrap()));
     }
     // Compare a regular node's numeric owner independently of adapter readback.
@@ -463,17 +470,21 @@ fn unavailable_namespace_fails_closed_and_visible_path_requires_opt_in() {
     ));
     assert_eq!(lab.run(&["snapshots", "--json"]).stdout, b"[]\n");
     let outcome = adapter
-        .allow_visible_staging_path(true)
+        .allow_visible_backup_identity(true)
         .publish_capture(&source, &record, &manifest, Some(&observations))
         .unwrap()
         .value;
+    let native = String::from_utf8(successful(Command::new("id").arg("-un")).stdout).unwrap();
+    let account = format!(r#""username":"{}""#, native.trim());
     for snapshot in [outcome.complete, outcome.record] {
         let output = lab.run(&["snapshots", "--json", snapshot.as_str()]).stdout;
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains(lab.root.to_str().unwrap()));
         assert!(
-            String::from_utf8(output)
-                .unwrap()
-                .contains(lab.root.to_str().unwrap())
+            output.contains(&account),
+            "visible backup should retain the native account"
         );
+        assert!(output.contains(r#""hostname":"dirt""#));
     }
 }
 
@@ -596,4 +607,36 @@ fn restore_leaves_destination_empty_on_content_mismatch() {
     assert_eq!(report.differences.len(), 1);
     assert_eq!(report.differences[0].field, Field::Digest);
     assert_eq!(fs::read_dir(destination).unwrap().count(), 0);
+}
+
+#[test]
+#[ignore = "requires DIRT_TEST_RESTIC"]
+fn unexpected_pending_record_account_prevents_promotion() {
+    let lab = Lab::new();
+    let (source, manifest, record, observations) = lab.sample();
+    let wrapper = lab.root.join("restic-wrapper");
+    symlink(&lab.restic, lab.root.join("real-restic")).unwrap();
+    fs::write(&wrapper, r#"#!/bin/sh
+real="$(dirname "$0")/real-restic"
+case " $* " in
+    *" snapshots --json "*)
+        result=$("$real" "$@") || exit
+        case "$result" in
+            *dirt-role=pending-record*) printf '%s\n' "$result" | sed 's/"username":"dirt"/"username":"fixture-account"/g' ;;
+            *) printf '%s\n' "$result" ;;
+        esac ;;
+    *) exec "$real" "$@" ;;
+esac
+"#).unwrap();
+    fs::set_permissions(&wrapper, Permissions::from_mode(0o700)).unwrap();
+    let adapter = lab.adapter(&wrapper).allow_visible_backup_identity(true);
+    let error = adapter
+        .publish_capture(&source, &record, &manifest, Some(&observations))
+        .unwrap_err();
+    assert!(matches!(error.error, Error::SnapshotMetadata(_)));
+    assert_eq!(
+        lab.run(&["snapshots", "--json", "--tag", "dirt-role=record"])
+            .stdout,
+        b"[]\n"
+    );
 }

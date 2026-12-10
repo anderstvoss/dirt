@@ -8,7 +8,9 @@ use std::{
 use dirt_core::manifest::Ownership;
 
 use crate::{
-    Error, Exit, PasswordSource, ShadowedPath, SnapshotId, json,
+    Error, Exit, PasswordSource, ShadowedPath, SnapshotId,
+    acquire::Scratch,
+    json,
     namespace::{self, Identity, Mount},
 };
 
@@ -23,7 +25,79 @@ pub(crate) struct Cli {
 pub(crate) struct Snapshot {
     pub(crate) id: SnapshotId,
     pub(crate) tags: Vec<String>,
-    pub(crate) paths: Option<Vec<String>>,
+    metadata: json::Value,
+}
+
+impl Snapshot {
+    pub(crate) fn from_metadata(metadata: json::Value) -> Result<Self, Error> {
+        let id = metadata
+            .get("id")
+            .and_then(json::Value::text)
+            .and_then(SnapshotId::parse)
+            .ok_or(Error::Protocol("snapshot ID"))?;
+        let tags = metadata
+            .get("tags")
+            .and_then(json::Value::array)
+            .map_or_else(Vec::new, |tags| {
+                tags.iter()
+                    .filter_map(json::Value::text)
+                    .map(str::to_owned)
+                    .collect()
+            });
+        Ok(Self { id, tags, metadata })
+    }
+
+    pub(crate) fn verify_backup_metadata(
+        &self,
+        expected_path: &Path,
+        identity: Identity,
+        private: bool,
+    ) -> Result<(), Error> {
+        let path_matches = self
+            .metadata
+            .get("paths")
+            .and_then(json::Value::array)
+            .is_some_and(|paths| match paths {
+                [path] => path
+                    .text()
+                    .is_some_and(|path| Path::new(path).as_os_str() == expected_path.as_os_str()),
+                _ => false,
+            });
+        if !path_matches {
+            return Err(Error::SnapshotPaths(self.id.clone()));
+        }
+        let field = |key| self.metadata.get(key).and_then(json::Value::text);
+        let id_matches = |key, expected| {
+            // Restic omits numeric zero fields.
+            self.metadata
+                .get(key)
+                .map_or(expected == 0, |value| value.unsigned() == Some(expected))
+        };
+        let excludes_empty = self
+            .metadata
+            .get("excludes")
+            .is_none_or(|value| value.array().is_some_and(<[json::Value]>::is_empty));
+        let summary = self.metadata.get("summary");
+        let summary_time = |key| {
+            summary
+                .and_then(|value| value.get(key))
+                .and_then(json::Value::text)
+        };
+        let utc = |value: Option<&str>| value.is_some_and(|value| value.ends_with('Z'));
+        let utc_times = utc(field("time"))
+            && utc(summary_time("backup_start"))
+            && utc(summary_time("backup_end"));
+        if field("hostname") != Some(namespace::ACCOUNT)
+            || !excludes_empty
+            || !id_matches("uid", identity.uid)
+            || !id_matches("gid", identity.gid)
+            || !utc_times
+            || (private && field("username") != Some(namespace::ACCOUNT))
+        {
+            return Err(Error::SnapshotMetadata(self.id.clone()));
+        }
+        Ok(())
+    }
 }
 
 impl Cli {
@@ -109,12 +183,28 @@ impl Cli {
         self.check_shadowed(root, target)?;
         let mut command = self.repo_command();
         command.current_dir(root).args([
-            "backup", "--json", "--force", "--host", "dirt", "--tag", tag, "--", ".",
+            "backup",
+            "--json",
+            "--force",
+            "--host",
+            namespace::ACCOUNT,
+            "--tag",
+            tag,
+            "--",
+            ".",
         ]);
         let private = namespace::check_mount(target).and_then(|()| {
+            for identity_file in ["/etc/passwd", "/etc/group"] {
+                self.check_shadowed(root, Path::new(identity_file))?;
+            }
+            let parent = root
+                .parent()
+                .ok_or(Error::Protocol("backup staging parent"))?;
+            let account_files = Scratch::new(parent)?;
+            identity.write_accounts(&account_files.0)?;
             let mut output = self
                 .mount
-                .command(root, &command, identity)
+                .command(root, &account_files.0, &command, identity)
                 .output()
                 .map_err(|_| Error::NamespaceUnavailable)?;
             if !output.stdout.starts_with(namespace::READY) {
@@ -123,27 +213,22 @@ impl Cli {
             output.stdout.drain(..namespace::READY.len());
             Ok(output)
         });
-        let (output, expected_path) = match private {
-            Ok(output) => (output, target),
-            Err(error) if self.mount.allows_fallback(&error) => (command.output()?, root),
+        let (output, expected_path, private) = match private {
+            Ok(output) => (output, target, true),
+            Err(error) if self.mount.allows_fallback(&error) => {
+                (command.env("TZ", "UTC").output()?, root, false)
+            }
             Err(error) => return Err(error),
         };
         let stdout = checked(output, "backup")?;
         let id = message_id(&stdout, "summary", "snapshot_id")
             .ok_or(Error::Protocol("backup summary"))?;
-        let expected = expected_path
-            .to_str()
-            .ok_or_else(|| Error::SnapshotPaths(id.clone()))?;
-        let snapshots = self.snapshots(&[id.as_str()])?;
-        if !snapshots.iter().any(|snapshot| {
-            snapshot.id == id
-                && snapshot
-                    .paths
-                    .as_deref()
-                    .is_some_and(|paths| paths == [expected])
-        }) {
-            return Err(Error::SnapshotPaths(id));
-        }
+        let snapshot = self
+            .snapshots(&[id.as_str()])?
+            .into_iter()
+            .find(|snapshot| snapshot.id == id)
+            .ok_or_else(|| Error::SnapshotMetadata(id.clone()))?;
+        snapshot.verify_backup_metadata(expected_path, identity, private)?;
         Ok(id)
     }
 
@@ -198,37 +283,10 @@ impl Cli {
             "snapshots",
         )?;
         let value = json::parse(&stdout).map_err(|_| Error::Protocol("snapshots JSON"))?;
-        value
-            .array()
-            .ok_or(Error::Protocol("snapshot list"))?
-            .iter()
-            .map(|entry| {
-                let id = entry
-                    .get("id")
-                    .and_then(json::Value::text)
-                    .and_then(SnapshotId::parse)
-                    .ok_or(Error::Protocol("snapshot ID"))?;
-                let tags = match entry.get("tags") {
-                    Some(field) => field.array().map_or_else(Vec::new, |tags| {
-                        tags.iter()
-                            .filter_map(json::Value::text)
-                            .map(str::to_owned)
-                            .collect()
-                    }),
-                    None => Vec::new(),
-                };
-                let paths = entry
-                    .get("paths")
-                    .and_then(json::Value::array)
-                    .and_then(|values| {
-                        values
-                            .iter()
-                            .map(|value| value.text().map(str::to_owned))
-                            .collect()
-                    });
-                Ok(Snapshot { id, tags, paths })
-            })
-            .collect()
+        let json::Value::Array(entries) = value else {
+            return Err(Error::Protocol("snapshot list"));
+        };
+        entries.into_iter().map(Snapshot::from_metadata).collect()
     }
 
     pub(crate) fn dump(&self, id: &SnapshotId, path: &str) -> Result<Vec<u8>, Error> {
