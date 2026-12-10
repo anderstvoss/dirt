@@ -11,7 +11,7 @@ use dirt_core::{
     hash::HashAlgorithm,
     identity::{CaptureId, DatasetId},
     manifest::{Entry, EntryKind, EntryMetadata, EntryPath, Manifest, ManifestBuilder},
-    state::full_state_digest,
+    state::{full_state_digest, record_digest},
 };
 use dirt_store::{Store, StoreError};
 
@@ -42,6 +42,10 @@ impl Fixture {
 
     fn record_path(&self, id: CaptureId) -> PathBuf {
         self.0.join("records").join(id.to_string())
+    }
+
+    fn record_digest_path(&self, id: CaptureId) -> PathBuf {
+        self.0.join("record-digests").join(id.to_string())
     }
 
     fn manifest_path(&self, digest: &FullStateDigest) -> PathBuf {
@@ -236,7 +240,7 @@ fn reports_unknown_record_filename() {
 }
 
 #[test]
-fn rejects_uppercase_record_and_manifest_names() {
+fn listing_rejects_uppercase_and_direct_lookup_verifies_resolved_aliases() {
     let fixture = Fixture::new();
     let store = fixture.store();
     let capture = record(0xab, DATASET, vec![]);
@@ -247,9 +251,11 @@ fn rejects_uppercase_record_and_manifest_names() {
     let uppercase = path.with_file_name(capture.id().to_string().to_ascii_uppercase());
     fs::write(&uppercase, bytes).unwrap();
     assert!(matches!(store.record_ids(), Err(StoreError::InvalidName(path)) if path == uppercase));
-    assert!(
-        matches!(store.get_record(capture.id()), Err(StoreError::InvalidName(path)) if path == uppercase)
-    );
+    match store.get_record(capture.id()) {
+        Ok(found) => assert_eq!(found, capture),
+        Err(StoreError::Io(error)) => assert_eq!(error.kind(), io::ErrorKind::NotFound),
+        result => panic!("unexpected alias lookup result: {result:?}"),
+    }
 
     let digest = store.put_manifest(&manifest(0o755)).unwrap();
     let path = fixture.manifest_path(&digest);
@@ -258,9 +264,11 @@ fn rejects_uppercase_record_and_manifest_names() {
     let (_, hex) = digest_parts(&digest.0).unwrap();
     let uppercase = path.with_file_name(hex.to_ascii_uppercase());
     fs::write(&uppercase, bytes).unwrap();
-    assert!(
-        matches!(store.get_manifest(&digest), Err(StoreError::InvalidName(path)) if path == uppercase)
-    );
+    match store.get_manifest(&digest) {
+        Ok(found) => assert_eq!(found, manifest(0o755)),
+        Err(StoreError::Io(error)) => assert_eq!(error.kind(), io::ErrorKind::NotFound),
+        result => panic!("unexpected alias lookup result: {result:?}"),
+    }
 }
 
 #[test]
@@ -276,8 +284,9 @@ fn identical_puts_are_no_ops_and_conflicts_preserve_the_existing_bytes() {
 
     let conflicting = record(1, OTHER_DATASET, vec![]);
     let path = fixture.record_path(capture.id());
+    let sidecar = fixture.record_digest_path(capture.id());
     assert!(
-        matches!(store.put_record(&conflicting), Err(StoreError::Conflict(found)) if found == path)
+        matches!(store.put_record(&conflicting), Err(StoreError::Conflict(found)) if found == sidecar)
     );
     assert_eq!(store.get_record(capture.id()).unwrap(), capture);
     assert_eq!(
@@ -399,10 +408,258 @@ fn rejects_symlinks_in_store_owned_locations() {
     ));
 
     let manifests = fixture.0.join("manifests");
+    let target_entries = fs::read_dir(&target.0).unwrap().count();
     symlink(&target.0, &manifests).unwrap();
     assert!(matches!(
         store.put_manifest(&manifest(0o755)),
         Err(StoreError::UnexpectedFileType(path)) if path == manifests
     ));
-    assert_eq!(fs::read_dir(&target.0).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(&target.0).unwrap().count(), target_entries);
+}
+
+fn record_digest_text(capture: &CaptureRecord) -> String {
+    let digest = record_digest(capture, ALGORITHM).unwrap();
+    let (algorithm, hex) = digest_parts(&digest.0).unwrap();
+    format!("{algorithm}:{hex}\n")
+}
+
+#[test]
+fn parent_id_edit_is_detected_by_lookup_and_rebuild() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let capture = record(1, DATASET, vec![id(2)]);
+    store.put_record(&capture).unwrap();
+    let path = fixture.record_path(capture.id());
+    let mut edited = fs::read(&path).unwrap();
+    let parent = edited
+        .windows(b"parents ".len())
+        .position(|field| field == b"parents ")
+        .unwrap();
+    edited[parent + b"parents ".len()] ^= 1;
+    fs::write(&path, edited).unwrap();
+
+    assert!(
+        matches!(store.get_record(capture.id()), Err(StoreError::RecordDigestMismatch { id, .. }) if id == capture.id())
+    );
+    assert!(
+        matches!(store.rebuild_catalog(DATASET), Err(StoreError::RecordDigestMismatch { id, .. }) if id == capture.id())
+    );
+}
+
+#[test]
+fn state_digest_edit_is_detected_even_with_canonical_text() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let capture = record(1, DATASET, vec![]);
+    store.put_record(&capture).unwrap();
+    let path = fixture.record_path(capture.id());
+    let mut edited = fs::read(&path).unwrap();
+    let hex_start = edited.iter().position(|byte| *byte == b':').unwrap() + 1;
+    edited[hex_start] = if edited[hex_start] == b'0' {
+        b'1'
+    } else {
+        b'0'
+    };
+    fs::write(&path, edited).unwrap();
+
+    assert!(
+        matches!(store.get_record(capture.id()), Err(StoreError::RecordDigestMismatch { id, .. }) if id == capture.id())
+    );
+    assert!(
+        matches!(store.rebuild_catalog(DATASET), Err(StoreError::RecordDigestMismatch { id, .. }) if id == capture.id())
+    );
+}
+
+#[test]
+fn existing_record_without_sidecar_is_rejected() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let capture = record(1, DATASET, vec![]);
+    store.put_record(&capture).unwrap();
+    let sidecar = fixture.record_digest_path(capture.id());
+    fs::remove_file(&sidecar).unwrap();
+
+    assert!(
+        matches!(store.get_record(capture.id()), Err(StoreError::MissingRecordDigest(id)) if id == capture.id())
+    );
+    assert!(
+        matches!(store.rebuild_catalog(DATASET), Err(StoreError::MissingRecordDigest(id)) if id == capture.id())
+    );
+    assert!(
+        matches!(store.put_record(&capture), Err(StoreError::MissingRecordDigest(id)) if id == capture.id())
+    );
+    assert!(!sidecar.exists());
+}
+
+#[test]
+fn orphan_sidecar_reserves_the_digest_until_a_matching_retry() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let orphan = record(1, OTHER_DATASET, vec![]);
+    let capture = record(1, DATASET, vec![]);
+    store.put_record(&orphan).unwrap();
+    let sidecar = fixture.record_digest_path(capture.id());
+    assert_eq!(
+        fs::read_to_string(&sidecar).unwrap(),
+        record_digest_text(&orphan)
+    );
+    fs::remove_file(fixture.record_path(capture.id())).unwrap();
+
+    assert!(store.record_ids().unwrap().is_empty());
+    assert!(
+        store
+            .rebuild_catalog(OTHER_DATASET)
+            .unwrap()
+            .topological_order()
+            .is_empty()
+    );
+    assert!(
+        matches!(store.get_record(capture.id()), Err(StoreError::Io(error)) if error.kind() == io::ErrorKind::NotFound)
+    );
+    assert!(
+        matches!(store.put_record(&capture), Err(StoreError::Conflict(path)) if path == sidecar)
+    );
+    assert!(!fixture.record_path(capture.id()).exists());
+    assert_eq!(
+        fs::read_to_string(&sidecar).unwrap(),
+        record_digest_text(&orphan)
+    );
+
+    store.put_record(&orphan).unwrap();
+    assert_eq!(store.get_record(orphan.id()).unwrap(), orphan);
+    assert_eq!(
+        fs::read_to_string(sidecar).unwrap(),
+        record_digest_text(&orphan)
+    );
+}
+
+#[test]
+fn sidecar_requires_a_canonical_tagged_digest_and_lf() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let capture = record(1, DATASET, vec![]);
+    store.put_record(&capture).unwrap();
+    let sidecar = fixture.record_digest_path(capture.id());
+    let canonical = record_digest_text(&capture);
+    let (_, hex) = digest_parts(&record_digest(&capture, ALGORITHM).unwrap().0).unwrap();
+    for invalid in [
+        canonical.trim_end().to_owned(),
+        format!("{canonical}\n"),
+        canonical.to_ascii_uppercase(),
+        format!("unknown:{hex}\n"),
+    ] {
+        fs::write(&sidecar, invalid).unwrap();
+        assert!(
+            matches!(store.get_record(capture.id()), Err(StoreError::InvalidRecordDigest(path)) if path == sidecar)
+        );
+    }
+}
+
+#[test]
+fn direct_lookup_verifies_many_records_independently_of_listing() {
+    const COUNT: u128 = 3_000;
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    fs::create_dir(fixture.0.join("records")).unwrap();
+    fs::create_dir(fixture.0.join("record-digests")).unwrap();
+
+    let state = full_state_digest(&manifest(0o755), ALGORITHM).unwrap();
+    let records: Vec<_> = (0..COUNT)
+        .map(|index| {
+            CaptureRecord::try_new(
+                CaptureId::from_bytes(index.to_be_bytes()),
+                DATASET,
+                vec![],
+                state.clone(),
+            )
+            .unwrap()
+        })
+        .collect();
+    for capture in &records {
+        fs::write(
+            fixture.record_path(capture.id()),
+            encode_record(capture).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            fixture.record_digest_path(capture.id()),
+            record_digest_text(capture),
+        )
+        .unwrap();
+    }
+    assert_eq!(store.record_ids().unwrap().len(), records.len());
+    let unknown = fixture.0.join("records/unrelated");
+    fs::write(&unknown, []).unwrap();
+    assert!(matches!(store.record_ids(), Err(StoreError::InvalidName(path)) if path == unknown));
+    for capture in records.iter().rev() {
+        assert_eq!(store.get_record(capture.id()).unwrap(), *capture);
+    }
+}
+
+fn race_puts(fixture: &Fixture, captures: &[CaptureRecord]) -> Vec<Result<(), StoreError>> {
+    let barrier = std::sync::Barrier::new(captures.len());
+    std::thread::scope(|scope| {
+        let writers: Vec<_> = captures
+            .iter()
+            .map(|capture| {
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    let store = fixture.store();
+                    barrier.wait();
+                    store.put_record(capture)
+                })
+            })
+            .collect();
+        writers
+            .into_iter()
+            .map(|writer| writer.join().unwrap())
+            .collect()
+    })
+}
+
+#[test]
+fn conflicting_record_writers_preserve_the_winners_sidecar_and_record() {
+    let fixture = Fixture::new();
+    let captures: Vec<_> = (1..=8)
+        .map(|value| record(1, DatasetId::from_bytes([value; 16]), vec![]))
+        .collect();
+    let sidecar = fixture.record_digest_path(id(1));
+    let results = race_puts(&fixture, &captures);
+    assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+    let winner = fixture.store().get_record(id(1)).unwrap();
+    for (candidate, result) in captures.iter().zip(results) {
+        if *candidate == winner {
+            assert!(result.is_ok());
+        } else {
+            assert!(matches!(result, Err(StoreError::Conflict(path)) if path == sidecar));
+        }
+    }
+    assert_eq!(
+        fs::read_to_string(sidecar).unwrap(),
+        record_digest_text(&winner)
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.record_path(id(1))).unwrap(),
+        encode_record(&winner).unwrap()
+    );
+    for dir in ["record-digests", "records"] {
+        assert_eq!(fs::read_dir(fixture.0.join(dir)).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn identical_record_writers_all_succeed_and_leave_one_verified_pair() {
+    let fixture = Fixture::new();
+    let capture = record(1, DATASET, vec![]);
+    let captures = vec![capture.clone(); 8];
+    let results = race_puts(&fixture, &captures);
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
+    assert_eq!(fixture.store().get_record(id(1)).unwrap(), capture);
+    assert_eq!(
+        fs::read_to_string(fixture.record_digest_path(id(1))).unwrap(),
+        record_digest_text(&capture)
+    );
+    for dir in ["record-digests", "records"] {
+        assert_eq!(fs::read_dir(fixture.0.join(dir)).unwrap().count(), 1);
+    }
 }

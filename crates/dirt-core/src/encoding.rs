@@ -177,6 +177,15 @@ fn write_digest(out: &mut String, value: &DigestValue) -> Result<(), EncodeError
     Ok(())
 }
 
+/// Parses one canonical v1 digest token, including its algorithm tag.
+///
+/// # Errors
+///
+/// Returns a digest error for a noncanonical token or an unknown algorithm.
+pub fn decode_digest(token: &str) -> Result<DigestValue, DecodeErrorKind> {
+    digest(token)
+}
+
 fn digest(token: &str) -> Parsed<DigestValue> {
     let (tag, hex) = token.split_once(':').ok_or(Kind::Digest)?;
     let (algorithm, len) = match tag {

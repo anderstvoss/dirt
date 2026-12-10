@@ -11,39 +11,27 @@ use crate::StoreError;
 pub(crate) const TEMP_PREFIX: &str = ".dirt-tmp-";
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) fn read_dir(path: &Path) -> Result<ReadDir, StoreError> {
+pub(crate) fn check_dir(path: &Path) -> Result<(), StoreError> {
     if !fs::symlink_metadata(path)?.is_dir() {
         return Err(StoreError::UnexpectedFileType(path.into()));
     }
+    Ok(())
+}
+
+pub(crate) fn read_dir(path: &Path) -> Result<ReadDir, StoreError> {
+    check_dir(path)?;
     Ok(fs::read_dir(path)?)
 }
 
-pub(crate) fn require_name(dir: &Path, name: &str) -> Result<PathBuf, StoreError> {
-    // Use the directory entry's spelling even on case-insensitive filesystems.
-    let mut alias = None;
-    for entry in read_dir(dir)? {
-        let entry = entry?;
-        let actual = entry.file_name();
-        if actual == name {
-            return Ok(entry.path());
-        }
-        if actual
-            .as_encoded_bytes()
-            .eq_ignore_ascii_case(name.as_bytes())
-        {
-            alias = Some(entry.path());
-        }
-    }
-    match alias {
-        Some(path) => Err(StoreError::InvalidName(path)),
-        None => Err(io::Error::from(io::ErrorKind::NotFound).into()),
-    }
-}
-
-pub(crate) fn read_file(path: &Path) -> Result<Vec<u8>, StoreError> {
+pub(crate) fn check_file(path: &Path) -> Result<(), StoreError> {
     if !fs::symlink_metadata(path)?.is_file() {
         return Err(StoreError::UnexpectedFileType(path.into()));
     }
+    Ok(())
+}
+
+pub(crate) fn read_file(path: &Path) -> Result<Vec<u8>, StoreError> {
+    check_file(path)?;
     Ok(fs::read(path)?)
 }
 
@@ -61,7 +49,11 @@ pub(crate) fn ensure_dir(path: &Path) -> Result<(), StoreError> {
     }
     if let Some(parent) = path.parent() {
         ensure_dir(parent)?;
-        fs::create_dir(path)?;
+        match fs::create_dir(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => check_dir(path)?,
+            Err(error) => return Err(error.into()),
+        }
         sync_dir(if parent.as_os_str().is_empty() {
             Path::new(".")
         } else {
@@ -71,34 +63,70 @@ pub(crate) fn ensure_dir(path: &Path) -> Result<(), StoreError> {
     Ok(())
 }
 
+pub(crate) fn matches_existing(path: &Path, bytes: &[u8]) -> Result<bool, StoreError> {
+    match read_file(path) {
+        Ok(existing) if existing == bytes => Ok(true),
+        Ok(_) => Err(StoreError::Conflict(path.into())),
+        Err(StoreError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 pub(crate) fn put(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), StoreError> {
     let path = dir.join(name);
-    match read_file(&path) {
-        Ok(existing) => {
-            require_name(dir, name)?;
-            return if existing == bytes {
+    if matches_existing(&path, bytes)? {
+        // The publisher of this entry may still be syncing the directory.
+        return Ok(sync_dir(dir)?);
+    }
+    write(dir, bytes, |temp| publish(temp, &path, bytes))
+}
+
+fn publish(temp: &Path, path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+    match fs::hard_link(temp, path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            if matches_existing(path, bytes)? {
                 Ok(())
             } else {
-                Err(StoreError::Conflict(path))
-            };
+                Err(error.into())
+            }
         }
-        Err(StoreError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            if matches_existing(path, bytes)? {
+                return Ok(());
+            }
+            Ok(fs::rename(temp, path)?)
+        }
+        Err(error) => Err(error.into()),
     }
+}
 
+fn write(
+    dir: &Path,
+    bytes: &[u8],
+    publish: impl FnOnce(&Path) -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
     let (temp, mut file) = create_temp(dir)?;
-    let result = (|| {
-        file.write_all(bytes)?;
-        file.flush()?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temp, path)?;
-        sync_dir(dir)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(temp);
-    }
-    Ok(result?)
+    let written = file
+        .write_all(bytes)
+        .and_then(|()| file.flush())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    let published = written
+        .map_err(StoreError::Io)
+        .and_then(|()| publish(&temp));
+    let removed = match fs::remove_file(temp) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    };
+    published?;
+    removed?;
+    Ok(sync_dir(dir)?)
 }
 
 fn create_temp(dir: &Path) -> io::Result<(PathBuf, File)> {
@@ -114,11 +142,102 @@ fn create_temp(dir: &Path) -> io::Result<(PathBuf, File)> {
 }
 
 #[cfg(unix)]
-fn sync_dir(dir: &Path) -> io::Result<()> {
+pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
     File::open(dir)?.sync_all()
 }
 
 #[cfg(not(unix))]
-fn sync_dir(_dir: &Path) -> io::Result<()> {
+pub(crate) fn sync_dir(_dir: &Path) -> io::Result<()> {
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{env, sync::Barrier, thread};
+
+    use super::*;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            loop {
+                let sequence = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+                let path =
+                    env::temp_dir().join(format!("dirt-publish-test-{}-{sequence}", process::id()));
+                match fs::create_dir(&path) {
+                    Ok(()) => return Self(path),
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(error) => panic!("cannot create test directory: {error}"),
+                }
+            }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn race(inputs: &[u8]) -> (Vec<Result<(), StoreError>>, u8) {
+        let dir = TempDir::new();
+        let key = dir.0.join("key");
+        let staged: Vec<_> = inputs
+            .iter()
+            .map(|value| {
+                let (temp, mut file) = create_temp(&dir.0).unwrap();
+                file.write_all(&[*value]).unwrap();
+                file.sync_all().unwrap();
+                (temp, *value)
+            })
+            .collect();
+        let barrier = Barrier::new(inputs.len());
+        let results = thread::scope(|scope| {
+            let mut writers = Vec::new();
+            for (temp, value) in staged {
+                let barrier = &barrier;
+                let key = &key;
+                writers.push(scope.spawn(move || {
+                    barrier.wait();
+                    let result = publish(&temp, key, &[value]);
+                    if temp.exists() {
+                        fs::remove_file(temp).unwrap();
+                    }
+                    result
+                }));
+            }
+            writers
+                .into_iter()
+                .map(|writer| writer.join().unwrap())
+                .collect()
+        });
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+        (results, fs::read(key).unwrap()[0])
+    }
+
+    #[test]
+    fn hard_link_publication_preserves_the_winner() {
+        let inputs = [1, 2, 3, 4, 5, 6, 7, 8];
+        let (results, published) = race(&inputs);
+        for (input, result) in inputs.into_iter().zip(results) {
+            if input == published {
+                assert!(result.is_ok());
+            } else {
+                assert!(matches!(result, Err(StoreError::Conflict(_))));
+            }
+        }
+    }
+
+    #[test]
+    fn hard_link_publication_is_idempotent_under_contention() {
+        let (results, published) = race(&[42; 8]);
+        assert!(results.iter().all(Result::is_ok));
+        assert_eq!(published, 42);
+    }
 }
