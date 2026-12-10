@@ -1,5 +1,5 @@
 use super::*;
-use crate::{digest::DigestValue, identity::RepositoryId};
+use crate::{digest::DigestValue, hash::HashAlgorithm, identity::RepositoryId};
 
 fn id(n: u8) -> CaptureId {
     CaptureId::from_timestamp_and_random(u64::from(n), [0; 10]).unwrap()
@@ -15,7 +15,7 @@ fn record(n: u8, parents: &[u8]) -> CaptureRecord {
         dataset(),
         parents.iter().copied().map(id).collect(),
         FullStateDigest(DigestValue {
-            algorithm: "fixture".into(),
+            algorithm: HashAlgorithm::Sha256,
             schema_version: 1,
             bytes: vec![7],
         }),

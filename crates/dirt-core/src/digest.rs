@@ -1,9 +1,11 @@
 //! Digest values for three separate domains.
 
-/// A digest supplied by the caller. Algorithms and schema versions are opaque here.
+use crate::hash::HashAlgorithm;
+
+/// An algorithm-tagged digest with a caller-selected schema version.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct DigestValue {
-    pub algorithm: String,
+    pub algorithm: HashAlgorithm,
     pub schema_version: u32,
     pub bytes: Vec<u8>,
 }
@@ -34,18 +36,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn digest_equality_includes_algorithm_version_and_bytes() {
-        let digest = |algorithm: &str, schema_version, byte| {
+    fn digest_equality_includes_version_and_bytes() {
+        let digest = |schema_version, byte| {
             FullStateDigest(DigestValue {
-                algorithm: algorithm.into(),
+                algorithm: HashAlgorithm::Sha256,
                 schema_version,
                 bytes: vec![byte],
             })
         };
-        let original = digest("fixture", 1, 7);
-        assert_eq!(original, digest("fixture", 1, 7));
-        assert_ne!(original, digest("other", 1, 7));
-        assert_ne!(original, digest("fixture", 2, 7));
-        assert_ne!(original, digest("fixture", 1, 8));
+        let original = digest(1, 7);
+        assert_eq!(original, digest(1, 7));
+        assert_ne!(original, digest(2, 7));
+        assert_ne!(original, digest(1, 8));
     }
 }
