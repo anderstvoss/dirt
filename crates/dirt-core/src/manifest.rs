@@ -5,7 +5,10 @@
 
 use std::{collections::BTreeMap, fmt};
 
-use crate::digest::ContentDigest;
+use crate::{
+    digest::ContentDigest,
+    encoding::{write_path, write_path_component},
+};
 
 /// Nonempty path ordered lexicographically by raw bytes within each component.
 ///
@@ -15,6 +18,14 @@ use crate::digest::ContentDigest;
 /// component-wise order.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct EntryPath(Vec<Vec<u8>>);
+
+impl fmt::Display for EntryPath {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut path = String::new();
+        write_path(&mut path, self);
+        out.write_str(&path)
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PathError {
@@ -27,7 +38,13 @@ impl fmt::Display for PathError {
         match self {
             Self::EmptyPath => write!(output, "an entry path requires at least one component"),
             Self::InvalidComponent { index, bytes } => {
-                write!(output, "invalid component at index {index}: {bytes:?}")
+                let mut component = String::new();
+                if bytes.is_empty() {
+                    component.push_str("<empty>");
+                } else {
+                    write_path_component(&mut component, bytes);
+                }
+                write!(output, "invalid component at index {index}: {component}")
             }
         }
     }
@@ -92,11 +109,35 @@ pub enum UnsupportedKind {
     Other,
 }
 
-/// Modification time expressed in seconds and nanoseconds.
+impl fmt::Display for UnsupportedKind {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str(match self {
+            Self::Device => "device",
+            Self::Fifo => "FIFO",
+            Self::Socket => "socket",
+            Self::Other => "other",
+        })
+    }
+}
+
+/// A Unix timestamp in whole seconds and a nonnegative nanosecond offset.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ModificationTime {
+pub struct Timestamp {
     pub seconds: i64,
     pub nanoseconds: u32,
+}
+
+/// Modification time expressed in seconds and nanoseconds.
+pub type ModificationTime = Timestamp;
+
+/// POSIX-profile ownership, encoded as `owner=UID:GID` in v1.
+///
+/// Other profiles, such as Windows ownership by SID, will get their own
+/// form in the versioned grammar.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Ownership {
+    pub uid: u32,
+    pub gid: u32,
 }
 
 /// Identifies hardlinks within one manifest.
@@ -105,10 +146,11 @@ pub struct HardlinkGroup(pub Vec<u8>);
 
 /// Provisional observed metadata (see issue #13).
 ///
-/// Ownership, ACL representation, birth time and sparse layout are follow-ups.
+/// ACL representation, birth time and sparse layout are follow-ups.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct EntryMetadata {
     pub mode: Option<u32>,
+    pub owner: Option<Ownership>,
     pub mtime: Option<ModificationTime>,
     pub xattrs: Option<BTreeMap<Vec<u8>, Vec<u8>>>,
     pub hardlink_group: Option<HardlinkGroup>,
@@ -146,21 +188,21 @@ pub enum ManifestError {
 impl fmt::Display for ManifestError {
     fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::DuplicatePath(path) => write!(output, "duplicate entry path {path:?}"),
+            Self::DuplicatePath(path) => write!(output, "duplicate entry path {path}"),
             Self::MissingParent { path, parent } => {
-                write!(output, "entry {path:?} has missing parent {parent:?}")
+                write!(output, "entry {path} has missing parent {parent}")
             }
             Self::ParentNotDirectory { path, parent } => {
-                write!(output, "entry {path:?} has non-directory parent {parent:?}")
+                write!(output, "entry {path} has non-directory parent {parent}")
             }
             Self::UnsupportedKind { path, kind } => {
-                write!(output, "entry {path:?} has unsupported kind {kind:?}")
+                write!(output, "entry {path} has unsupported kind {kind}")
             }
             Self::HardlinkOnNonRegularFile(path) => {
-                write!(output, "hardlink group on non-regular entry {path:?}")
+                write!(output, "hardlink group on non-regular entry {path}")
             }
             Self::InconsistentHardlinkGroup { first, other } => {
-                write!(output, "hardlink entries {first:?} and {other:?} disagree")
+                write!(output, "hardlink entries {first} and {other} disagree")
             }
         }
     }
@@ -194,7 +236,7 @@ impl ManifestBuilder {
     }
 
     /// Validates entries and returns a manifest in component-wise path order.
-    /// Observed mode, modification time and xattrs must agree across hardlinks.
+    /// Observed mode, ownership, modification time and xattrs must agree across hardlinks.
     /// A missing value leaves that field unconstrained for the entry.
     ///
     /// # Errors
@@ -265,6 +307,7 @@ type Observation<'a, T> = Option<(&'a EntryPath, &'a T)>;
 #[derive(Default)]
 struct HardlinkMetadata<'a> {
     mode: Observation<'a, u32>,
+    owner: Observation<'a, Ownership>,
     mtime: Observation<'a, ModificationTime>,
     xattrs: Observation<'a, BTreeMap<Vec<u8>, Vec<u8>>>,
 }
@@ -276,6 +319,7 @@ impl<'a> HardlinkMetadata<'a> {
         metadata: &'a EntryMetadata,
     ) -> Result<(), ManifestError> {
         check_observation(&mut self.mode, path, metadata.mode.as_ref())?;
+        check_observation(&mut self.owner, path, metadata.owner.as_ref())?;
         check_observation(&mut self.mtime, path, metadata.mtime.as_ref())?;
         check_observation(&mut self.xattrs, path, metadata.xattrs.as_ref())
     }

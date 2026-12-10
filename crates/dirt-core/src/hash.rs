@@ -9,6 +9,12 @@ pub enum HashAlgorithm {
 }
 
 impl HashAlgorithm {
+    pub(crate) const fn tag(self) -> &'static str {
+        match self {
+            Self::Sha256 => "sha256",
+        }
+    }
+
     /// Starts an empty digest with the caller's schema version.
     #[must_use]
     pub fn hasher(self, schema_version: u32) -> Box<dyn StreamingHasher> {

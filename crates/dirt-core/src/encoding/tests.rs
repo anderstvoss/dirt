@@ -6,8 +6,9 @@ use crate::{
     identity::{CaptureId, DatasetId},
     manifest::{
         Entry, EntryKind, EntryMetadata, EntryPath, HardlinkGroup, Manifest, ManifestBuilder,
-        ModificationTime,
+        ModificationTime, Ownership, Timestamp,
     },
+    observations::ObservationTable,
 };
 
 use super::*;
@@ -31,6 +32,11 @@ fn all_indexed_vectors_match() {
             let canonical = if file.starts_with("dirt-manifest ") {
                 encode_manifest(
                     &decode_manifest(&file).unwrap_or_else(|error| panic!("{name}: {error}")),
+                )
+                .unwrap()
+            } else if file.starts_with("dirt-observations ") {
+                encode_observations(
+                    &decode_observations(&file).unwrap_or_else(|error| panic!("{name}: {error}")),
                 )
                 .unwrap()
             } else {
@@ -69,6 +75,7 @@ fn all_indexed_vectors_match() {
         let error = match *object {
             "manifest" => decode_manifest(text).expect_err(name),
             "record" => decode_record(text).expect_err(name),
+            "observations" => decode_observations(text).expect_err(name),
             _ => panic!("{name}: unknown object in index"),
         };
         let reason = match &error.reason {
@@ -186,6 +193,10 @@ fn generated_manifests_round_trip_independent_of_push_order() {
                 kind,
                 metadata: EntryMetadata {
                     mode: (flags & 1 != 0).then(|| u32::from_le_bytes(generate.bytes())),
+                    owner: (flags & 16 != 0).then(|| Ownership {
+                        uid: u32::from_le_bytes(generate.bytes()),
+                        gid: u32::from_le_bytes(generate.bytes()),
+                    }),
                     mtime: (flags & 2 != 0).then(|| ModificationTime {
                         seconds: i64::from_le_bytes(generate.bytes()),
                         nanoseconds: u32::from_le_bytes(generate.bytes()) % 1_000_000_000,
@@ -214,6 +225,69 @@ fn generated_manifests_round_trip_independent_of_push_order() {
 }
 
 #[test]
+fn ownership_round_trips_at_the_unsigned_bounds() {
+    let owned = "dirt-manifest 1\na d owner=0:4294967295\nb d\n";
+    let manifest = decode_manifest(owned).unwrap();
+    assert_eq!(
+        manifest.entries()[0].metadata.owner,
+        Some(Ownership {
+            uid: 0,
+            gid: u32::MAX,
+        })
+    );
+    assert_eq!(manifest.entries()[1].metadata.owner, None);
+    assert_eq!(encode_manifest(&manifest).unwrap(), owned);
+}
+
+#[test]
+fn observations_distinguish_availability_missing_keys_and_recorded_bytes() {
+    let availability = include_str!("../../../../docs/spec/vectors/observations-availability.txt");
+    let observations = decode_observations(availability).unwrap();
+    let ObservationTable::Supported(users) = observations.users else {
+        panic!("expected supported users");
+    };
+    assert!(users.is_empty());
+    assert_eq!(observations.groups, ObservationTable::Unsupported);
+    assert_eq!(observations.birth_times, ObservationTable::Unsupported);
+
+    let populated = include_str!("../../../../docs/spec/vectors/observations.txt");
+    let observations = decode_observations(populated).unwrap();
+    let ObservationTable::Supported(users) = &observations.users else {
+        panic!("expected supported users");
+    };
+    let ObservationTable::Supported(groups) = &observations.groups else {
+        panic!("expected supported groups");
+    };
+    assert_eq!(users[&2], b"user/a");
+    assert_eq!(users[&10], b"user-a\xff");
+    assert_eq!(groups[&0], b"");
+    assert!(!groups.contains_key(&1));
+    assert_eq!(encode_observations(&observations).unwrap(), populated);
+}
+
+#[test]
+fn observations_encoder_rejects_an_invalid_nanosecond_offset() {
+    let mut observations = decode_observations(
+        "dirt-observations 1\nusers unsupported\ngroups unsupported\nbirth-times supported\n",
+    )
+    .unwrap();
+    observations.birth_times = ObservationTable::Supported(
+        [(
+            EntryPath::new(vec![b"a".to_vec()]).unwrap(),
+            Timestamp {
+                seconds: 0,
+                nanoseconds: 1_000_000_000,
+            },
+        )]
+        .into(),
+    );
+    assert_eq!(
+        encode_observations(&observations),
+        Err(EncodeError::NanosecondOffset(1_000_000_000))
+    );
+}
+
+#[test]
 fn generated_records_round_trip() {
     let mut generate = Generate(8239);
     for count in (0..12).cycle().take(512) {
@@ -239,6 +313,13 @@ fn record_vectors_rebuild_history_without_manifest_data() {
     let root_record = read("record-root.txt");
     let linear = read("record-linear.txt");
     let merge = read("record-merge.txt");
+    let without = read("record-without-observations.txt");
+    let with = read("record-with-observations.txt");
+    let observations =
+        decode_observations(&fs::read_to_string(root.join("observations.txt")).unwrap()).unwrap();
+    let digest = crate::state::observations_digest(&observations, HashAlgorithm::Sha256).unwrap();
+    assert!(without.observations().is_none());
+    assert_eq!(with, without.with_observations(digest));
     let catalog = Catalog::rebuild(
         merge.dataset(),
         [merge.clone(), linear.clone(), root_record.clone()],

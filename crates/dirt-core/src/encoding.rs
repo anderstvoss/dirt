@@ -1,10 +1,12 @@
-//! Strict canonical plaintext for version 1 manifests and capture records.
+//! Strict canonical plaintext for v1 manifests, capture records and observations.
 
 mod manifest;
+mod observations;
 mod record;
 
 pub(crate) use manifest::encode_content_tree;
 pub use manifest::{decode_manifest, encode_manifest};
+pub use observations::{decode_observations, encode_observations};
 pub use record::{decode_record, encode_record};
 
 use std::{fmt, fmt::Write as _, str::FromStr};
@@ -13,7 +15,7 @@ use crate::{
     digest::DigestValue,
     graph::CatalogError,
     hash::HashAlgorithm,
-    manifest::{ManifestError, PathError, UnsupportedKind},
+    manifest::{EntryPath, ManifestError, PathError, Timestamp, UnsupportedKind},
 };
 
 /// A model value cannot be represented in the canonical v1 encoding.
@@ -37,7 +39,7 @@ impl fmt::Display for EncodeError {
                 write!(out, "expected {expected} digest bytes, got {actual}")
             }
             Self::NanosecondOffset(nanos) => write!(out, "invalid nanosecond offset {nanos}"),
-            Self::UnsupportedKind(kind) => write!(out, "unsupported entry kind {kind:?}"),
+            Self::UnsupportedKind(kind) => write!(out, "unsupported entry kind {kind}"),
         }
     }
 }
@@ -65,6 +67,7 @@ pub enum DecodeErrorKind {
     Path(PathError),
     EntryOrder,
     XattrOrder,
+    ObservationIdOrder,
     Manifest(ManifestError),
     RepeatedParent,
 }
@@ -85,6 +88,7 @@ impl fmt::Display for DecodeError {
             DecodeErrorKind::Path(error) => return error.fmt(out),
             DecodeErrorKind::EntryOrder => "entry paths must be strictly increasing",
             DecodeErrorKind::XattrOrder => "xattr names must be strictly increasing",
+            DecodeErrorKind::ObservationIdOrder => "observation IDs must be strictly increasing",
             DecodeErrorKind::Manifest(error) => return error.fmt(out),
             DecodeErrorKind::RepeatedParent => "repeated parent",
         };
@@ -143,14 +147,61 @@ fn number<T: FromStr + ToString>(token: &str) -> Parsed<T> {
     Ok(value)
 }
 
+fn field<'a>(line: Option<&'a str>, prefix: &str) -> Parsed<&'a str> {
+    checked_line(line)?.strip_prefix(prefix).ok_or(Kind::Field)
+}
+
+pub(crate) fn write_path(out: &mut String, path: &EntryPath) {
+    for (index, name) in path.components().iter().enumerate() {
+        if index != 0 {
+            out.push('/');
+        }
+        write_path_component(out, name);
+    }
+}
+
+pub(crate) fn write_path_component(out: &mut String, component: &[u8]) {
+    escape(out, component, EscapeSet::NameOrKey);
+}
+
+fn parse_path(token: &str) -> Parsed<EntryPath> {
+    let components = token
+        .split('/')
+        .map(|name| unescape(name, EscapeSet::NameOrKey))
+        .collect::<Parsed<_>>()?;
+    EntryPath::new(components).map_err(Kind::Path)
+}
+
+fn validate_time(time: Timestamp) -> Result<(), EncodeError> {
+    if time.nanoseconds >= 1_000_000_000 {
+        return Err(EncodeError::NanosecondOffset(time.nanoseconds));
+    }
+    Ok(())
+}
+
+fn write_time(out: &mut String, time: Timestamp) {
+    let _ = write!(out, "{}.{:09}", time.seconds, time.nanoseconds);
+}
+
+fn parse_time(token: &str) -> Parsed<Timestamp> {
+    let (seconds, nanos) = token.split_once('.').ok_or(Kind::Number)?;
+    if nanos.len() != 9 || !nanos.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Kind::Number);
+    }
+    Ok(Timestamp {
+        seconds: number(seconds)?,
+        nanoseconds: nanos.parse().map_err(|_| Kind::Number)?,
+    })
+}
+
 /// Returns the algorithm tag and lowercase hex used in a canonical v1 digest.
 ///
 /// # Errors
 ///
 /// Returns an error if the digest version or byte length is outside v1.
 pub fn digest_parts(value: &DigestValue) -> Result<(&'static str, String), EncodeError> {
-    let (tag, len) = match value.algorithm {
-        HashAlgorithm::Sha256 => ("sha256", 32),
+    let len = match value.algorithm {
+        HashAlgorithm::Sha256 => 32,
     };
     if value.schema_version != 1 {
         return Err(EncodeError::DigestSchemaVersion(value.schema_version));
@@ -166,7 +217,7 @@ pub fn digest_parts(value: &DigestValue) -> Result<(&'static str, String), Encod
     for byte in &value.bytes {
         let _ = write!(hex, "{byte:02x}");
     }
-    Ok((tag, hex))
+    Ok((value.algorithm.tag(), hex))
 }
 
 fn write_digest(out: &mut String, value: &DigestValue) -> Result<(), EncodeError> {

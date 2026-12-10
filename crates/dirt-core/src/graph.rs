@@ -6,13 +6,12 @@ use std::{
 };
 
 use crate::{
-    digest::FullStateDigest,
+    digest::{FullStateDigest, ObservationsDigest},
     identity::{CaptureId, DatasetId, WorkspaceId},
 };
 
-/// Immutable history for one capture. It refers to the captured state by digest
-/// only. Manifests, entries, metadata, file data, placement and labels live
-/// separately.
+/// Immutable history for one capture. It refers to state and optional
+/// observations by digest. Capture data, placement and labels live separately.
 ///
 /// Parent order is significant. The first parent is the capture's base, the
 /// capture this one was taken from. Additional parents are extra sources, such
@@ -24,6 +23,7 @@ pub struct CaptureRecord {
     dataset: DatasetId,
     parents: Vec<CaptureId>,
     state: FullStateDigest,
+    observations: Option<ObservationsDigest>,
 }
 
 impl CaptureRecord {
@@ -44,6 +44,7 @@ impl CaptureRecord {
             dataset,
             parents,
             state,
+            observations: None,
         })
     }
 
@@ -78,6 +79,18 @@ impl CaptureRecord {
     #[must_use]
     pub fn state(&self) -> &FullStateDigest {
         &self.state
+    }
+
+    /// Attaches the digest of a separate capture observations object.
+    #[must_use]
+    pub fn with_observations(mut self, digest: ObservationsDigest) -> Self {
+        self.observations = Some(digest);
+        self
+    }
+
+    #[must_use]
+    pub fn observations(&self) -> Option<&ObservationsDigest> {
+        self.observations.as_ref()
     }
 }
 

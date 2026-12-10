@@ -148,6 +148,38 @@ fn rejects_unsupported_kinds_with_path() {
 }
 
 #[test]
+fn reports_paths_and_invalid_components_with_canonical_escaping() {
+    let child = entry(&[b"a b", b"\xff\n= %"], EntryKind::Directory);
+    let error = build([child]).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "entry a%20b/%FF%0A%3D%20%25 has missing parent a%20b"
+    );
+
+    let invalid = EntryPath::new(vec![b"a/\0\xff".to_vec()]).unwrap_err();
+    assert_eq!(
+        invalid.to_string(),
+        "invalid component at index 0: a%2F%00%FF"
+    );
+    let empty = EntryPath::new(vec![vec![]]).unwrap_err();
+    assert_eq!(empty.to_string(), "invalid component at index 0: <empty>");
+}
+
+#[test]
+fn reports_unsupported_file_kinds_by_name() {
+    let error = build([entry(
+        &[b"a b"],
+        EntryKind::Unsupported(UnsupportedKind::Fifo),
+    )])
+    .unwrap_err();
+    assert_eq!(error.to_string(), "entry a%20b has unsupported kind FIFO");
+    assert_eq!(
+        crate::encoding::EncodeError::UnsupportedKind(UnsupportedKind::Fifo).to_string(),
+        "unsupported entry kind FIFO"
+    );
+}
+
+#[test]
 fn rejects_hardlinks_on_non_regular_entries() {
     for kind in [EntryKind::Directory, EntryKind::Symlink { target: vec![] }] {
         let invalid = linked(b"link", kind);
@@ -198,6 +230,10 @@ fn compares_each_observed_hardlink_metadata_field_across_the_group() {
     let omitted = linked(b"a", file(b"data"));
     let mut observed = linked(b"b", file(b"data"));
     observed.metadata.mode = Some(0o640);
+    observed.metadata.owner = Some(Ownership {
+        uid: 1000,
+        gid: 1000,
+    });
     observed.metadata.mtime = Some(ModificationTime {
         seconds: 1,
         nanoseconds: 2,
@@ -211,6 +247,14 @@ fn compares_each_observed_hardlink_metadata_field_across_the_group() {
     for metadata in [
         EntryMetadata {
             mode: Some(0o600),
+            ..matching.metadata.clone()
+        },
+        EntryMetadata {
+            owner: Some(Ownership { uid: 0, gid: 1000 }),
+            ..matching.metadata.clone()
+        },
+        EntryMetadata {
+            owner: Some(Ownership { uid: 1000, gid: 0 }),
             ..matching.metadata.clone()
         },
         EntryMetadata {

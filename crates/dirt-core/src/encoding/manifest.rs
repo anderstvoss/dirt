@@ -3,14 +3,15 @@ use std::{collections::BTreeMap, fmt::Write as _};
 use crate::{
     digest::ContentDigest,
     manifest::{
-        Entry, EntryKind, EntryMetadata, EntryPath, HardlinkGroup, Manifest, ManifestBuilder,
-        ManifestError, ModificationTime,
+        Entry, EntryKind, EntryMetadata, HardlinkGroup, Manifest, ManifestBuilder, ManifestError,
+        Ownership,
     },
 };
 
 use super::{
     DecodeError, EncodeError, EscapeSet, Kind, Parsed, at_line, checked_line, digest, escape,
-    number, object_lines, unescape, write_digest,
+    number, object_lines, parse_path, parse_time, unescape, validate_time, write_digest,
+    write_path, write_time,
 };
 
 const HEADER: &str = "dirt-manifest 1";
@@ -48,10 +49,8 @@ fn encode(manifest: &Manifest, include_metadata: bool) -> Result<String, EncodeE
         }
         let metadata = &entry.metadata;
         // Both forms require a manifest representable in v1.
-        if let Some(mtime) = metadata.mtime
-            && mtime.nanoseconds >= 1_000_000_000
-        {
-            return Err(EncodeError::NanosecondOffset(mtime.nanoseconds));
+        if let Some(mtime) = metadata.mtime {
+            validate_time(mtime)?;
         }
         if include_metadata {
             write_metadata(&mut out, metadata);
@@ -65,8 +64,12 @@ fn write_metadata(out: &mut String, metadata: &EntryMetadata) {
     if let Some(mode) = metadata.mode {
         let _ = write!(out, " mode={mode:o}");
     }
+    if let Some(Ownership { uid, gid }) = metadata.owner {
+        let _ = write!(out, " owner={uid}:{gid}");
+    }
     if let Some(mtime) = metadata.mtime {
-        let _ = write!(out, " mtime={}.{:09}", mtime.seconds, mtime.nanoseconds);
+        out.push_str(" mtime=");
+        write_time(out, mtime);
     }
     if let Some(xattrs) = &metadata.xattrs {
         out.push_str(" xattrs");
@@ -80,15 +83,6 @@ fn write_metadata(out: &mut String, metadata: &EntryMetadata) {
     if let Some(group) = &metadata.hardlink_group {
         out.push_str(" hardlink=");
         escape(out, &group.0, EscapeSet::NameOrKey);
-    }
-}
-
-fn write_path(out: &mut String, path: &EntryPath) {
-    for (index, name) in path.components().iter().enumerate() {
-        if index != 0 {
-            out.push('/');
-        }
-        escape(out, name, EscapeSet::NameOrKey);
     }
 }
 
@@ -135,13 +129,7 @@ pub fn decode_manifest(text: &str) -> Result<Manifest, DecodeError> {
 
 fn parse_entry(line: &str) -> Parsed<Entry> {
     let mut tokens = checked_line(Some(line))?.split(' ');
-    let components = tokens
-        .next()
-        .ok_or(Kind::Field)?
-        .split('/')
-        .map(|name| unescape(name, EscapeSet::NameOrKey))
-        .collect::<Parsed<_>>()?;
-    let path = EntryPath::new(components).map_err(Kind::Path)?;
+    let path = parse_path(tokens.next().ok_or(Kind::Field)?)?;
     let kind = match tokens.next().ok_or(Kind::Field)? {
         "d" => EntryKind::Directory,
         "f" => EntryKind::RegularFile {
@@ -164,8 +152,11 @@ fn parse_entry(line: &str) -> Parsed<Entry> {
     let mode = field_value(&mut tokens, "mode=")
         .map(parse_mode)
         .transpose()?;
+    let owner = field_value(&mut tokens, "owner=")
+        .map(parse_owner)
+        .transpose()?;
     let mtime = field_value(&mut tokens, "mtime=")
-        .map(parse_mtime)
+        .map(parse_time)
         .transpose()?;
     let xattrs = if tokens.next_if_eq(&"xattrs").is_some() {
         let mut xattrs = BTreeMap::new();
@@ -195,6 +186,7 @@ fn parse_entry(line: &str) -> Parsed<Entry> {
         kind,
         metadata: EntryMetadata {
             mode,
+            owner,
             mtime,
             xattrs,
             hardlink_group,
@@ -219,13 +211,10 @@ fn parse_mode(token: &str) -> Parsed<u32> {
     Ok(value)
 }
 
-fn parse_mtime(token: &str) -> Parsed<ModificationTime> {
-    let (seconds, nanos) = token.split_once('.').ok_or(Kind::Number)?;
-    if nanos.len() != 9 || !nanos.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(Kind::Number);
-    }
-    Ok(ModificationTime {
-        seconds: number(seconds)?,
-        nanoseconds: nanos.parse().map_err(|_| Kind::Number)?,
+fn parse_owner(token: &str) -> Parsed<Ownership> {
+    let (uid, gid) = token.split_once(':').ok_or(Kind::Number)?;
+    Ok(Ownership {
+        uid: number(uid)?,
+        gid: number(gid)?,
     })
 }

@@ -3,11 +3,12 @@
 Each accepted canonical encoding vector in the parent directory has a file
 with the same name here. Each line is `KIND ALGORITHM:HEX` and ends in LF.
 Manifest files list `content-tree` followed by `full-state`. Capture record
-files list `record`. The vectors use the v1 schema and lowercase hex.
+files list `record`. Observations files list `observations`. The vectors use
+the v1 schema and lowercase hex.
 
-The core generated the expected digests. The following independent checks
-use `sha256sum` over each ASCII prefix, one LF, and the fixture bytes
-including their final LF. Run them from the parent vectors directory.
+The following independent checks use `sha256sum` over each ASCII prefix,
+one LF, and the fixture bytes including their final LF. Run them from the
+parent vectors directory.
 
 ```sh
 set -e
@@ -23,9 +24,16 @@ check_digest() {
 check_digest content-tree worked-projection.txt worked-full.txt
 check_digest full-state worked-full.txt worked-full.txt
 check_digest full-state worked-projection.txt worked-projection.txt
+check_digest content-tree worked-projection.txt ownership-only.txt
+check_digest full-state ownership-only.txt ownership-only.txt
 check_digest record record-merge.txt record-merge.txt
+check_digest record record-linear.txt record-linear.txt
+check_digest record record-without-observations.txt record-without-observations.txt
+check_digest record record-with-observations.txt record-with-observations.txt
+check_digest observations observations.txt observations.txt
+check_digest observations observations-availability.txt observations-availability.txt
 ```
 
-The first check uses the specification's metadata-free projection as its
-input. The worked fixtures have identical content-tree digests and different
-full-state digests.
+Both content-tree checks use the specification's metadata-free projection
+as input. The worked full-state, projected and ownership-only fixtures have
+identical content-tree digests and distinct full-state digests.

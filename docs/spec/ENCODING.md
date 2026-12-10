@@ -5,7 +5,8 @@ including the last. Blank lines, extra final newlines, tabs, CR and trailing
 spaces are forbidden. Tokens are separated by exactly one ASCII space, as shown
 below. There is no other whitespace between tokens. A reader must accept only
 bytes the encoder would produce for the decoded value. Unknown object types,
-versions, fields and tokens are errors. A new field requires a new version.
+versions, fields and tokens are errors. Once a version is frozen, a new field
+requires a new version.
 
 ## Byte strings
 
@@ -17,6 +18,7 @@ escapes depend on the field.
 | Field | Also escape | Leave raw |
 | --- | --- | --- |
 | Path component | `/` and `=` | |
+| Observed user or group name | `/` and `=` | |
 | Hardlink key | `/` and `=` | |
 | Xattr name | `/` and `=` | |
 | Symlink target | | `/` and `=` |
@@ -37,17 +39,18 @@ field permits it.
 ## Scalars
 
 - File size is unsigned decimal (u64). Seconds are signed decimal (i64).
+  The numeric user ID (UID) and group ID (GID) are unsigned decimal (u32).
   Digits are ASCII. Use no leading zeros, plus sign or negative zero.
 - Mode is an unsigned u32 in octal, without a prefix or leading zeros,
   except for `0` itself.
-- Modification time is `seconds.nanoseconds` with exactly nine ASCII digits
+- Modification and birth times use `seconds.nanoseconds` with exactly nine ASCII digits
   for the nonnegative nanosecond offset. Seconds count whole Unix seconds,
   rounded down. For example, `-1.500000000` is half a second before the epoch.
 - UUIDs are 32 lowercase hex digits with hyphens in the 8-4-4-4-12 layout.
   The codec preserves all 128 bits.
 - Digests use `algorithm:hex`. The recognized v1 tag is `sha256`, followed by
   exactly 64 lowercase hex digits. Unknown tags are errors. The digest schema
-  version is implicitly 1 in both v1 objects. A digest with another schema
+  version is implicitly 1 in v1 objects. A digest with another schema
   version is outside the v1 encoding.
 
 ## Manifest
@@ -73,19 +76,22 @@ Only these kinds are supported. After the kind, write the following optional
 metadata fields in order. Omit absent fields.
 
 1. `mode=MODE`
-2. `mtime=TIME`
-3. `xattrs` followed immediately by zero or more `x=NAME=VALUE` tokens sorted
+2. `owner=UID:GID`, the POSIX-profile form, with both numeric IDs required
+   when present. Other profiles will get their own form in the versioned
+   grammar, such as a Windows SID form.
+3. `mtime=TIME`
+4. `xattrs` followed immediately by zero or more `x=NAME=VALUE` tokens sorted
    strictly by raw name bytes. The marker alone denotes a present, empty map.
    Both name and value are byte strings. Duplicate names are invalid.
-4. `hardlink=KEY`, a byte string scoped to this manifest. Only regular files
+5. `hardlink=KEY`, a byte string scoped to this manifest. Only regular files
    may carry it. Members with the same key must agree on size, digest, and
-   any mode, mtime or xattrs observed on more than one member.
+   any mode, ownership, mtime or xattrs observed on more than one member.
 
 The following example has two entries and a space in the symlink name.
 
 ```text
 dirt-manifest 1
-a d mode=755
+a d mode=755 owner=1000:1000
 a/link%20name l target=missing/file=sample
 ```
 
@@ -93,11 +99,14 @@ a/link%20name l target=missing/file=sample
 
 Start with `dirt-record 1`. Write `id UUID`, `dataset UUID`, `parents` followed
 by one space and UUID for each parent, and `state DIGEST`, each on its own
-line and in that order. Zero parents uses the line `parents` alone. Parent
-order is significant, the first parent is the capture's base, and repeated
-IDs are invalid. The catalog checks relationships once the referenced
-records are available. The state field is the full-state digest. The record
-grammar contains no manifest, payload, placement or provenance.
+line and in that order. An optional `observations DIGEST` line follows
+`state` and references the capture's separate observations object. Omit the
+line when there is no observations object. Zero parents uses the line
+`parents` alone. Parent order is significant, the first parent is the
+capture's base, and repeated IDs are invalid. The catalog checks relationships
+once the referenced records are available. The state field is the full-state
+digest. The record grammar contains no manifest, observation values, payload,
+placement or provenance.
 
 ```text
 dirt-record 1
@@ -107,14 +116,73 @@ parents
 state sha256:0000000000000000000000000000000000000000000000000000000000000000
 ```
 
+## Capture observations
+
+Start with `dirt-observations 1`. Write all three section headers in the order
+below. In each header, `STATUS` is exactly `supported` or `unsupported`.
+Rows follow their section header.
+
+| Section header | Row form | Order |
+| --- | --- | --- |
+| `users STATUS` | `user UID name=NAME` | Numeric UID |
+| `groups STATUS` | `group GID name=NAME` | Numeric GID |
+| `birth-times STATUS` | `birth PATH SECONDS.NANOS` | Manifest path order |
+
+An unsupported section has no rows. A supported section can have zero or
+more rows, and a missing key means its value was not recorded. Every key
+must be strictly increasing within its table, so duplicate IDs or paths
+are invalid. Mandatory section headers express source availability once
+per table, without a marker on every unrecorded entry.
+
+UID and GID use the same unsigned decimal form as ownership. Encode each
+name as a byte string using the path-component escape set. The `name=`
+prefix allows a recorded empty byte string. Birth rows use the manifest's
+canonical relative path and the mtime timestamp syntax. Paths identify
+observed entries in the capture's manifest. The observations codec checks
+path syntax and order independently of the manifest.
+
+```text
+dirt-observations 1
+users supported
+user 1000 name=user-a
+groups supported
+group 1000 name=group-a
+birth-times supported
+birth empty -1.500000000
+```
+
+These values are captured for inspection. Restore verification and ownership
+mapping do not use them. The object contains no ctime, inode numbers or atime.
+
+## Capture consistency
+
+For a complete capture, validate these rules across its record, manifest
+and optional observations object.
+
+- The record's `state` equals the manifest's full-state digest using the
+  algorithm named by that field.
+- An `observations` reference is present exactly when the object is supplied.
+  Its digest uses the algorithm named by the reference and matches the object.
+- Every birth-time path names an entry in the manifest.
+- Every user or group ID in an observations row appears in the corresponding
+  UID or GID field of at least one manifest entry's `owner`. An ownership ID
+  with no corresponding row is valid.
+- Unsupported sections have no rows, as required by the observations grammar.
+
+Catalog rebuild uses record objects alone for capture history. A complete
+capture read also needs the referenced objects and verifies their consistency.
+
 ## Digest inputs
 
 File content digests hash the exact file bytes with no prefix. Structured
 digests hash the ASCII domain prefix, one LF byte (0A), then the canonical
 object bytes including their final LF. The prefix with its separator is
-`dirt/content-tree/v1\n`, `dirt/full-state/v1\n` or `dirt/record/v1\n`,
-respectively. Here `\n` denotes the single LF byte. The full-state input is
-the complete canonical manifest. The record input is the canonical record.
+`dirt/content-tree/v1\n`, `dirt/full-state/v1\n`, `dirt/record/v1\n` or
+`dirt/observations/v1\n`, respectively. Here `\n` denotes the single LF
+byte. The full-state input is the complete canonical manifest. The
+observations input is the canonical observations object. The record input
+is the canonical record, including its observations digest when present.
+Observations contribute to neither the content-tree nor full-state digest.
 
 The hashing interface selects the algorithm independently of the object
 grammar and domain prefixes. SHA-256 is the current default. Adding an
@@ -123,7 +191,7 @@ algorithm registers its tag and digest length while retaining the grammar.
 ### Content-tree projection
 
 After the domain prefix and LF, write the canonical v1 manifest with all
-entry metadata omitted. Remove `mode`, `mtime`, the `xattrs` marker and all
+entry metadata omitted. Remove `mode`, `owner`, `mtime`, the `xattrs` marker and all
 its `x=NAME=VALUE` tokens, and `hardlink`. Keep the `dirt-manifest 1` header,
 path order, entry kinds, regular file sizes and content digests, and raw
 symlink targets in their canonical encoding. Keep all directory entries,
@@ -134,8 +202,8 @@ Full-state manifest bytes, after the prefix and separator
 
 ```text
 dirt-manifest 1
-empty d mode=755
-file f 0 sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 mtime=0.000000000 xattrs x=example=tag=/path hardlink=pair
+empty d mode=755 owner=1000:1000
+file f 0 sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 owner=1000:1000 mtime=0.000000000 xattrs x=example=tag=/path hardlink=pair
 link l target=empty/missing
 ```
 
