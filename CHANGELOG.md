@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- Print canonical tagged digests and escaped entry paths in error messages.
 - Validate capture references and observation keys against the manifest, and publish complete captures with the record last.
 - Encode and store per-capture birth times and observed account names in a separate v1 object linked by digest from the record.
 - Add optional numeric ownership to v1 manifest metadata and full-state digests, with consistency checks for hardlinks.

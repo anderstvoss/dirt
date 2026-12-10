@@ -533,11 +533,22 @@ fn rejects_canonical_manifest_under_another_digest() {
         encode_manifest(&manifest(0o754)).unwrap(),
     )
     .unwrap();
+    let error = store.get_manifest(&expected).unwrap_err();
     assert!(matches!(
-        store.get_manifest(&expected),
-        Err(StoreError::ManifestDigestMismatch { expected: key, actual: found })
-            if key == expected && found == actual
+        &error,
+        StoreError::ManifestDigestMismatch { expected: key, actual: found }
+            if key == &expected && found == &actual
     ));
+    let message = error.to_string();
+    let (_, expected_hex) = digest_parts(&expected.0).unwrap();
+    let (_, actual_hex) = digest_parts(&actual.0).unwrap();
+    assert_eq!(
+        message,
+        format!(
+            "manifest digest mismatch: expected sha256:{expected_hex}, got sha256:{actual_hex}"
+        )
+    );
+    assert!(!message.contains("DigestValue"));
 }
 
 #[test]

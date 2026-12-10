@@ -133,27 +133,27 @@ impl fmt::Display for StoreError {
             } => {
                 write!(
                     out,
-                    "record {id} digest mismatch: expected {expected:?}, got {actual:?}"
+                    "record {id} digest mismatch: expected {expected}, got {actual}"
                 )
             }
             Self::ManifestDigestMismatch { expected, actual } => {
                 write!(
                     out,
-                    "manifest digest mismatch: expected {expected:?}, got {actual:?}"
+                    "manifest digest mismatch: expected {expected}, got {actual}"
                 )
             }
             Self::ObservationsDigestMismatch { expected, actual } => {
                 write!(
                     out,
-                    "observations digest mismatch: expected {expected:?}, got {actual:?}"
+                    "observations digest mismatch: expected {expected}, got {actual}"
                 )
             }
             Self::MissingCaptureRecord(id) => write!(out, "missing record for capture {id}"),
             Self::MissingCaptureManifest { id, digest } => {
-                write!(out, "missing manifest {digest:?} for capture {id}")
+                write!(out, "missing manifest {digest} for capture {id}")
             }
             Self::MissingCaptureObservations { id, digest } => {
-                write!(out, "missing observations {digest:?} for capture {id}")
+                write!(out, "missing observations {digest} for capture {id}")
             }
             Self::InconsistentCapture { id, source } => write!(out, "capture {id}: {source}"),
             Self::Conflict(path) => {

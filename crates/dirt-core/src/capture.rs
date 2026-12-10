@@ -38,7 +38,7 @@ impl fmt::Display for CaptureError {
             Self::StateDigestMismatch { expected, actual } => {
                 write!(
                     out,
-                    "capture state digest mismatch: expected {expected:?}, got {actual:?}"
+                    "capture state digest mismatch: expected {expected}, got {actual}"
                 )
             }
             Self::MissingObservations => {
@@ -53,11 +53,11 @@ impl fmt::Display for CaptureError {
             Self::ObservationsDigestMismatch { expected, actual } => {
                 write!(
                     out,
-                    "capture observations digest mismatch: expected {expected:?}, got {actual:?}"
+                    "capture observations digest mismatch: expected {expected}, got {actual}"
                 )
             }
             Self::UnknownBirthTimePath(path) => {
-                write!(out, "birth time refers to missing entry {path:?}")
+                write!(out, "birth time refers to missing entry {path}")
             }
             Self::UnusedUserId(uid) => write!(
                 out,

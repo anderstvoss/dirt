@@ -39,7 +39,7 @@ impl fmt::Display for EncodeError {
                 write!(out, "expected {expected} digest bytes, got {actual}")
             }
             Self::NanosecondOffset(nanos) => write!(out, "invalid nanosecond offset {nanos}"),
-            Self::UnsupportedKind(kind) => write!(out, "unsupported entry kind {kind:?}"),
+            Self::UnsupportedKind(kind) => write!(out, "unsupported entry kind {kind}"),
         }
     }
 }
@@ -151,13 +151,17 @@ fn field<'a>(line: Option<&'a str>, prefix: &str) -> Parsed<&'a str> {
     checked_line(line)?.strip_prefix(prefix).ok_or(Kind::Field)
 }
 
-fn write_path(out: &mut String, path: &EntryPath) {
+pub(crate) fn write_path(out: &mut String, path: &EntryPath) {
     for (index, name) in path.components().iter().enumerate() {
         if index != 0 {
             out.push('/');
         }
-        escape(out, name, EscapeSet::NameOrKey);
+        write_path_component(out, name);
     }
+}
+
+pub(crate) fn write_path_component(out: &mut String, component: &[u8]) {
+    escape(out, component, EscapeSet::NameOrKey);
 }
 
 fn parse_path(token: &str) -> Parsed<EntryPath> {
@@ -196,8 +200,8 @@ fn parse_time(token: &str) -> Parsed<Timestamp> {
 ///
 /// Returns an error if the digest version or byte length is outside v1.
 pub fn digest_parts(value: &DigestValue) -> Result<(&'static str, String), EncodeError> {
-    let (tag, len) = match value.algorithm {
-        HashAlgorithm::Sha256 => ("sha256", 32),
+    let len = match value.algorithm {
+        HashAlgorithm::Sha256 => 32,
     };
     if value.schema_version != 1 {
         return Err(EncodeError::DigestSchemaVersion(value.schema_version));
@@ -213,7 +217,7 @@ pub fn digest_parts(value: &DigestValue) -> Result<(&'static str, String), Encod
     for byte in &value.bytes {
         let _ = write!(hex, "{byte:02x}");
     }
-    Ok((tag, hex))
+    Ok((value.algorithm.tag(), hex))
 }
 
 fn write_digest(out: &mut String, value: &DigestValue) -> Result<(), EncodeError> {

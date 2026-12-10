@@ -5,7 +5,10 @@
 
 use std::{collections::BTreeMap, fmt};
 
-use crate::digest::ContentDigest;
+use crate::{
+    digest::ContentDigest,
+    encoding::{write_path, write_path_component},
+};
 
 /// Nonempty path ordered lexicographically by raw bytes within each component.
 ///
@@ -15,6 +18,14 @@ use crate::digest::ContentDigest;
 /// component-wise order.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct EntryPath(Vec<Vec<u8>>);
+
+impl fmt::Display for EntryPath {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut path = String::new();
+        write_path(&mut path, self);
+        out.write_str(&path)
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PathError {
@@ -27,7 +38,13 @@ impl fmt::Display for PathError {
         match self {
             Self::EmptyPath => write!(output, "an entry path requires at least one component"),
             Self::InvalidComponent { index, bytes } => {
-                write!(output, "invalid component at index {index}: {bytes:?}")
+                let mut component = String::new();
+                if bytes.is_empty() {
+                    component.push_str("<empty>");
+                } else {
+                    write_path_component(&mut component, bytes);
+                }
+                write!(output, "invalid component at index {index}: {component}")
             }
         }
     }
@@ -90,6 +107,17 @@ pub enum UnsupportedKind {
     Fifo,
     Socket,
     Other,
+}
+
+impl fmt::Display for UnsupportedKind {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str(match self {
+            Self::Device => "device",
+            Self::Fifo => "FIFO",
+            Self::Socket => "socket",
+            Self::Other => "other",
+        })
+    }
 }
 
 /// A Unix timestamp in whole seconds and a nonnegative nanosecond offset.
@@ -160,21 +188,21 @@ pub enum ManifestError {
 impl fmt::Display for ManifestError {
     fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::DuplicatePath(path) => write!(output, "duplicate entry path {path:?}"),
+            Self::DuplicatePath(path) => write!(output, "duplicate entry path {path}"),
             Self::MissingParent { path, parent } => {
-                write!(output, "entry {path:?} has missing parent {parent:?}")
+                write!(output, "entry {path} has missing parent {parent}")
             }
             Self::ParentNotDirectory { path, parent } => {
-                write!(output, "entry {path:?} has non-directory parent {parent:?}")
+                write!(output, "entry {path} has non-directory parent {parent}")
             }
             Self::UnsupportedKind { path, kind } => {
-                write!(output, "entry {path:?} has unsupported kind {kind:?}")
+                write!(output, "entry {path} has unsupported kind {kind}")
             }
             Self::HardlinkOnNonRegularFile(path) => {
-                write!(output, "hardlink group on non-regular entry {path:?}")
+                write!(output, "hardlink group on non-regular entry {path}")
             }
             Self::InconsistentHardlinkGroup { first, other } => {
-                write!(output, "hardlink entries {first:?} and {other:?} disagree")
+                write!(output, "hardlink entries {first} and {other} disagree")
             }
         }
     }

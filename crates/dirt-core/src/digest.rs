@@ -1,6 +1,8 @@
 //! Typed digest values for file bytes and structured objects.
 
-use crate::hash::HashAlgorithm;
+use std::fmt;
+
+use crate::{encoding::digest_parts, hash::HashAlgorithm};
 
 /// Domain prefix and LF separator for the metadata-free canonical v1 manifest.
 pub const CONTENT_TREE_V1_PREFIX: &[u8] = b"dirt/content-tree/v1\n";
@@ -22,11 +24,32 @@ pub struct DigestValue {
     pub bytes: Vec<u8>,
 }
 
+impl fmt::Display for DigestValue {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match digest_parts(self) {
+            Ok((tag, hex)) => write!(out, "{tag}:{hex}"),
+            Err(_) => write!(
+                out,
+                "<invalid {} digest: {} bytes, schema {}>",
+                self.algorithm.tag(),
+                self.bytes.len(),
+                self.schema_version
+            ),
+        }
+    }
+}
+
 macro_rules! digest_type {
     ($name:ident, $description:literal) => {
         #[doc = $description]
         #[derive(Clone, Debug, Eq, Hash, PartialEq)]
         pub struct $name(pub DigestValue);
+
+        impl fmt::Display for $name {
+            fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+                fmt::Display::fmt(&self.0, out)
+            }
+        }
     };
 }
 
@@ -51,6 +74,61 @@ digest_type!(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TAGGED: &str = concat!(
+        "sha256:",
+        "000aabff000aabff000aabff000aabff",
+        "000aabff000aabff000aabff000aabff"
+    );
+
+    fn digest_value() -> DigestValue {
+        DigestValue {
+            algorithm: HashAlgorithm::Sha256,
+            schema_version: 1,
+            bytes: [0, 10, 171, 255].repeat(8),
+        }
+    }
+
+    #[test]
+    fn displays_content_digest() {
+        assert_eq!(ContentDigest(digest_value()).to_string(), TAGGED);
+    }
+
+    #[test]
+    fn displays_content_tree_digest() {
+        assert_eq!(ContentTreeDigest(digest_value()).to_string(), TAGGED);
+    }
+
+    #[test]
+    fn displays_full_state_digest() {
+        assert_eq!(FullStateDigest(digest_value()).to_string(), TAGGED);
+    }
+
+    #[test]
+    fn displays_record_digest() {
+        assert_eq!(RecordDigest(digest_value()).to_string(), TAGGED);
+    }
+
+    #[test]
+    fn displays_observations_digest() {
+        assert_eq!(ObservationsDigest(digest_value()).to_string(), TAGGED);
+    }
+
+    #[test]
+    fn marks_invalid_digest_lengths_and_schema_versions() {
+        let mut value = digest_value();
+        value.schema_version = 2;
+        assert_eq!(
+            value.to_string(),
+            "<invalid sha256 digest: 32 bytes, schema 2>"
+        );
+        value.schema_version = 1;
+        value.bytes.truncate(3);
+        assert_eq!(
+            value.to_string(),
+            "<invalid sha256 digest: 3 bytes, schema 1>"
+        );
+    }
 
     #[test]
     fn v1_domain_prefixes_include_the_lf_separator() {
