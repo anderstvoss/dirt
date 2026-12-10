@@ -14,15 +14,16 @@ use dirt_core::{
 };
 
 use super::*;
-use crate::tree::{Attributes, Difference, Field};
+use crate::tree::{Difference, Field};
+use dirt_platform::{PlatformError, XattrRead};
 
 struct TestXattrs;
 impl Xattrs for TestXattrs {
-    fn read(&self, _: &Path) -> io::Result<Option<Attributes>> {
-        Ok(Some(BTreeMap::from([(
-            b"user.test".to_vec(),
-            b"fixture".to_vec(),
-        )])))
+    fn read(&self, _: &Path) -> Result<Option<XattrRead>, PlatformError> {
+        Ok(Some(XattrRead {
+            attributes: BTreeMap::from([(b"user.test".to_vec(), b"fixture".to_vec())]),
+            limits: Vec::new(),
+        }))
     }
 }
 
@@ -190,7 +191,7 @@ fn verifier_reports_each_difference_and_unverified_field() {
         report
             .differences
             .iter()
-            .any(|diff| diff.field == Field::Xattrs)
+            .any(|diff| matches!(diff.field, Field::Xattr { .. }))
     );
 }
 
@@ -446,6 +447,7 @@ fn install_restore_rejects_other_differences_and_unverified_fields() {
                 field: Field::Digest,
             }],
             unverified: vec![],
+            ..Report::default()
         },
         Report {
             differences: vec![],
@@ -453,6 +455,7 @@ fn install_restore_rejects_other_differences_and_unverified_fields() {
                 path,
                 field: Field::Xattrs,
             }],
+            ..Report::default()
         },
     ];
     for report in reports {

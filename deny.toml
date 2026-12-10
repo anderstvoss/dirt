@@ -27,7 +27,11 @@ confidence-threshold = 0.93
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
-deny = []
+deny = [
+  { name = "rustix", wrappers = ["dirt-platform"] },
+  { name = "bitflags", wrappers = ["rustix"] },
+  { name = "linux-raw-sys", wrappers = ["rustix"] },
+]
 skip = []
 
 [sources]

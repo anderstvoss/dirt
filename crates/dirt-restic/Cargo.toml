@@ -8,6 +8,7 @@ description = "Verified Restic capture storage for dirt"
 
 [dependencies]
 dirt-core = { path = "../dirt-core", version = "0.0.0" }
+dirt-platform = { path = "../dirt-platform", version = "0.0.0" }
 
 [lints]
 workspace = true
