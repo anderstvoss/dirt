@@ -2,7 +2,7 @@ use std::{collections::BTreeSet, fs, path::Path, str};
 
 use crate::{
     digest::{ContentDigest, FullStateDigest},
-    graph::{CaptureRecord, Catalog, CatalogError},
+    graph::{CaptureRecord, Catalog},
     identity::{CaptureId, DatasetId},
     manifest::{
         Entry, EntryKind, EntryMetadata, EntryPath, HardlinkGroup, Manifest, ManifestBuilder,
@@ -293,25 +293,6 @@ fn encoder_rejects_wrong_digest_length() {
             expected: 32,
             actual: 31
         })
-    );
-}
-
-#[test]
-fn encoder_rejects_unvalidated_repeated_parents() {
-    let capture = CaptureId::from_bytes([1; 16]);
-    let parent = CaptureId::from_bytes([3; 16]);
-    let record = CaptureRecord::new(
-        capture,
-        DatasetId::from_bytes([2; 16]),
-        vec![parent; 2],
-        FullStateDigest(Generate(1).digest()),
-    );
-    assert_eq!(
-        encode_record(&record),
-        Err(EncodeError::Record(CatalogError::RepeatedParent {
-            capture,
-            parent
-        }))
     );
 }
 

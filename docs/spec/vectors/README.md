@@ -18,9 +18,13 @@ storing the input literally would violate the repository's text-file checks.
 | symlinks.txt | Absolute, dangling and empty targets, with slash and equals raw and reserved bytes escaped. |
 | metadata.txt | A hardlink pair with all metadata, including two xattrs in raw order, an empty value, and slash and equals raw only in the value. |
 | empty-xattrs.txt | Absent xattrs and a present empty xattr map. |
+| worked-full.txt | The full-state example from the specification, including an empty directory. |
+| worked-projection.txt | The same manifest without metadata, matching the specification's content-tree projection. |
 | record-root.txt | Capture with zero parents. |
 | record-linear.txt | Capture whose only parent is its base. |
 | record-merge.txt | Capture with two parents in descending UUID order. |
+
+Expected structured digests are indexed by filename in [digests/](digests/README.md).
 
 ## Rejected
 

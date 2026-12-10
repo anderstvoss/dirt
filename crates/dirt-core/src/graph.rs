@@ -27,23 +27,6 @@ pub struct CaptureRecord {
 }
 
 impl CaptureRecord {
-    /// Constructs a record for catalog validation. Use [`Self::try_new`]
-    /// to reject repeated parents at construction time.
-    #[must_use]
-    pub fn new(
-        id: CaptureId,
-        dataset: DatasetId,
-        parents: Vec<CaptureId>,
-        state: FullStateDigest,
-    ) -> Self {
-        Self {
-            id,
-            dataset,
-            parents,
-            state,
-        }
-    }
-
     /// Constructs a record after validating that its parent IDs are distinct.
     ///
     /// # Errors
@@ -56,7 +39,12 @@ impl CaptureRecord {
         state: FullStateDigest,
     ) -> Result<Self, CatalogError> {
         Self::check_parents(id, &parents)?;
-        Ok(Self::new(id, dataset, parents, state))
+        Ok(Self {
+            id,
+            dataset,
+            parents,
+            state,
+        })
     }
 
     pub(crate) fn check_parents(id: CaptureId, parents: &[CaptureId]) -> Result<(), CatalogError> {

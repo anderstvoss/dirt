@@ -1,5 +1,11 @@
 use super::*;
-use crate::{digest::DigestValue, hash::HashAlgorithm, identity::RepositoryId};
+use crate::{
+    digest::DigestValue,
+    encoding::{EncodeError, encode_record},
+    hash::HashAlgorithm,
+    identity::RepositoryId,
+    state::record_digest,
+};
 
 fn id(n: u8) -> CaptureId {
     CaptureId::from_timestamp_and_random(u64::from(n), [0; 10]).unwrap()
@@ -10,7 +16,7 @@ fn dataset() -> DatasetId {
 }
 
 fn record(n: u8, parents: &[u8]) -> CaptureRecord {
-    CaptureRecord::new(
+    CaptureRecord::try_new(
         id(n),
         dataset(),
         parents.iter().copied().map(id).collect(),
@@ -20,6 +26,7 @@ fn record(n: u8, parents: &[u8]) -> CaptureRecord {
             bytes: vec![7],
         }),
     )
+    .unwrap()
 }
 
 #[test]
@@ -208,8 +215,10 @@ fn repeated_parent_is_rejected_without_changing_the_catalog() {
     let parent = record(1, &[]);
     let mut catalog = Catalog::rebuild(dataset(), [parent]).unwrap();
     let before = catalog.clone();
+    let mut invalid = record(3, &[2, 1]);
+    invalid.parents.push(id(2));
     assert_eq!(
-        catalog.insert(record(3, &[2, 1, 2])),
+        catalog.insert(invalid),
         Err(CatalogError::RepeatedParent {
             capture: id(3),
             parent: id(2)
@@ -220,12 +229,29 @@ fn repeated_parent_is_rejected_without_changing_the_catalog() {
 
 #[test]
 fn rebuild_rejects_repeated_parents() {
+    let mut invalid = record(2, &[1]);
+    invalid.parents.push(id(1));
     assert_eq!(
-        Catalog::rebuild(dataset(), [record(1, &[]), record(2, &[1, 1])]),
+        Catalog::rebuild(dataset(), [record(1, &[]), invalid]),
         Err(CatalogError::RepeatedParent {
             capture: id(2),
             parent: id(1)
         }),
+    );
+}
+
+#[test]
+fn encoder_and_record_digest_reject_unvalidated_repeated_parents() {
+    let mut invalid = record(2, &[1]);
+    invalid.parents.push(id(1));
+    let expected = EncodeError::Record(CatalogError::RepeatedParent {
+        capture: id(2),
+        parent: id(1),
+    });
+    assert_eq!(encode_record(&invalid), Err(expected));
+    assert_eq!(
+        record_digest(&invalid, HashAlgorithm::Sha256),
+        Err(expected)
     );
 }
 
