@@ -1,0 +1,2 @@
+dirt-manifest 1
+a f 0 sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde

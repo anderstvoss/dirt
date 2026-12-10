@@ -1,0 +1,72 @@
+# Canonical encoding vectors
+
+All values are synthetic. Digest bytes are placeholders except where the
+description states otherwise. Files ending in `.hex` contain the lowercase hex
+of the input bytes followed by the fixture file's own LF. Hex is used where
+storing the input literally would violate the repository's text-file checks.
+
+## Accepted
+
+| File | Value |
+| --- | --- |
+| empty.txt | Empty manifest with an implicit root. |
+| nested.txt | Component-wise path order places a/b before a-b. |
+| escaped.txt | A name ending in space, percent and equals. |
+| normalization.txt | Distinct NFD and NFC spellings of é. |
+| non-utf8.txt | One invalid byte followed immediately by a valid scalar. |
+| controls.txt | Line feed and a C1 control within a name. |
+| symlinks.txt | Absolute, dangling and empty targets are preserved. |
+| metadata.txt | A hardlink pair with all metadata, including two xattrs in raw order and an empty value. |
+| empty-xattrs.txt | Absent xattrs and a present empty xattr map. |
+| record-root.txt | Capture with zero parents. |
+| record-linear.txt | Capture whose only parent is its base. |
+| record-merge.txt | Capture with two parents in descending UUID order. |
+
+## Rejected
+
+| File | Object | First error | Line | Violation |
+| --- | --- | --- | --- | --- |
+| invalid/wrong-type.txt | manifest | Header | 1 | Unknown object type. |
+| invalid/wrong-version.txt | manifest | Header | 1 | Unknown object version. |
+| invalid/bom.txt | manifest | LineFormat | 1 | Initial BOM. |
+| invalid/invalid-utf8.hex | manifest | Utf8 | 2 | Unescaped invalid UTF-8 at the text boundary. |
+| invalid/crlf.hex | manifest | LineFormat | 2 | CRLF line ending. |
+| invalid/tab.txt | manifest | LineFormat | 2 | Tab separator. |
+| invalid/trailing-space.hex | manifest | LineFormat | 2 | Trailing space. |
+| invalid/leading-space.txt | manifest | LineFormat | 2 | Leading space. |
+| invalid/extra-space.txt | manifest | LineFormat | 2 | Two token separators. |
+| invalid/blank.txt | manifest | LineFormat | 2 | Blank entry line. |
+| invalid/extra-newline.hex | manifest | LineFormat | 2 | Second trailing LF. |
+| invalid/missing-newline.hex | manifest | LineFormat | 2 | Missing final LF. |
+| invalid/lowercase-escape.txt | manifest | Escape | 2 | Lowercase escape. |
+| invalid/unnecessary-escape.txt | manifest | Escape | 2 | Escape of an allowed ASCII byte. |
+| invalid/escaped-scalar.txt | manifest | Escape | 2 | Escape of two bytes forming an allowed UTF-8 scalar. |
+| invalid/short-escape.txt | manifest | Escape | 2 | Incomplete escape. |
+| invalid/raw-delimiter.txt | manifest | Escape | 2 | Raw equals in a name. |
+| invalid/leading-zero.txt | manifest | Number | 2 | Leading zero in decimal size. |
+| invalid/prefixed-octal.txt | manifest | Number | 2 | Leading zero in mode. |
+| invalid/negative-zero.txt | manifest | Number | 2 | Negative zero in timestamp. |
+| invalid/short-nanos.txt | manifest | Number | 2 | Nanosecond offset with fewer than nine digits. |
+| invalid/long-nanos.txt | manifest | Number | 2 | Nanosecond offset with more than nine digits. |
+| invalid/unknown-algorithm.txt | manifest | UnknownAlgorithm | 2 | Unregistered algorithm tag. |
+| invalid/uppercase-digest.txt | manifest | Digest | 2 | Uppercase digest hex. |
+| invalid/short-digest.txt | manifest | Digest | 2 | Digest hex has the wrong length. |
+| invalid/entry-order.txt | manifest | EntryOrder | 4 | Ordering by a slash-joined path. |
+| invalid/duplicate-entry.txt | manifest | EntryOrder | 3 | Duplicate path. |
+| invalid/bad-component.txt | manifest | Path | 2 | Escaped slash inside a path component. |
+| invalid/missing-parent.txt | manifest | MissingParent | 2 | Parent directory absent. |
+| invalid/non-directory-parent.txt | manifest | ParentNotDirectory | 3 | Parent exists and is a symlink. |
+| invalid/unsupported-kind.txt | manifest | EntryKind | 2 | Unsupported file kind. |
+| invalid/unknown-field.txt | manifest | Field | 2 | Unknown metadata field. |
+| invalid/metadata-order.txt | manifest | Field | 2 | Metadata out of order. |
+| invalid/duplicate-field.txt | manifest | Field | 2 | Repeated metadata field. |
+| invalid/missing-xattr-marker.txt | manifest | Field | 2 | Xattr without its marker. |
+| invalid/xattr-order.txt | manifest | XattrOrder | 2 | Xattrs sorted by encoded bytes. |
+| invalid/duplicate-xattr.txt | manifest | XattrOrder | 2 | Repeated xattr name. |
+| invalid/hardlink-directory.txt | manifest | HardlinkOnNonRegularFile | 2 | Hardlink key on a directory whose name matches the header prefix. |
+| invalid/hardlink-conflict.txt | manifest | InconsistentHardlinkGroup | 3 | Hardlink members disagree on size. |
+| invalid/repeated-parent.txt | record | RepeatedParent | 4 | Nonadjacent repeated parent. |
+| invalid/uppercase-uuid.txt | record | Uuid | 2 | Uppercase UUID hex. |
+| invalid/record-order.txt | record | Field | 2 | Record fields out of order. |
+| invalid/record-extra.txt | record | Field | 6 | Unexpected content following the state digest. |
+| invalid/record-missing.txt | record | Field | 5 | Missing state digest line. |

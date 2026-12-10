@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- Specify and implement canonical plaintext encoding for manifests and capture records.
 - Add safe streaming SHA-256 and use a closed algorithm tag for digest values.
 - Add a validated raw-byte manifest and target name compatibility checks.
 - Reject hardlink groups with conflicting observed mode, mtime or xattrs.

@@ -1,6 +1,6 @@
 # Canonical plaintext encoding, version 1
 
-Each object is valid UTF-8, with no BOM. Every line ends in LF (byte 0A),
+Each object is valid UTF-8, with no initial BOM. Every line ends in LF (byte 0A),
 including the last. Blank lines, extra final newlines, tabs, CR and trailing
 spaces are forbidden. Tokens are separated by exactly one ASCII space, as shown
 below. There is no other whitespace between tokens. A reader must accept only
@@ -66,7 +66,7 @@ metadata fields in order. Omit absent fields.
    may carry it. Members with the same key must agree on size, digest, and
    any mode, mtime or xattrs observed on more than one member.
 
-Example, with two entries and a space in the symlink name (each line ends in LF):
+The following example has two entries and a space in the symlink name.
 
 ```text
 dirt-manifest 1

@@ -1,0 +1,4 @@
+dirt-manifest 1
+absolute l target=%2Fexample%2Froot
+dangling l target=missing%2Fa
+empty l target=
