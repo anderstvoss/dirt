@@ -1,0 +1,2 @@
+dirt-manifest 1
+dirt-manifest d hardlink=group

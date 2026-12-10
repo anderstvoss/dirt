@@ -1,6 +1,7 @@
 //! Experimental, I/O-free contracts for dirt's logical model.
 
 pub mod digest;
+pub mod encoding;
 pub mod graph;
 pub mod hash;
 pub mod identity;

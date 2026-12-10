@@ -59,7 +59,7 @@ impl CaptureRecord {
         Ok(Self::new(id, dataset, parents, state))
     }
 
-    fn check_parents(id: CaptureId, parents: &[CaptureId]) -> Result<(), CatalogError> {
+    pub(crate) fn check_parents(id: CaptureId, parents: &[CaptureId]) -> Result<(), CatalogError> {
         let mut seen = BTreeSet::new();
         for &parent in parents {
             if !seen.insert(parent) {

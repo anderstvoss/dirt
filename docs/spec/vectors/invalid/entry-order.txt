@@ -1,0 +1,4 @@
+dirt-manifest 1
+a d
+a-b d
+a/b d

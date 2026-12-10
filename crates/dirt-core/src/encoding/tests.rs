@@ -1,0 +1,335 @@
+use std::{collections::BTreeSet, fs, path::Path, str};
+
+use crate::{
+    digest::{ContentDigest, FullStateDigest},
+    graph::{CaptureRecord, Catalog, CatalogError},
+    identity::{CaptureId, DatasetId},
+    manifest::{
+        Entry, EntryKind, EntryMetadata, EntryPath, HardlinkGroup, Manifest, ManifestBuilder,
+        ModificationTime,
+    },
+};
+
+use super::*;
+
+const INDEX: &str = include_str!("../../../../docs/spec/vectors/README.md");
+
+#[test]
+fn all_indexed_vectors_match() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/spec/vectors");
+    let mut files = BTreeSet::new();
+    for line in INDEX.lines().filter_map(|line| line.strip_prefix("| ")) {
+        let columns: Vec<_> = line.trim_end_matches(" |").split(" | ").collect();
+        let name = columns[0];
+        let extension = Path::new(name).extension().and_then(|ext| ext.to_str());
+        if !matches!(extension, Some("txt" | "hex")) {
+            continue;
+        }
+        assert!(files.insert(root.join(name)), "{name} indexed twice");
+        let file = fs::read_to_string(root.join(name)).unwrap();
+        if let [_, _] = columns.as_slice() {
+            let canonical = if file.starts_with("dirt-manifest ") {
+                encode_manifest(
+                    &decode_manifest(&file).unwrap_or_else(|error| panic!("{name}: {error}")),
+                )
+                .unwrap()
+            } else {
+                encode_record(
+                    &decode_record(&file).unwrap_or_else(|error| panic!("{name}: {error}")),
+                )
+                .unwrap()
+            };
+            assert_eq!(canonical, file, "{name}");
+            continue;
+        }
+
+        let [_, object, expected, line, _] = columns.as_slice() else {
+            panic!("{name}: bad index row")
+        };
+        let bytes = if extension == Some("hex") {
+            let hex = file.strip_suffix('\n').unwrap().as_bytes().as_chunks::<2>();
+            assert!(hex.1.is_empty(), "{name}: odd number of hex digits");
+            hex.0
+                .iter()
+                .map(|pair| u8::from_str_radix(str::from_utf8(pair).unwrap(), 16).unwrap())
+                .collect()
+        } else {
+            file.into_bytes()
+        };
+        let expected_line = line.parse::<usize>().unwrap();
+        if *expected == "Utf8" {
+            let error = str::from_utf8(&bytes).unwrap_err();
+            let line = bytes[..error.valid_up_to()]
+                .split(|&byte| byte == b'\n')
+                .count();
+            assert_eq!(line, expected_line, "{name}");
+            continue;
+        }
+        let text = str::from_utf8(&bytes).unwrap();
+        let error = match *object {
+            "manifest" => decode_manifest(text).expect_err(name),
+            "record" => decode_record(text).expect_err(name),
+            _ => panic!("{name}: unknown object in index"),
+        };
+        let reason = match &error.reason {
+            Kind::Path(_) => "Path".to_owned(),
+            Kind::Manifest(error) => match error {
+                crate::manifest::ManifestError::MissingParent { .. } => "MissingParent".to_owned(),
+                crate::manifest::ManifestError::ParentNotDirectory { .. } => {
+                    "ParentNotDirectory".to_owned()
+                }
+                crate::manifest::ManifestError::HardlinkOnNonRegularFile(_) => {
+                    "HardlinkOnNonRegularFile".to_owned()
+                }
+                crate::manifest::ManifestError::InconsistentHardlinkGroup { .. } => {
+                    "InconsistentHardlinkGroup".to_owned()
+                }
+                _ => panic!("{name}: unexpected manifest error {error:?}"),
+            },
+            other => format!("{other:?}"),
+        };
+        assert_eq!(reason, *expected, "{name}");
+        assert_eq!(error.line, expected_line, "{name}");
+    }
+    for directory in [&root, &root.join("invalid")] {
+        for entry in fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path
+                .extension()
+                .is_some_and(|ext| ext == "txt" || ext == "hex")
+            {
+                assert!(files.remove(&path), "unindexed vector: {path:?}");
+            }
+        }
+    }
+    assert!(files.is_empty());
+}
+
+#[test]
+fn every_byte_pair_round_trips() {
+    for set in [EscapeSet::NameOrKey, EscapeSet::Value] {
+        for pair in 0..=u16::MAX {
+            let raw = pair.to_be_bytes();
+            let mut encoded = String::new();
+            escape(&mut encoded, &raw, set);
+            assert_eq!(unescape(&encoded, set).unwrap(), raw);
+        }
+    }
+}
+
+/// Deterministic generator for varied byte strings with no dependency or entropy.
+struct Generate(u64);
+
+impl Generate {
+    fn bytes<const N: usize>(&mut self) -> [u8; N] {
+        std::array::from_fn(|_| {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0.to_le_bytes()[0]
+        })
+    }
+
+    fn raw(&mut self) -> Vec<u8> {
+        let [length] = self.bytes();
+        (0..length % 20).map(|_| self.bytes::<1>()[0]).collect()
+    }
+
+    fn digest(&mut self) -> DigestValue {
+        DigestValue {
+            algorithm: HashAlgorithm::Sha256,
+            schema_version: 1,
+            bytes: self.bytes::<32>().to_vec(),
+        }
+    }
+}
+
+fn build(entries: impl IntoIterator<Item = Entry>) -> Manifest {
+    let mut builder = ManifestBuilder::default();
+    for entry in entries {
+        builder.push(entry);
+    }
+    builder.build().unwrap()
+}
+
+#[test]
+fn generated_manifests_round_trip_independent_of_push_order() {
+    let mut generate = Generate(7129);
+    for case in 0..512 {
+        let mut entries = vec![Entry {
+            path: EntryPath::new(vec![b"a".to_vec()]).unwrap(),
+            kind: EntryKind::Directory,
+            metadata: EntryMetadata::default(),
+        }];
+        for suffix in b'b'..=b'e' {
+            let mut name = vec![suffix, 0xff];
+            name.extend(
+                generate
+                    .raw()
+                    .into_iter()
+                    .filter(|b| !matches!(b, 0 | b'/')),
+            );
+            let kind = match (case + usize::from(suffix)) % 3 {
+                0 => EntryKind::Directory,
+                1 => EntryKind::RegularFile {
+                    size: u64::from_le_bytes(generate.bytes()),
+                    digest: ContentDigest(generate.digest()),
+                },
+                _ => EntryKind::Symlink {
+                    target: generate.raw(),
+                },
+            };
+            let [flags] = generate.bytes();
+            let file = matches!(kind, EntryKind::RegularFile { .. });
+            entries.push(Entry {
+                path: EntryPath::new(vec![b"a".to_vec(), name]).unwrap(),
+                kind,
+                metadata: EntryMetadata {
+                    mode: (flags & 1 != 0).then(|| u32::from_le_bytes(generate.bytes())),
+                    mtime: (flags & 2 != 0).then(|| ModificationTime {
+                        seconds: i64::from_le_bytes(generate.bytes()),
+                        nanoseconds: u32::from_le_bytes(generate.bytes()) % 1_000_000_000,
+                    }),
+                    xattrs: (flags & 4 != 0).then(|| {
+                        (0..flags % 4)
+                            .map(|_| (generate.raw(), generate.raw()))
+                            .collect()
+                    }),
+                    hardlink_group: (flags & 8 != 0 && file).then(|| {
+                        let mut key = vec![suffix];
+                        key.extend(generate.raw());
+                        HardlinkGroup(key)
+                    }),
+                },
+            });
+        }
+        let manifest = build(entries.iter().cloned());
+        let canonical = encode_manifest(&manifest).unwrap();
+        assert_eq!(decode_manifest(&canonical).unwrap(), manifest);
+        assert_eq!(
+            encode_manifest(&build(entries.into_iter().rev())).unwrap(),
+            canonical
+        );
+    }
+}
+
+#[test]
+fn generated_records_round_trip() {
+    let mut generate = Generate(8239);
+    for count in (0..12).cycle().take(512) {
+        let id = CaptureId::from_bytes(generate.bytes());
+        let dataset = DatasetId::from_bytes(generate.bytes());
+        let parents = (0..count)
+            .map(|_| CaptureId::from_bytes(generate.bytes()))
+            .collect();
+        let record =
+            CaptureRecord::try_new(id, dataset, parents, FullStateDigest(generate.digest()))
+                .unwrap();
+        assert_eq!(
+            decode_record(&encode_record(&record).unwrap()).unwrap(),
+            record
+        );
+    }
+}
+
+#[test]
+fn record_vectors_rebuild_history_without_manifest_data() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/spec/vectors");
+    let read = |name| decode_record(&fs::read_to_string(root.join(name)).unwrap()).unwrap();
+    let root_record = read("record-root.txt");
+    let linear = read("record-linear.txt");
+    let merge = read("record-merge.txt");
+    let catalog = Catalog::rebuild(
+        merge.dataset(),
+        [merge.clone(), linear.clone(), root_record.clone()],
+    )
+    .unwrap();
+    assert_eq!(
+        catalog.parents(merge.id()),
+        Some([linear.id(), root_record.id()].as_slice())
+    );
+    assert_eq!(
+        catalog.ancestors(merge.id()).unwrap(),
+        BTreeSet::from([linear.id(), root_record.id()])
+    );
+    assert_eq!(
+        catalog.topological_order(),
+        [root_record.id(), linear.id(), merge.id()]
+    );
+}
+
+#[test]
+fn encoder_rejects_other_digest_schema_versions() {
+    let mut state = Generate(1).digest();
+    state.schema_version = 2;
+    let record = CaptureRecord::try_new(
+        CaptureId::from_bytes([1; 16]),
+        DatasetId::from_bytes([2; 16]),
+        vec![],
+        FullStateDigest(state),
+    )
+    .unwrap();
+    assert_eq!(
+        encode_record(&record),
+        Err(EncodeError::DigestSchemaVersion(2))
+    );
+}
+
+#[test]
+fn encoder_rejects_wrong_digest_length() {
+    let mut digest = Generate(1).digest();
+    digest.bytes.pop();
+    let manifest = build([Entry {
+        path: EntryPath::new(vec![b"a".to_vec()]).unwrap(),
+        kind: EntryKind::RegularFile {
+            size: 0,
+            digest: ContentDigest(digest),
+        },
+        metadata: EntryMetadata::default(),
+    }]);
+    assert_eq!(
+        encode_manifest(&manifest),
+        Err(EncodeError::DigestLength {
+            expected: 32,
+            actual: 31
+        })
+    );
+}
+
+#[test]
+fn encoder_rejects_unvalidated_repeated_parents() {
+    let capture = CaptureId::from_bytes([1; 16]);
+    let parent = CaptureId::from_bytes([3; 16]);
+    let record = CaptureRecord::new(
+        capture,
+        DatasetId::from_bytes([2; 16]),
+        vec![parent; 2],
+        FullStateDigest(Generate(1).digest()),
+    );
+    assert_eq!(
+        encode_record(&record),
+        Err(EncodeError::Record(CatalogError::RepeatedParent {
+            capture,
+            parent
+        }))
+    );
+}
+
+#[test]
+fn encoder_rejects_non_normalized_modification_time() {
+    let manifest = build([Entry {
+        path: EntryPath::new(vec![b"a".to_vec()]).unwrap(),
+        kind: EntryKind::Directory,
+        metadata: EntryMetadata {
+            mtime: Some(ModificationTime {
+                seconds: 0,
+                nanoseconds: 1_000_000_000,
+            }),
+            ..EntryMetadata::default()
+        },
+    }]);
+    assert_eq!(
+        encode_manifest(&manifest),
+        Err(EncodeError::NanosecondOffset(1_000_000_000))
+    );
+}

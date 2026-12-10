@@ -2,6 +2,15 @@
 
 use crate::hash::HashAlgorithm;
 
+/// Domain prefix and LF separator for the metadata-free canonical v1 manifest.
+pub const CONTENT_TREE_V1_PREFIX: &[u8] = b"dirt/content-tree/v1\n";
+
+/// Domain prefix and LF separator for the complete canonical v1 manifest.
+pub const FULL_STATE_V1_PREFIX: &[u8] = b"dirt/full-state/v1\n";
+
+/// Domain prefix and LF separator for the canonical v1 capture record.
+pub const RECORD_V1_PREFIX: &[u8] = b"dirt/record/v1\n";
+
 /// An algorithm-tagged digest with a caller-selected schema version.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct DigestValue {
@@ -34,6 +43,13 @@ digest_type!(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v1_domain_prefixes_include_the_lf_separator() {
+        assert_eq!(CONTENT_TREE_V1_PREFIX, b"dirt/content-tree/v1\n");
+        assert_eq!(FULL_STATE_V1_PREFIX, b"dirt/full-state/v1\n");
+        assert_eq!(RECORD_V1_PREFIX, b"dirt/record/v1\n");
+    }
 
     #[test]
     fn digest_equality_includes_version_and_bytes() {

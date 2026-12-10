@@ -1,0 +1,243 @@
+//! Strict canonical plaintext for version 1 manifests and capture records.
+
+mod manifest;
+mod record;
+
+pub use manifest::{decode_manifest, encode_manifest};
+pub use record::{decode_record, encode_record};
+
+use std::{fmt, fmt::Write as _, str::FromStr};
+
+use crate::{
+    digest::DigestValue,
+    graph::CatalogError,
+    hash::HashAlgorithm,
+    manifest::{ManifestError, PathError, UnsupportedKind},
+};
+
+/// A model value cannot be represented in the canonical v1 encoding.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EncodeError {
+    Record(CatalogError),
+    DigestSchemaVersion(u32),
+    DigestLength { expected: usize, actual: usize },
+    NanosecondOffset(u32),
+    UnsupportedKind(UnsupportedKind),
+}
+
+impl fmt::Display for EncodeError {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Record(error) => error.fmt(out),
+            Self::DigestSchemaVersion(version) => {
+                write!(out, "v1 encoding requires digest schema 1, got {version}")
+            }
+            Self::DigestLength { expected, actual } => {
+                write!(out, "expected {expected} digest bytes, got {actual}")
+            }
+            Self::NanosecondOffset(nanos) => write!(out, "invalid nanosecond offset {nanos}"),
+            Self::UnsupportedKind(kind) => write!(out, "unsupported entry kind {kind:?}"),
+        }
+    }
+}
+
+impl std::error::Error for EncodeError {}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DecodeError {
+    /// One-based line number. Missing lines are reported at their expected position.
+    pub line: usize,
+    pub reason: DecodeErrorKind,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DecodeErrorKind {
+    LineFormat,
+    Header,
+    Field,
+    EntryKind,
+    Escape,
+    Number,
+    Uuid,
+    UnknownAlgorithm,
+    Digest,
+    Path(PathError),
+    EntryOrder,
+    XattrOrder,
+    Manifest(ManifestError),
+    RepeatedParent,
+}
+
+impl fmt::Display for DecodeError {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(out, "line {}: ", self.line)?;
+        let message = match &self.reason {
+            DecodeErrorKind::LineFormat => "invalid line format",
+            DecodeErrorKind::Header => "unexpected object type or version",
+            DecodeErrorKind::Field => "missing, unexpected or out-of-order field",
+            DecodeErrorKind::EntryKind => "unknown entry kind",
+            DecodeErrorKind::Escape => "invalid or noncanonical byte escape",
+            DecodeErrorKind::Number => "invalid or noncanonical number",
+            DecodeErrorKind::Uuid => "invalid or noncanonical UUID",
+            DecodeErrorKind::UnknownAlgorithm => "unknown digest algorithm",
+            DecodeErrorKind::Digest => "invalid or noncanonical digest",
+            DecodeErrorKind::Path(error) => return error.fmt(out),
+            DecodeErrorKind::EntryOrder => "entry paths must be strictly increasing",
+            DecodeErrorKind::XattrOrder => "xattr names must be strictly increasing",
+            DecodeErrorKind::Manifest(error) => return error.fmt(out),
+            DecodeErrorKind::RepeatedParent => "repeated parent",
+        };
+        out.write_str(message)
+    }
+}
+
+impl std::error::Error for DecodeError {}
+
+use DecodeErrorKind as Kind;
+type Parsed<T> = Result<T, DecodeErrorKind>;
+
+fn at_line<T>(line: usize, value: Parsed<T>) -> Result<T, DecodeError> {
+    value.map_err(|reason| DecodeError { line, reason })
+}
+
+fn object_lines<'a>(
+    text: &'a str,
+    header: &str,
+) -> Result<impl Iterator<Item = &'a str>, DecodeError> {
+    if !text.ends_with('\n') {
+        return at_line(
+            text.bytes().filter(|&byte| byte == b'\n').count() + 1,
+            Err(Kind::LineFormat),
+        );
+    }
+    let mut lines = text.split_terminator('\n');
+    let first = at_line(1, checked_line(lines.next()))?;
+    if first.starts_with('\u{feff}') {
+        return at_line(1, Err(Kind::LineFormat));
+    }
+    if first != header {
+        return at_line(1, Err(Kind::Header));
+    }
+    Ok(lines)
+}
+
+fn checked_line(line: Option<&str>) -> Parsed<&str> {
+    let line = line.ok_or(Kind::Field)?;
+    if line.is_empty()
+        || line.starts_with(' ')
+        || line.ends_with(' ')
+        || line.contains("  ")
+        || line.contains(['\t', '\r'])
+    {
+        return Err(Kind::LineFormat);
+    }
+    Ok(line)
+}
+
+fn number<T: FromStr + ToString>(token: &str) -> Parsed<T> {
+    let value: T = token.parse().map_err(|_| Kind::Number)?;
+    if value.to_string() != token {
+        return Err(Kind::Number);
+    }
+    Ok(value)
+}
+
+fn write_digest(out: &mut String, value: &DigestValue) -> Result<(), EncodeError> {
+    let (tag, len) = match value.algorithm {
+        HashAlgorithm::Sha256 => ("sha256", 32),
+    };
+    if value.schema_version != 1 {
+        return Err(EncodeError::DigestSchemaVersion(value.schema_version));
+    }
+    if value.bytes.len() != len {
+        return Err(EncodeError::DigestLength {
+            expected: len,
+            actual: value.bytes.len(),
+        });
+    }
+    out.push_str(tag);
+    out.push(':');
+    // Formatting into a String cannot fail.
+    for byte in &value.bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    Ok(())
+}
+
+fn digest(token: &str) -> Parsed<DigestValue> {
+    let (tag, hex) = token.split_once(':').ok_or(Kind::Digest)?;
+    let (algorithm, len) = match tag {
+        "sha256" => (HashAlgorithm::Sha256, 32),
+        _ => return Err(Kind::UnknownAlgorithm),
+    };
+    if hex.len() != 2 * len {
+        return Err(Kind::Digest);
+    }
+    let nibble = |byte| match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        _ => Err(Kind::Digest),
+    };
+    let (pairs, _) = hex.as_bytes().as_chunks::<2>();
+    let bytes = pairs
+        .iter()
+        .map(|&[high, low]| Ok((nibble(high)? << 4) | nibble(low)?))
+        .collect::<Parsed<_>>()?;
+    Ok(DigestValue {
+        algorithm,
+        schema_version: 1,
+        bytes,
+    })
+}
+
+#[derive(Clone, Copy)]
+enum EscapeSet {
+    NameOrKey,
+    Value,
+}
+
+fn escape(out: &mut String, bytes: &[u8], set: EscapeSet) {
+    // Formatting into a String cannot fail.
+    for chunk in bytes.utf8_chunks() {
+        for scalar in chunk.valid().chars() {
+            if matches!(scalar, '\u{0}'..='\u{1f}' | '\u{7f}'..='\u{9f}' | ' ' | '%')
+                || (matches!(set, EscapeSet::NameOrKey) && matches!(scalar, '/' | '='))
+            {
+                for byte in scalar.encode_utf8(&mut [0; 4]).bytes() {
+                    let _ = write!(out, "%{byte:02X}");
+                }
+            } else {
+                out.push(scalar);
+            }
+        }
+        for byte in chunk.invalid() {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+}
+
+fn unescape(token: &str, set: EscapeSet) -> Parsed<Vec<u8>> {
+    let mut raw = Vec::with_capacity(token.len());
+    let mut bytes = token.bytes();
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            let digit = |b| match b {
+                Some(b @ b'0'..=b'9') => Ok(b - b'0'),
+                Some(b @ b'A'..=b'F') => Ok(b - b'A' + 10),
+                _ => Err(Kind::Escape),
+            };
+            raw.push((digit(bytes.next())? << 4) | digit(bytes.next())?);
+        } else {
+            raw.push(byte);
+        }
+    }
+    let mut canonical = String::with_capacity(token.len());
+    escape(&mut canonical, &raw, set);
+    if canonical != token {
+        return Err(Kind::Escape);
+    }
+    Ok(raw)
+}
+
+#[cfg(test)]
+mod tests;
