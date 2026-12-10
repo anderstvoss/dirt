@@ -97,11 +97,14 @@ mod tests {
     #[test]
     fn system_time_preserves_nanoseconds_on_both_sides_of_epoch() {
         let cases = [
-            (UNIX_EPOCH + Duration::new(1, 234_567_890), 1, 234_567_890),
+            // Windows SystemTime arithmetic has 100 ns ticks.
+            (UNIX_EPOCH + Duration::new(1, 234_567_800), 1, 234_567_800),
             (UNIX_EPOCH, 0, 0),
-            (UNIX_EPOCH - Duration::new(0, 1), -1, 999_999_999),
+            (UNIX_EPOCH - Duration::new(0, 100), -1, 999_999_900),
             (UNIX_EPOCH - Duration::new(1, 0), -1, 0),
-            (UNIX_EPOCH - Duration::new(1, 234_567_890), -2, 765_432_110),
+            (UNIX_EPOCH - Duration::new(1, 234_567_800), -2, 765_432_200),
+            #[cfg(target_os = "linux")]
+            (UNIX_EPOCH - Duration::new(0, 1), -1, 999_999_999),
         ];
         for (time, seconds, nanoseconds) in cases {
             assert_eq!(
