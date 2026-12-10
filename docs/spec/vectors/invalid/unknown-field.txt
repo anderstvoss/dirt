@@ -1,2 +1,2 @@
 dirt-manifest 1
-a d owner=0
+a d unknown=0

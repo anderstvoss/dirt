@@ -99,16 +99,24 @@ pub struct ModificationTime {
     pub nanoseconds: u32,
 }
 
+/// Numeric user and group ownership.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Ownership {
+    pub uid: u32,
+    pub gid: u32,
+}
+
 /// Identifies hardlinks within one manifest.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct HardlinkGroup(pub Vec<u8>);
 
 /// Provisional observed metadata (see issue #13).
 ///
-/// Ownership, ACL representation, birth time and sparse layout are follow-ups.
+/// ACL representation, birth time and sparse layout are follow-ups.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct EntryMetadata {
     pub mode: Option<u32>,
+    pub owner: Option<Ownership>,
     pub mtime: Option<ModificationTime>,
     pub xattrs: Option<BTreeMap<Vec<u8>, Vec<u8>>>,
     pub hardlink_group: Option<HardlinkGroup>,
@@ -194,7 +202,7 @@ impl ManifestBuilder {
     }
 
     /// Validates entries and returns a manifest in component-wise path order.
-    /// Observed mode, modification time and xattrs must agree across hardlinks.
+    /// Observed mode, ownership, modification time and xattrs must agree across hardlinks.
     /// A missing value leaves that field unconstrained for the entry.
     ///
     /// # Errors
@@ -265,6 +273,7 @@ type Observation<'a, T> = Option<(&'a EntryPath, &'a T)>;
 #[derive(Default)]
 struct HardlinkMetadata<'a> {
     mode: Observation<'a, u32>,
+    owner: Observation<'a, Ownership>,
     mtime: Observation<'a, ModificationTime>,
     xattrs: Observation<'a, BTreeMap<Vec<u8>, Vec<u8>>>,
 }
@@ -276,6 +285,7 @@ impl<'a> HardlinkMetadata<'a> {
         metadata: &'a EntryMetadata,
     ) -> Result<(), ManifestError> {
         check_observation(&mut self.mode, path, metadata.mode.as_ref())?;
+        check_observation(&mut self.owner, path, metadata.owner.as_ref())?;
         check_observation(&mut self.mtime, path, metadata.mtime.as_ref())?;
         check_observation(&mut self.xattrs, path, metadata.xattrs.as_ref())
     }

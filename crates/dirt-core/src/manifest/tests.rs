@@ -198,6 +198,10 @@ fn compares_each_observed_hardlink_metadata_field_across_the_group() {
     let omitted = linked(b"a", file(b"data"));
     let mut observed = linked(b"b", file(b"data"));
     observed.metadata.mode = Some(0o640);
+    observed.metadata.owner = Some(Ownership {
+        uid: 1000,
+        gid: 1000,
+    });
     observed.metadata.mtime = Some(ModificationTime {
         seconds: 1,
         nanoseconds: 2,
@@ -211,6 +215,14 @@ fn compares_each_observed_hardlink_metadata_field_across_the_group() {
     for metadata in [
         EntryMetadata {
             mode: Some(0o600),
+            ..matching.metadata.clone()
+        },
+        EntryMetadata {
+            owner: Some(Ownership { uid: 0, gid: 1000 }),
+            ..matching.metadata.clone()
+        },
+        EntryMetadata {
+            owner: Some(Ownership { uid: 1000, gid: 0 }),
             ..matching.metadata.clone()
         },
         EntryMetadata {

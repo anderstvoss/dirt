@@ -6,7 +6,7 @@ use crate::{
     identity::{CaptureId, DatasetId},
     manifest::{
         Entry, EntryKind, EntryMetadata, EntryPath, HardlinkGroup, Manifest, ManifestBuilder,
-        ModificationTime,
+        ModificationTime, Ownership,
     },
 };
 
@@ -186,6 +186,10 @@ fn generated_manifests_round_trip_independent_of_push_order() {
                 kind,
                 metadata: EntryMetadata {
                     mode: (flags & 1 != 0).then(|| u32::from_le_bytes(generate.bytes())),
+                    owner: (flags & 16 != 0).then(|| Ownership {
+                        uid: u32::from_le_bytes(generate.bytes()),
+                        gid: u32::from_le_bytes(generate.bytes()),
+                    }),
                     mtime: (flags & 2 != 0).then(|| ModificationTime {
                         seconds: i64::from_le_bytes(generate.bytes()),
                         nanoseconds: u32::from_le_bytes(generate.bytes()) % 1_000_000_000,
@@ -211,6 +215,21 @@ fn generated_manifests_round_trip_independent_of_push_order() {
             canonical
         );
     }
+}
+
+#[test]
+fn ownership_round_trips_at_the_unsigned_bounds() {
+    let owned = "dirt-manifest 1\na d owner=0:4294967295\nb d\n";
+    let manifest = decode_manifest(owned).unwrap();
+    assert_eq!(
+        manifest.entries()[0].metadata.owner,
+        Some(Ownership {
+            uid: 0,
+            gid: u32::MAX,
+        })
+    );
+    assert_eq!(manifest.entries()[1].metadata.owner, None);
+    assert_eq!(encode_manifest(&manifest).unwrap(), owned);
 }
 
 #[test]

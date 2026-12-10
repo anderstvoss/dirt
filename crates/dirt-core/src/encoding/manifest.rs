@@ -4,7 +4,7 @@ use crate::{
     digest::ContentDigest,
     manifest::{
         Entry, EntryKind, EntryMetadata, EntryPath, HardlinkGroup, Manifest, ManifestBuilder,
-        ManifestError, ModificationTime,
+        ManifestError, ModificationTime, Ownership,
     },
 };
 
@@ -64,6 +64,9 @@ fn encode(manifest: &Manifest, include_metadata: bool) -> Result<String, EncodeE
 fn write_metadata(out: &mut String, metadata: &EntryMetadata) {
     if let Some(mode) = metadata.mode {
         let _ = write!(out, " mode={mode:o}");
+    }
+    if let Some(Ownership { uid, gid }) = metadata.owner {
+        let _ = write!(out, " owner={uid}:{gid}");
     }
     if let Some(mtime) = metadata.mtime {
         let _ = write!(out, " mtime={}.{:09}", mtime.seconds, mtime.nanoseconds);
@@ -164,6 +167,9 @@ fn parse_entry(line: &str) -> Parsed<Entry> {
     let mode = field_value(&mut tokens, "mode=")
         .map(parse_mode)
         .transpose()?;
+    let owner = field_value(&mut tokens, "owner=")
+        .map(parse_owner)
+        .transpose()?;
     let mtime = field_value(&mut tokens, "mtime=")
         .map(parse_mtime)
         .transpose()?;
@@ -195,6 +201,7 @@ fn parse_entry(line: &str) -> Parsed<Entry> {
         kind,
         metadata: EntryMetadata {
             mode,
+            owner,
             mtime,
             xattrs,
             hardlink_group,
@@ -217,6 +224,14 @@ fn parse_mode(token: &str) -> Parsed<u32> {
         return Err(Kind::Number);
     }
     Ok(value)
+}
+
+fn parse_owner(token: &str) -> Parsed<Ownership> {
+    let (uid, gid) = token.split_once(':').ok_or(Kind::Number)?;
+    Ok(Ownership {
+        uid: number(uid)?,
+        gid: number(gid)?,
+    })
 }
 
 fn parse_mtime(token: &str) -> Parsed<ModificationTime> {

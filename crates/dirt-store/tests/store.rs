@@ -6,7 +6,7 @@ use std::{
 
 use dirt_core::{
     digest::FullStateDigest,
-    encoding::{DecodeErrorKind, digest_parts, encode_manifest, encode_record},
+    encoding::{DecodeErrorKind, decode_manifest, digest_parts, encode_manifest, encode_record},
     graph::{CaptureRecord, Catalog},
     hash::HashAlgorithm,
     identity::{CaptureId, DatasetId},
@@ -127,6 +127,22 @@ fn round_trips_canonical_bytes_and_record_state() {
 
 fn store_with_new_root(root: &Path) -> Store {
     Store::new(root.join("nested/store"), ALGORITHM)
+}
+
+#[test]
+fn round_trips_a_manifest_with_ownership() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let canonical = "dirt-manifest 1\ndir d mode=755 owner=1000:1000\n";
+    let tree = decode_manifest(canonical).unwrap();
+
+    let state = store.put_manifest(&tree).unwrap();
+    assert_eq!(state, full_state_digest(&tree, ALGORITHM).unwrap());
+    assert_eq!(store.get_manifest(&state).unwrap(), tree);
+    assert_eq!(
+        fs::read_to_string(fixture.manifest_path(&state)).unwrap(),
+        canonical
+    );
 }
 
 #[test]

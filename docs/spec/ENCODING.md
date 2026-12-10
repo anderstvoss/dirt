@@ -5,7 +5,8 @@ including the last. Blank lines, extra final newlines, tabs, CR and trailing
 spaces are forbidden. Tokens are separated by exactly one ASCII space, as shown
 below. There is no other whitespace between tokens. A reader must accept only
 bytes the encoder would produce for the decoded value. Unknown object types,
-versions, fields and tokens are errors. A new field requires a new version.
+versions, fields and tokens are errors. Once a version is frozen, a new field
+requires a new version.
 
 ## Byte strings
 
@@ -37,6 +38,7 @@ field permits it.
 ## Scalars
 
 - File size is unsigned decimal (u64). Seconds are signed decimal (i64).
+  The numeric user ID (UID) and group ID (GID) are unsigned decimal (u32).
   Digits are ASCII. Use no leading zeros, plus sign or negative zero.
 - Mode is an unsigned u32 in octal, without a prefix or leading zeros,
   except for `0` itself.
@@ -73,19 +75,20 @@ Only these kinds are supported. After the kind, write the following optional
 metadata fields in order. Omit absent fields.
 
 1. `mode=MODE`
-2. `mtime=TIME`
-3. `xattrs` followed immediately by zero or more `x=NAME=VALUE` tokens sorted
+2. `owner=UID:GID`, with both numeric IDs required when the field is present.
+3. `mtime=TIME`
+4. `xattrs` followed immediately by zero or more `x=NAME=VALUE` tokens sorted
    strictly by raw name bytes. The marker alone denotes a present, empty map.
    Both name and value are byte strings. Duplicate names are invalid.
-4. `hardlink=KEY`, a byte string scoped to this manifest. Only regular files
+5. `hardlink=KEY`, a byte string scoped to this manifest. Only regular files
    may carry it. Members with the same key must agree on size, digest, and
-   any mode, mtime or xattrs observed on more than one member.
+   any mode, ownership, mtime or xattrs observed on more than one member.
 
 The following example has two entries and a space in the symlink name.
 
 ```text
 dirt-manifest 1
-a d mode=755
+a d mode=755 owner=1000:1000
 a/link%20name l target=missing/file=sample
 ```
 
@@ -123,7 +126,7 @@ algorithm registers its tag and digest length while retaining the grammar.
 ### Content-tree projection
 
 After the domain prefix and LF, write the canonical v1 manifest with all
-entry metadata omitted. Remove `mode`, `mtime`, the `xattrs` marker and all
+entry metadata omitted. Remove `mode`, `owner`, `mtime`, the `xattrs` marker and all
 its `x=NAME=VALUE` tokens, and `hardlink`. Keep the `dirt-manifest 1` header,
 path order, entry kinds, regular file sizes and content digests, and raw
 symlink targets in their canonical encoding. Keep all directory entries,
@@ -134,8 +137,8 @@ Full-state manifest bytes, after the prefix and separator
 
 ```text
 dirt-manifest 1
-empty d mode=755
-file f 0 sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 mtime=0.000000000 xattrs x=example=tag=/path hardlink=pair
+empty d mode=755 owner=1000:1000
+file f 0 sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 owner=1000:1000 mtime=0.000000000 xattrs x=example=tag=/path hardlink=pair
 link l target=empty/missing
 ```
 

@@ -9,6 +9,7 @@ use super::*;
 
 const ALGORITHM: HashAlgorithm = HashAlgorithm::Sha256;
 const WORKED_FULL: &str = include_str!("../../../../docs/spec/vectors/worked-full.txt");
+const OWNERSHIP_ONLY: &str = include_str!("../../../../docs/spec/vectors/ownership-only.txt");
 const WORKED_PROJECTION: &str = include_str!("../../../../docs/spec/vectors/worked-projection.txt");
 const ROOT_RECORD: &str = include_str!("../../../../docs/spec/vectors/record-root.txt");
 
@@ -90,6 +91,14 @@ fn digests(manifest: &Manifest) -> (ContentTreeDigest, FullStateDigest) {
 fn projection_matches_the_spec_example_byte_for_byte() {
     let manifest = decode_manifest(WORKED_FULL).unwrap();
     assert_eq!(encode_content_tree(&manifest).unwrap(), WORKED_PROJECTION);
+}
+
+#[test]
+fn changing_ownership_keeps_the_content_tree_and_changes_full_state() {
+    let (content, full) = digests(&decode_manifest(WORKED_FULL).unwrap());
+    let (changed_content, changed_full) = digests(&decode_manifest(OWNERSHIP_ONLY).unwrap());
+    assert_eq!(content, changed_content);
+    assert_ne!(full, changed_full);
 }
 
 #[test]
