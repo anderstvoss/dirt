@@ -1,1 +1,5 @@
-//! Dirt workspace scaffold for future logical-model experiments.
+//! Experimental, I/O-free contracts for dirt's logical model.
+
+pub mod digest;
+pub mod graph;
+pub mod identity;
