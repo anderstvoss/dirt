@@ -489,23 +489,83 @@ fn unavailable_namespace_fails_closed_and_visible_path_requires_opt_in() {
     }
 }
 
+fn secondary_group(primary: u32) -> u32 {
+    let groups = successful(Command::new("id").arg("-G"));
+    String::from_utf8(groups.stdout)
+        .unwrap()
+        .split_whitespace()
+        .map(|id| id.parse::<u32>().unwrap())
+        .find(|&gid| gid != primary)
+        .expect("a secondary group is needed")
+}
+
+#[test]
+#[ignore = "requires DIRT_TEST_RESTIC and a secondary group for the synthetic fixture"]
+fn restore_reapplies_manifest_mode_after_a_successful_chown() {
+    let lab = Lab::new();
+    let data = lab.root.join("data");
+    fs::create_dir(&data).unwrap();
+    let file = data.join("file");
+    fs::write(&file, b"fixture").unwrap();
+    let owner = fs::metadata(&file).unwrap();
+    assert_ne!(owner.uid(), 0, "run as a non-root user");
+    let mode = 0o6640;
+    fs::set_permissions(&file, Permissions::from_mode(mode)).unwrap();
+    let expected = Ownership {
+        uid: owner.uid(),
+        gid: secondary_group(owner.gid()),
+    };
+    let mut builder = ManifestBuilder::default();
+    builder.push(Entry {
+        path: EntryPath::new(vec![b"file".to_vec()]).unwrap(),
+        kind: regular(b"fixture"),
+        metadata: EntryMetadata {
+            owner: Some(expected),
+            mode: Some(mode),
+            ..EntryMetadata::default()
+        },
+    });
+    let manifest = builder.build().unwrap();
+    let record = record(&manifest);
+    let meta = lab.root.join("meta");
+    seed_record(&meta, &record);
+    lab.run(&["backup", "--force", "--tag", &tags("record"), "meta"]);
+    fs::write(meta.join("manifest"), encode_manifest(&manifest).unwrap()).unwrap();
+    lab.run(&[
+        "backup",
+        "--force",
+        "--tag",
+        &tags("complete"),
+        "data",
+        "meta",
+    ]);
+
+    let destination = lab.root.join("destination");
+    let report = lab
+        .adapter(&lab.restic)
+        .restore_capture(record.id(), &destination)
+        .unwrap()
+        .value;
+    assert!(report.is_match());
+    let restored = fs::metadata(destination.join("file")).unwrap();
+    assert_eq!(
+        (restored.uid(), restored.gid()),
+        (expected.uid, expected.gid)
+    );
+    assert_eq!(restored.mode() & 0o7777, mode);
+}
+
 #[test]
 #[ignore = "requires DIRT_TEST_RESTIC and a secondary group for the synthetic fixture"]
 fn foreign_group_fails_before_backup_on_a_non_root_capture() {
     let lab = Lab::new();
-    let groups = successful(Command::new("id").arg("-G"));
     let source = lab.root.join("source");
     fs::create_dir(&source).unwrap();
     let file = source.join("file");
     fs::write(&file, b"fixture").unwrap();
     let owner = fs::metadata(&file).unwrap();
     assert_ne!(owner.uid(), 0, "run as a non-root user");
-    let groups = String::from_utf8(groups.stdout).unwrap();
-    let secondary = groups
-        .split_whitespace()
-        .map(|id| id.parse::<u32>().unwrap())
-        .find(|&gid| gid != owner.gid())
-        .expect("a secondary group is needed");
+    let secondary = secondary_group(owner.gid());
     successful(Command::new("chgrp").arg(secondary.to_string()).arg(&file));
     let mut builder = ManifestBuilder::default();
     builder.push(Entry {

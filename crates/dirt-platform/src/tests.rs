@@ -1,7 +1,7 @@
 use super::*;
 use std::{
     fs,
-    os::unix::fs::{DirBuilderExt as _, symlink},
+    os::unix::fs::{DirBuilderExt as _, MetadataExt as _, symlink},
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -49,13 +49,9 @@ fn random_source_fills_and_can_be_replaced() {
         DatasetId::from_random_bytes([0x0c; 16])
     );
     assert_eq!(
-        new_capture_id(42, &Fixed).unwrap(),
-        CaptureId::from_timestamp_and_random(42, [0x0c; 10]).unwrap()
+        new_capture_id(&Fixed).unwrap(),
+        CaptureId::from_random_bytes([0x0c; 16])
     );
-    assert!(matches!(
-        new_capture_id(u64::MAX, &Fixed),
-        Err(PlatformError::Timestamp(_))
-    ));
 }
 
 #[test]
@@ -101,6 +97,14 @@ fn xattrs_are_raw_and_never_follow_the_final_symlink() {
             ..
         })
     ));
+    assert!(set_xattr(&symlink_path, b"user.empty", b"changed").is_err());
+    remove_xattr(&file, b"user.empty").unwrap();
+    assert!(
+        !read_xattrs(&file)
+            .unwrap()
+            .attributes
+            .contains_key(b"user.empty".as_slice())
+    );
     assert!(apply_xattrs(&file, &Attributes::new()).unwrap().is_empty());
     assert!(read_xattrs(&file).unwrap().attributes.is_empty());
 }
@@ -112,6 +116,9 @@ fn birth_time_is_an_optional_observation() {
     fs::write(&file, b"fixture").unwrap();
     match birth_time(&file).unwrap() {
         Some(time) => {
+            let dangling = lab.0.join("dangling");
+            symlink("absent", &dangling).unwrap();
+            assert!(birth_time(&dangling).unwrap().is_some());
             assert!(time.seconds > 0);
             assert!(time.nanoseconds < 1_000_000_000);
         }
@@ -134,4 +141,122 @@ fn birth_time_is_an_optional_observation() {
         )
     );
     assert_eq!(birth_time(&lab.0.join("missing")).unwrap(), None);
+}
+
+#[test]
+fn set_mode_updates_regular_file_special_bits_and_directory() {
+    let lab = Lab::new();
+    let file = lab.0.join("fixture");
+    let directory = lab.0.join("directory");
+    fs::write(&file, b"fixture").unwrap();
+    fs::create_dir(&directory).unwrap();
+
+    // Group membership comes from the runner-created file. This works without
+    // CAP_FSETID and covers the permission bits restored after chown.
+    for mode in [0o4640, 0o2640, 0o6640, 0o0000, 0o0640] {
+        set_mode(&file, mode).unwrap();
+        assert_eq!(fs::metadata(&file).unwrap().mode() & 0o7777, mode);
+    }
+    set_mode(&directory, 0o750).unwrap();
+    assert_eq!(fs::metadata(&directory).unwrap().mode() & 0o7777, 0o750);
+}
+
+#[test]
+fn set_mode_rejects_a_symlink_without_changing_its_target() {
+    let lab = Lab::new();
+    let file = lab.0.join("fixture");
+    let link = lab.0.join("link");
+    fs::write(&file, b"fixture").unwrap();
+    symlink("fixture", &link).unwrap();
+    let before = fs::metadata(&file).unwrap().mode();
+
+    assert!(
+        matches!(set_mode(&link, 0o700), Err(PlatformError::SymlinkMode { path }) if path == link)
+    );
+    assert_eq!(fs::metadata(&file).unwrap().mode(), before);
+}
+
+#[test]
+fn ownership_and_nanosecond_mtime_syscalls_handle_files_and_dangling_symlinks() {
+    let lab = Lab::new();
+    let file = lab.0.join("fixture");
+    let link = lab.0.join("dangling");
+    fs::write(&file, b"fixture").unwrap();
+    symlink("absent", &link).unwrap();
+
+    for path in [&file, &link] {
+        let before = fs::symlink_metadata(path).unwrap();
+        let owner = Ownership {
+            uid: before.uid(),
+            gid: before.gid(),
+        };
+        set_owner(path, owner).unwrap();
+        let time = Timestamp {
+            seconds: 1_600_000_001,
+            nanoseconds: 123_456_789,
+        };
+        set_mtime(path, time).unwrap();
+
+        let after = fs::symlink_metadata(path).unwrap();
+        assert_eq!((after.uid(), after.gid()), (owner.uid, owner.gid));
+        assert_eq!(
+            (after.mtime(), after.mtime_nsec()),
+            (time.seconds, i64::from(time.nanoseconds))
+        );
+        assert_eq!(
+            (after.atime(), after.atime_nsec()),
+            (before.atime(), before.atime_nsec())
+        );
+    }
+    assert!(!lab.0.join("absent").exists());
+}
+
+#[test]
+fn trailing_separator_cannot_redirect_no_follow_operations_to_a_directory() {
+    let lab = Lab::new();
+    let target = lab.0.join("directory");
+    let link = lab.0.join("link");
+    fs::create_dir(&target).unwrap();
+    symlink("directory", &link).unwrap();
+    let path = lab.0.join("link/");
+    let before = fs::metadata(&target).unwrap();
+    let observed = fs::symlink_metadata(&link).unwrap();
+
+    assert!(
+        matches!(set_mode(&path, 0o700), Err(PlatformError::SymlinkMode { path: refused }) if refused.as_os_str() == path.as_os_str())
+    );
+    set_owner(
+        &path,
+        Ownership {
+            uid: observed.uid(),
+            gid: observed.gid(),
+        },
+    )
+    .unwrap();
+    let time = Timestamp {
+        seconds: 1_600_000_001,
+        nanoseconds: 123_456_789,
+    };
+    set_mtime(&path, time).unwrap();
+    assert_eq!(fs::symlink_metadata(&link).unwrap().mtime(), time.seconds);
+    assert_eq!(fs::metadata(&target).unwrap().mtime(), before.mtime());
+    assert_eq!(birth_time(&path).unwrap(), birth_time(&link).unwrap());
+
+    match set_xattr(&target, b"user.fixture", b"fixture") {
+        Ok(()) => {
+            assert!(read_xattrs(&path).unwrap().attributes.is_empty());
+            assert!(set_xattr(&path, b"user.fixture", b"changed").is_err());
+            let _ = remove_xattr(&path, b"user.fixture");
+            assert_eq!(
+                read_xattrs(&target).unwrap().attributes[b"user.fixture".as_slice()],
+                b"fixture"
+            );
+        }
+        Err(PlatformError::Filesystem { source, .. })
+            if source.raw_os_error() == Some(rustix::io::Errno::OPNOTSUPP.raw_os_error()) =>
+        {
+            eprintln!("skipped trailing-slash xattr assertions: filesystem returned ENOTSUP");
+        }
+        Err(error) => panic!("{error}"),
+    }
 }

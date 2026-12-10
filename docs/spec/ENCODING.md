@@ -47,6 +47,9 @@ field permits it.
   for the nonnegative nanosecond offset. Seconds count whole Unix seconds,
   rounded down. For example, `-1.500000000` is half a second before the epoch.
 - UUIDs are 32 lowercase hex digits with hyphens in the 8-4-4-4-12 layout.
+  Newly generated capture IDs are random UUIDv4 under
+  [issue #51, decision 13](https://github.com/anderstvoss/dirt/issues/51#decisions-owner-2026-12-10).
+  The record grammar accepts existing UUID versions in the same text form.
   The codec preserves all 128 bits.
 - Digests use `algorithm:hex`. The recognized v1 tag is `sha256`, followed by
   exactly 64 lowercase hex digits. Unknown tags are errors. The digest schema

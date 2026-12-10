@@ -1,4 +1,8 @@
-use std::{fs as std_fs, io, path::Path};
+use std::{
+    fs as std_fs, io,
+    os::{fd::AsRawFd, unix::ffi::OsStrExt},
+    path::{Path, PathBuf},
+};
 
 use dirt_core::manifest::{Ownership, Timestamp};
 use rustix::{
@@ -11,6 +15,17 @@ use crate::{Field, PlatformError, filesystem_error};
 
 mod copy;
 mod xattrs;
+
+// A trailing slash makes Linux resolve a symlink as a directory before a
+// no-follow syscall sees the final component. Name the entry directly.
+fn final_entry(path: &Path) -> &Path {
+    let bytes = path.as_os_str().as_bytes();
+    let end = bytes
+        .iter()
+        .rposition(|byte| *byte != b'/')
+        .map_or(bytes.len(), |index| index + 1);
+    Path::new(std::ffi::OsStr::from_bytes(&bytes[..end]))
+}
 pub(crate) use copy::copy_tree;
 pub(crate) use xattrs::{read_xattrs, remove_xattr, set_xattr};
 
@@ -31,13 +46,18 @@ pub(super) fn random_bytes(mut bytes: &mut [u8]) -> Result<(), PlatformError> {
 }
 
 pub(super) fn birth_time(path: &Path) -> Option<Timestamp> {
-    fs::statx(CWD, path, AtFlags::SYMLINK_NOFOLLOW, StatxFlags::BTIME)
-        .ok()
-        .filter(|stat| stat.stx_mask & StatxFlags::BTIME.bits() != 0)
-        .map(|stat| Timestamp {
-            seconds: stat.stx_btime.tv_sec,
-            nanoseconds: stat.stx_btime.tv_nsec,
-        })
+    fs::statx(
+        CWD,
+        final_entry(path),
+        AtFlags::SYMLINK_NOFOLLOW,
+        StatxFlags::BTIME,
+    )
+    .ok()
+    .filter(|stat| stat.stx_mask & StatxFlags::BTIME.bits() != 0)
+    .map(|stat| Timestamp {
+        seconds: stat.stx_btime.tv_sec,
+        nanoseconds: stat.stx_btime.tv_nsec,
+    })
 }
 
 fn times(seconds: i64, nanoseconds: i64) -> Timestamps {
@@ -56,7 +76,7 @@ fn times(seconds: i64, nanoseconds: i64) -> Timestamps {
 pub(super) fn set_mtime(path: &Path, mtime: Timestamp) -> Result<(), PlatformError> {
     fs::utimensat(
         CWD,
-        path,
+        final_entry(path),
         &times(mtime.seconds, i64::from(mtime.nanoseconds)),
         AtFlags::SYMLINK_NOFOLLOW,
     )
@@ -77,8 +97,14 @@ fn owner_ids(path: &Path, owner: Ownership) -> Result<(Uid, Gid), PlatformError>
 
 pub(super) fn set_owner(path: &Path, owner: Ownership) -> Result<(), PlatformError> {
     let (uid, gid) = owner_ids(path, owner)?;
-    fs::chownat(CWD, path, Some(uid), Some(gid), AtFlags::SYMLINK_NOFOLLOW)
-        .map_err(|error| filesystem_error("set", path, Field::Ownership, error))
+    fs::chownat(
+        CWD,
+        final_entry(path),
+        Some(uid),
+        Some(gid),
+        AtFlags::SYMLINK_NOFOLLOW,
+    )
+    .map_err(|error| filesystem_error("set", path, Field::Ownership, error))
 }
 
 fn process_status() -> Option<String> {
@@ -115,7 +141,7 @@ pub(super) fn apply_xattrs(
     let actual = read_xattrs(path)?;
     let mut differences = Vec::new();
     xattrs::reconcile(
-        xattrs::Target::NoFollow(path),
+        xattrs::Target::NoFollow(final_entry(path)),
         path,
         &actual.attributes,
         expected,
@@ -124,12 +150,33 @@ pub(super) fn apply_xattrs(
     Ok(differences)
 }
 
+const PIN: fs::OFlags = fs::OFlags::PATH
+    .union(fs::OFlags::NOFOLLOW)
+    .union(fs::OFlags::CLOEXEC);
+
+fn proc_path(file: &impl AsRawFd) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
 pub(super) fn set_mode(path: &Path, mode: u32) -> Result<(), PlatformError> {
+    let mode_error =
+        |operation, error: Errno| filesystem_error(operation, path, Field::Mode, error);
+    let entry = fs::openat(CWD, final_entry(path), PIN, fs::Mode::empty())
+        .map_err(|error| mode_error("pin entry", error))?;
+    let stat = fs::fstat(&entry).map_err(|error| mode_error("stat pinned entry", error))?;
+    if fs::FileType::from_raw_mode(stat.st_mode) == fs::FileType::Symlink {
+        return Err(PlatformError::SymlinkMode {
+            path: path.to_owned(),
+        });
+    }
+    // Linux chmodat in rustix 1.1.6 rejects nonempty flags. The procfs
+    // magic link resolves to the inode held by our live descriptor, even
+    // if another entry has replaced the original name.
     fs::chmodat(
         CWD,
-        path,
+        proc_path(&entry),
         fs::Mode::from_bits_truncate(mode),
-        AtFlags::SYMLINK_NOFOLLOW,
+        AtFlags::empty(),
     )
-    .map_err(|error| filesystem_error("set", path, Field::Mode, error))
+    .map_err(|error| mode_error("set mode through procfs", error))
 }

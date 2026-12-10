@@ -192,16 +192,16 @@ pub(in crate::linux) fn reconcile(
 
 pub(crate) fn read_xattrs(path: &Path) -> Result<XattrRead, PlatformError> {
     read(
-        Target::NoFollow(path),
+        Target::NoFollow(super::final_entry(path)),
         path,
         super::trusted_xattrs_visible(),
     )
 }
 
 pub(crate) fn set_xattr(path: &Path, name: &[u8], value: &[u8]) -> Result<(), PlatformError> {
-    Target::NoFollow(path).set(path, name, value)
+    Target::NoFollow(super::final_entry(path)).set(path, name, value)
 }
 
 pub(crate) fn remove_xattr(path: &Path, name: &[u8]) -> Result<(), PlatformError> {
-    Target::NoFollow(path).remove(path, name)
+    Target::NoFollow(super::final_entry(path)).remove(path, name)
 }

@@ -8,7 +8,7 @@ use std::{
 };
 
 use dirt_core::{
-    identity::{CaptureId, DatasetId, TimestampOutOfRange},
+    identity::{CaptureId, DatasetId},
     manifest::{EntryPath, Ownership, Timestamp},
     observations::ObservationTable,
 };
@@ -49,6 +49,9 @@ pub enum PlatformError {
         path: PathBuf,
         attribute: Option<Vec<u8>>,
     },
+    SymlinkMode {
+        path: PathBuf,
+    },
     ChangedEntry {
         path: PathBuf,
     },
@@ -60,7 +63,6 @@ pub enum PlatformError {
         source: io::Error,
     },
     Random(io::Error),
-    Timestamp(TimestampOutOfRange),
 }
 
 impl fmt::Display for PlatformError {
@@ -100,7 +102,9 @@ impl fmt::Display for PlatformError {
                 )
             }
             Self::Random(source) => write!(out, "OS randomness: {source}"),
-            Self::Timestamp(source) => write!(out, "{source}"),
+            Self::SymlinkMode { path } => {
+                write!(out, "cannot set symlink mode at {}", escaped_path(path))
+            }
         }
     }
 }
@@ -115,7 +119,6 @@ impl std::error::Error for PlatformError {
             Self::Filesystem { source, .. }
             | Self::SparseExtentsUnavailable { source, .. }
             | Self::Random(source) => Some(source),
-            Self::Timestamp(source) => Some(source),
             _ => None,
         }
     }
@@ -189,13 +192,13 @@ pub fn new_dataset_id(source: &dyn RandomSource) -> Result<DatasetId, PlatformEr
     Ok(DatasetId::from_random_bytes(bytes))
 }
 
-/// Creates a v7 capture ID from Unix milliseconds and the supplied randomness.
+/// Creates a random v4 capture ID with the supplied randomness.
 /// # Errors
-/// Returns an error for an invalid timestamp or a failed random source.
-pub fn new_capture_id(unix_ms: u64, source: &dyn RandomSource) -> Result<CaptureId, PlatformError> {
-    let mut bytes = [0; 10];
+/// Returns the random source's error.
+pub fn new_capture_id(source: &dyn RandomSource) -> Result<CaptureId, PlatformError> {
+    let mut bytes = [0; 16];
     source.fill(&mut bytes)?;
-    CaptureId::from_timestamp_and_random(unix_ms, bytes).map_err(PlatformError::Timestamp)
+    Ok(CaptureId::from_random_bytes(bytes))
 }
 
 macro_rules! dispatch {
@@ -306,7 +309,7 @@ pub fn apply_xattrs(
 
 /// Sets permission and special mode bits without following the final component.
 /// # Errors
-/// Returns an error if permissions cannot be applied.
+/// Returns an error for a symlink, unavailable procfs, or failed mode update.
 pub fn set_mode(path: &Path, mode: u32) -> Result<(), PlatformError> {
     dispatch!("set mode", set_mode(path, mode))
 }

@@ -1,6 +1,8 @@
 # Changelog
 
 ## Unreleased
+- Generate random UUIDv4 capture IDs ([issue #51, decision 13](https://github.com/anderstvoss/dirt/issues/51#decisions-owner-2026-12-10)).
+- Reapply manifest mode bits safely after a successful ownership change on Linux.
 - Add the Linux platform crate for OS randomness, owner name observations, birth time and raw xattrs.
 - Stage Restic captures with a native reflink and sparse copier, and restore xattrs from the verified manifest.
 - Publish and verify Linux captures in Restic and rebuild catalogs from record snapshots alone.

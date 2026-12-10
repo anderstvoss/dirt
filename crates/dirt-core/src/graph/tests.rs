@@ -8,7 +8,7 @@ use crate::{
 };
 
 fn id(n: u8) -> CaptureId {
-    CaptureId::from_timestamp_and_random(u64::from(n), [0; 10]).unwrap()
+    CaptureId::from_random_bytes([n; 16])
 }
 
 fn dataset() -> DatasetId {

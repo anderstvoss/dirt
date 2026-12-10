@@ -3,10 +3,7 @@ use std::{
     ffi::OsStr,
     fs::File,
     io,
-    os::{
-        fd::{AsFd, AsRawFd},
-        unix::ffi::OsStrExt,
-    },
+    os::{fd::AsFd, unix::ffi::OsStrExt},
     path::{Component, Path, PathBuf},
 };
 
@@ -17,7 +14,7 @@ use rustix::{
 };
 
 use super::{
-    effective_uid, owner_ids, times, trusted_xattrs_visible,
+    PIN, effective_uid, owner_ids, proc_path, times, trusted_xattrs_visible,
     xattrs::{self, Target},
 };
 use crate::{CopyReport, Field, PlatformError, filesystem_error};
@@ -26,7 +23,6 @@ const DIRECTORY: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
-const PIN: OFlags = OFlags::PATH.union(OFlags::NOFOLLOW).union(OFlags::CLOEXEC);
 
 fn directory(path: &Path) -> Result<File, PlatformError> {
     let mut descriptor = None;
@@ -60,10 +56,6 @@ fn directory(path: &Path) -> Result<File, PlatformError> {
             io::Error::from(io::ErrorKind::InvalidInput),
         )
     })
-}
-
-fn proc_path(file: &File) -> PathBuf {
-    PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }
 
 fn stat(file: &File, path: &Path) -> Result<Stat, PlatformError> {

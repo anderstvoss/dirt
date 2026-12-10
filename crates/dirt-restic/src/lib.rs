@@ -688,11 +688,12 @@ fn apply_manifest_metadata(root: &Path, manifest: &Manifest) -> Result<Report, E
         };
         if let Some(expected) = entry.metadata.owner.filter(|owner| *owner != actual) {
             match dirt_platform::set_owner(&local, expected) {
-                Ok(()) if !current.is_symlink() => {
+                Ok(()) => {
                     // A successful chown can clear set-ID bits.
-                    dirt_platform::set_mode(&local, current.mode() & 0o7777)?;
+                    if let Some(mode) = entry.metadata.mode.filter(|_| !current.is_symlink()) {
+                        dirt_platform::set_mode(&local, mode)?;
+                    }
                 }
-                Ok(()) => {}
                 Err(PlatformError::Filesystem { source, .. })
                     if source.kind() == io::ErrorKind::PermissionDenied => {}
                 Err(error) => return Err(error.into()),
