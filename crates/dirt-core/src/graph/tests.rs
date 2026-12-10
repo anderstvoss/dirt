@@ -62,7 +62,7 @@ fn late_parent_resolves_without_rewriting_ancestry() {
 
 #[test]
 fn identical_replay_is_idempotent_and_conflicts_are_atomic() {
-    let original = record(3, &[2, 1, 2]);
+    let original = record(3, &[2, 1]);
     let mut catalog = Catalog::rebuild(
         dataset(),
         [original.clone(), record(1, &[]), record(2, &[])],
@@ -71,14 +71,11 @@ fn identical_replay_is_idempotent_and_conflicts_are_atomic() {
     let before = catalog.clone();
     catalog.insert(original.clone()).unwrap();
     assert_eq!(catalog, before);
-    assert_eq!(
-        catalog.parents(id(3)),
-        Some([id(2), id(1), id(2)].as_slice())
-    );
+    assert_eq!(catalog.parents(id(3)), Some([id(2), id(1)].as_slice()));
     assert_eq!(catalog.topological_order(), [id(1), id(2), id(3)]);
 
     assert_eq!(
-        catalog.insert(record(3, &[1, 2, 2])),
+        catalog.insert(record(3, &[1, 2])),
         Err(CatalogError::ConflictingRecord(id(3)))
     );
     let mut different_state = original;
@@ -157,7 +154,7 @@ fn larger_dag_replays_after_fixed_seed_shuffles() {
     let records: Vec<_> = (0..96)
         .map(|n| match n {
             0 | 1 => record(n, &[]),
-            _ => record(n, &[n / 2, n - 2]),
+            _ => record(n, &[n / 2, n / 2 - 1]),
         })
         .collect();
     let expected = Catalog::rebuild(dataset(), records.iter().cloned()).unwrap();
@@ -204,4 +201,65 @@ fn context_placement_and_locator_changes_preserve_identity() {
     catalog.insert(new_record).unwrap();
     assert_eq!(catalog, before);
     assert_eq!(catalog.record(id(1)).unwrap().state(), capture.state());
+}
+
+#[test]
+fn repeated_parent_is_rejected_without_changing_the_catalog() {
+    let parent = record(1, &[]);
+    let mut catalog = Catalog::rebuild(dataset(), [parent]).unwrap();
+    let before = catalog.clone();
+    assert_eq!(
+        catalog.insert(record(3, &[2, 1, 2])),
+        Err(CatalogError::RepeatedParent {
+            capture: id(3),
+            parent: id(2)
+        }),
+    );
+    assert_eq!(catalog, before);
+}
+
+#[test]
+fn rebuild_rejects_repeated_parents() {
+    assert_eq!(
+        Catalog::rebuild(dataset(), [record(1, &[]), record(2, &[1, 1])]),
+        Err(CatalogError::RepeatedParent {
+            capture: id(2),
+            parent: id(1)
+        }),
+    );
+}
+
+#[test]
+fn checked_constructor_rejects_repeated_parents() {
+    let root = record(1, &[]);
+    assert_eq!(
+        CaptureRecord::try_new(id(2), dataset(), vec![id(1), id(1)], root.state().clone()),
+        Err(CatalogError::RepeatedParent {
+            capture: id(2),
+            parent: id(1)
+        }),
+    );
+    assert_eq!(
+        CaptureRecord::try_new(id(2), dataset(), vec![id(1)], root.state().clone()),
+        Ok(record(2, &[1])),
+    );
+}
+
+#[test]
+fn records_alone_reconstruct_the_complete_tree() {
+    let records = [
+        record(1, &[5, 4]),
+        record(4, &[]),
+        record(5, &[8]),
+        record(8, &[]),
+    ];
+    let catalog = Catalog::rebuild(dataset(), records.clone()).unwrap();
+
+    assert_eq!(catalog.roots().collect::<Vec<_>>(), [id(4), id(8)]);
+    for capture in &records {
+        assert_eq!(catalog.parents(capture.id()), Some(capture.parents()));
+    }
+    assert_eq!(catalog.parents(id(1)), Some([id(5), id(4)].as_slice()));
+    assert_eq!(catalog.topological_order(), [id(4), id(8), id(5), id(1)]);
+    assert_eq!(catalog.unresolved_parents().next(), None);
 }
