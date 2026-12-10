@@ -228,3 +228,256 @@ fn verifier_checks_hardlink_equivalence_in_both_directions() {
             .is_match()
     );
 }
+
+#[test]
+fn mount_commands_select_identity_and_private_propagation() {
+    let backup = std::process::Command::new("restic");
+    let mount = Mount::default();
+    let stage = Path::new("fixture-stage");
+    let root = mount.command(stage, &backup, Identity { uid: 0, gid: 0 });
+    let user = mount.command(
+        stage,
+        &backup,
+        Identity {
+            uid: 1000,
+            gid: 1000,
+        },
+    );
+    let args = |command: &std::process::Command| {
+        command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(root.get_program(), "unshare");
+    assert_eq!(&args(&root)[..3], ["--mount", "--propagation", "private"]);
+    assert_eq!(
+        &args(&user)[..6],
+        [
+            "--user",
+            "--map-current-user",
+            "--keep-caps",
+            "--mount",
+            "--propagation",
+            "private",
+        ]
+    );
+    assert!(args(&root).ends_with(&[
+        "fixture-stage".into(),
+        "/srv".into(),
+        "root".into(),
+        "restic".into()
+    ]));
+    assert!(args(&user).ends_with(&[
+        "fixture-stage".into(),
+        "/srv".into(),
+        "user".into(),
+        "restic".into()
+    ]));
+}
+
+#[test]
+fn shadowed_repositories_passwords_and_scratch_are_refused() {
+    let lab = Scratch::new(&env::temp_dir()).unwrap();
+    let target = lab.0.join("mount");
+    fs::create_dir(&target).unwrap();
+    let alias = lab.0.join("alias");
+    symlink(&target, &alias).unwrap();
+    let mut cli = Cli {
+        program: lab.0.join("restic"),
+        location: lab.0.join("repository").into_os_string(),
+        password: PasswordSource::File(lab.0.join("password")),
+        workdir: lab.0.clone(),
+        mount: Mount::default(),
+    };
+    assert!(cli.check_shadowed(&lab.0, &target).is_ok());
+    for location in [
+        target.join("repository").into_os_string(),
+        alias.join("missing").join("repository").into_os_string(),
+        format!("local:{}/repository", target.display()).into(),
+    ] {
+        let previous = std::mem::replace(&mut cli.location, location);
+        assert!(matches!(
+            cli.check_shadowed(&lab.0, &target),
+            Err(Error::Shadowed(ShadowedPath::Repository))
+        ));
+        cli.location = previous;
+    }
+    for password in [
+        PasswordSource::File(target.join("password")),
+        PasswordSource::Command(format!("cat '{}/password'", alias.display()).into()),
+    ] {
+        let previous = std::mem::replace(&mut cli.password, password);
+        assert!(matches!(
+            cli.check_shadowed(&lab.0, &target),
+            Err(Error::Shadowed(ShadowedPath::Password))
+        ));
+        cli.password = previous;
+    }
+    assert!(matches!(
+        cli.check_shadowed(&alias.join("scratch"), &target),
+        Err(Error::Shadowed(ShadowedPath::Scratch))
+    ));
+    assert!(namespace::check_mount(&target).is_ok());
+    fs::write(target.join("could-be-a-command-dependency"), []).unwrap();
+    assert!(matches!(
+        namespace::check_mount(&target),
+        Err(Error::Shadowed(ShadowedPath::MountContents))
+    ));
+}
+
+#[test]
+fn visible_path_is_an_explicit_opt_in() {
+    let root = Scratch::new(&env::temp_dir()).unwrap();
+    let make_repo = || {
+        Repository::new(
+            &root.0.join("restic"),
+            Location::Local(root.0.join("repository")),
+            PasswordSource::File(root.0.join("password")),
+            &root.0,
+        )
+        .unwrap()
+    };
+    assert!(
+        !make_repo()
+            .cli
+            .mount
+            .allows_fallback(&Error::NamespaceUnavailable)
+    );
+    let opted_in = make_repo().allow_visible_staging_path(true);
+    assert!(
+        opted_in
+            .cli
+            .mount
+            .allows_fallback(&Error::NamespaceUnavailable)
+    );
+    assert!(
+        !opted_in
+            .cli
+            .mount
+            .allows_fallback(&Error::Shadowed(ShadowedPath::Scratch))
+    );
+}
+
+fn test_snapshot() -> SnapshotId {
+    SnapshotId::parse(&"a".repeat(64)).unwrap()
+}
+
+#[test]
+fn install_restore_returns_an_ownership_only_report() {
+    let root = Scratch::new(&env::temp_dir()).unwrap();
+    let destination = root.0.join("destination");
+    fs::create_dir(root.0.join("data")).unwrap();
+    fs::write(root.0.join("data/fixture"), b"fixture").unwrap();
+    let mut report = Report::default();
+    report.difference(
+        &EntryPath::new(vec![b"fixture".to_vec()]).unwrap(),
+        Field::Ownership {
+            expected: Ownership { uid: 42, gid: 43 },
+            actual: Ownership {
+                uid: 1000,
+                gid: 1000,
+            },
+        },
+    );
+    let outcome = install_restore(&root.0, &destination, &test_snapshot(), report).unwrap();
+    assert!(!outcome.is_match());
+    assert_eq!(outcome.differences.len(), 1);
+    assert_eq!(fs::read(destination.join("fixture")).unwrap(), b"fixture");
+}
+
+#[test]
+fn install_restore_rejects_other_differences_and_unverified_fields() {
+    let root = Scratch::new(&env::temp_dir()).unwrap();
+    let destination = root.0.join("destination");
+    fs::create_dir(root.0.join("data")).unwrap();
+    fs::create_dir(&destination).unwrap();
+    let path = EntryPath::new(vec![b"fixture".to_vec()]).unwrap();
+    let reports = [
+        Report {
+            differences: vec![Difference {
+                path: path.clone(),
+                field: Field::Digest,
+            }],
+            unverified: vec![],
+        },
+        Report {
+            differences: vec![],
+            unverified: vec![Difference {
+                path,
+                field: Field::Xattrs,
+            }],
+        },
+    ];
+    for report in reports {
+        assert!(matches!(
+            install_restore(&root.0, &destination, &test_snapshot(), report),
+            Err(Error::Tree {
+                phase: "restored data",
+                ..
+            })
+        ));
+        assert!(root.0.join("data").exists());
+        assert_eq!(fs::read_dir(&destination).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn non_root_mapping_rejects_foreign_owner_or_group() {
+    let path = EntryPath::new(vec![b"fixture".to_vec()]).unwrap();
+    for owner in [
+        Ownership {
+            uid: 123,
+            gid: 1000,
+        },
+        Ownership {
+            uid: 1000,
+            gid: 123,
+        },
+    ] {
+        assert!(matches!(
+            check_mapped(
+                &path,
+                owner,
+                Identity {
+                    uid: 1000,
+                    gid: 1000
+                }
+            ),
+            Err(Error::UnmappedOwnership { .. })
+        ));
+        assert!(check_mapped(&path, owner, Identity { uid: 0, gid: 0 }).is_ok());
+    }
+}
+
+#[test]
+fn restic_json_ownership_matches_raw_collisions_by_inode() {
+    let root = Scratch::new(&env::temp_dir()).unwrap();
+    let mut builder = ManifestBuilder::default();
+    let mut records = Vec::new();
+    for name in [b"raw-\xff".as_slice(), "raw-�".as_bytes()] {
+        let item = entry(name, regular(b"fixture"), EntryMetadata::default());
+        fs::write(root.0.join(std::ffi::OsStr::from_bytes(name)), b"fixture").unwrap();
+        let (owner, inode) = owner(&root.0, &item.path).unwrap();
+        records.push((snapshot_name(&item.path), inode, owner));
+        builder.push(item);
+    }
+    let manifest = builder.build().unwrap();
+    assert_eq!(records[0].0, records[1].0);
+    assert!(
+        compare_snapshot_owners(&root.0, &manifest, records.clone())
+            .unwrap()
+            .is_match()
+    );
+    records[0].2.uid ^= 1;
+    let report = compare_snapshot_owners(&root.0, &manifest, records).unwrap();
+    assert_eq!(report.differences.len(), 1);
+    assert_eq!(
+        report.differences[0].path.components(),
+        &[b"raw-\xff".to_vec()]
+    );
+    assert!(matches!(
+        report.differences[0].field,
+        Field::Ownership { .. }
+    ));
+}

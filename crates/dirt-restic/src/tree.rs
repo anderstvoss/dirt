@@ -70,7 +70,15 @@ impl Report {
         self.differences.is_empty() && self.unverified.is_empty()
     }
 
-    fn difference(&mut self, path: &EntryPath, field: Field) {
+    pub(crate) fn can_install(&self) -> bool {
+        self.unverified.is_empty()
+            && self
+                .differences
+                .iter()
+                .all(|diff| matches!(diff.field, Field::Ownership { .. }))
+    }
+
+    pub(crate) fn difference(&mut self, path: &EntryPath, field: Field) {
         self.differences.push(Difference {
             path: path.clone(),
             field,

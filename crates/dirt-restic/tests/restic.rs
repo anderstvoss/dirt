@@ -84,6 +84,9 @@ impl Lab {
         let src = self.root.join("source");
         fs::create_dir(&src).unwrap();
         fs::create_dir(src.join("empty")).unwrap();
+        fs::create_dir(src.join("nested")).unwrap();
+        fs::write(src.join("nested/raw-�"), b"fixture").unwrap();
+        fs::write(src.join(OsStr::from_bytes(b"nested/raw-\xff")), b"fixture").unwrap();
         let raw_file = OsStr::from_bytes(b"raw-%\xff");
         fs::write(src.join(raw_file), b"file\r\n").unwrap();
         fs::hard_link(src.join(raw_file), src.join("hardlink")).unwrap();
@@ -92,6 +95,9 @@ impl Lab {
         let mut builder = ManifestBuilder::default();
         for (name, kind) in [
             (OsStr::new("empty"), EntryKind::Directory),
+            (OsStr::new("nested"), EntryKind::Directory),
+            (OsStr::new("nested/raw-�"), regular(b"fixture")),
+            (OsStr::from_bytes(b"nested/raw-\xff"), regular(b"fixture")),
             (raw_file, regular(b"file\r\n")),
             (OsStr::new("hardlink"), regular(b"file\r\n")),
             (
@@ -103,7 +109,13 @@ impl Lab {
         ] {
             let meta = fs::symlink_metadata(src.join(name)).unwrap();
             builder.push(Entry {
-                path: EntryPath::new(vec![name.as_bytes().to_vec()]).unwrap(),
+                path: EntryPath::new(
+                    name.as_bytes()
+                        .split(|byte| *byte == b'/')
+                        .map(<[u8]>::to_vec)
+                        .collect(),
+                )
+                .unwrap(),
                 metadata: EntryMetadata {
                     mode: Some(meta.mode() & 0o7777),
                     owner: Some(Ownership {
@@ -115,7 +127,8 @@ impl Lab {
                         nanoseconds: u32::try_from(meta.mtime_nsec()).unwrap(),
                     }),
                     xattrs: None,
-                    hardlink_group: meta.is_file().then(|| HardlinkGroup(b"pair".to_vec())),
+                    hardlink_group: (name == raw_file || name == "hardlink")
+                        .then(|| HardlinkGroup(b"pair".to_vec())),
                 },
                 kind,
             });
@@ -208,6 +221,20 @@ fn publish_list_restore_round_trip() {
     let marker = String::from_utf8(marker).unwrap();
     assert!(!marker.contains(r#""path":"/data""#));
     assert!(!marker.contains(r#""parent":"#));
+    for id in [complete, publication.value.record.as_str()] {
+        let snapshot = String::from_utf8(lab.run(&["snapshots", "--json", id]).stdout).unwrap();
+        assert!(snapshot.contains(r#""paths":["/srv"]"#));
+        assert!(!snapshot.contains(lab.root.to_str().unwrap()));
+    }
+    // Compare a regular node's numeric owner independently of adapter readback.
+    let hardlink = fs::metadata(source.join("hardlink")).unwrap();
+    let uid = format!(r#""uid":{}"#, hardlink.uid());
+    let gid = format!(r#""gid":{}"#, hardlink.gid());
+    let node = listing
+        .lines()
+        .find(|line| line.contains(r#""path":"/data/hardlink""#))
+        .unwrap();
+    assert!(node.contains(&uid) && node.contains(&gid));
     assert!(!listing.contains(r#""parent":"#));
     assert_eq!(
         adapter.list_records(Some(record.dataset())).unwrap().value,
@@ -215,7 +242,14 @@ fn publish_list_restore_round_trip() {
     );
     let destination = lab.root.join("destination");
     fs::create_dir(&destination).unwrap();
-    adapter.restore_capture(record.id(), &destination).unwrap();
+    let read_only = adapter.with_unshare_program(lab.root.join("missing-unshare"));
+    assert!(
+        read_only
+            .restore_capture(record.id(), &destination)
+            .unwrap()
+            .value
+            .is_match()
+    );
     assert_eq!(fs::read(destination.join("hardlink")).unwrap(), b"file\r\n");
     assert!(destination.join("empty").is_dir());
     assert!(!destination.join("meta").exists());
@@ -394,12 +428,10 @@ fn non_root_restore_reports_numeric_ownership() {
     );
     let adapter = lab.adapter(&lab.restic);
     let destination = lab.root.join("destination");
-    let err = adapter
+    let report = adapter
         .restore_capture(record.id(), &destination)
-        .unwrap_err();
-    let Error::Tree { report, .. } = err.error else {
-        panic!("expected tree mismatch: {err}")
-    };
+        .unwrap()
+        .value;
     assert_eq!(report.differences.len(), 1);
     assert_eq!(
         report.differences[0].field,
@@ -411,5 +443,157 @@ fn non_root_restore_reports_numeric_ownership() {
             },
         }
     );
-    assert!(!destination.exists());
+    assert_eq!(fs::read(destination.join("file")).unwrap(), b"fixture");
+}
+
+#[test]
+#[ignore = "requires DIRT_TEST_RESTIC"]
+fn unavailable_namespace_fails_closed_and_visible_path_requires_opt_in() {
+    let lab = Lab::new();
+    let (source, manifest, record, observations) = lab.sample();
+    let adapter = lab
+        .adapter(&lab.restic)
+        .with_unshare_program(lab.root.join("missing-unshare"));
+    assert!(matches!(
+        adapter
+            .publish_capture(&source, &record, &manifest, Some(&observations))
+            .unwrap_err()
+            .error,
+        Error::NamespaceUnavailable
+    ));
+    assert_eq!(lab.run(&["snapshots", "--json"]).stdout, b"[]\n");
+    let outcome = adapter
+        .allow_visible_staging_path(true)
+        .publish_capture(&source, &record, &manifest, Some(&observations))
+        .unwrap()
+        .value;
+    for snapshot in [outcome.complete, outcome.record] {
+        let output = lab.run(&["snapshots", "--json", snapshot.as_str()]).stdout;
+        assert!(
+            String::from_utf8(output)
+                .unwrap()
+                .contains(lab.root.to_str().unwrap())
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires DIRT_TEST_RESTIC and a secondary group for the synthetic fixture"]
+fn foreign_group_fails_before_backup_on_a_non_root_capture() {
+    let lab = Lab::new();
+    let groups = successful(Command::new("id").arg("-G"));
+    let source = lab.root.join("source");
+    fs::create_dir(&source).unwrap();
+    let file = source.join("file");
+    fs::write(&file, b"fixture").unwrap();
+    let owner = fs::metadata(&file).unwrap();
+    assert_ne!(owner.uid(), 0, "run as a non-root user");
+    let groups = String::from_utf8(groups.stdout).unwrap();
+    let secondary = groups
+        .split_whitespace()
+        .map(|id| id.parse::<u32>().unwrap())
+        .find(|&gid| gid != owner.gid())
+        .expect("a secondary group is needed");
+    successful(Command::new("chgrp").arg(secondary.to_string()).arg(&file));
+    let mut builder = ManifestBuilder::default();
+    builder.push(Entry {
+        path: EntryPath::new(vec![b"file".to_vec()]).unwrap(),
+        kind: regular(b"fixture"),
+        metadata: EntryMetadata {
+            owner: Some(Ownership {
+                uid: owner.uid(),
+                gid: secondary,
+            }),
+            ..EntryMetadata::default()
+        },
+    });
+    let manifest = builder.build().unwrap();
+    let error = lab
+        .adapter(&lab.restic)
+        .publish_capture(&source, &record(&manifest), &manifest, None)
+        .unwrap_err();
+    assert!(
+        matches!(error.error, Error::UnmappedOwnership { owner, .. } if owner.gid == secondary)
+    );
+    assert_eq!(lab.run(&["snapshots", "--json"]).stdout, b"[]\n");
+}
+
+#[test]
+#[ignore = "requires DIRT_TEST_RESTIC"]
+fn mismatched_stored_ownership_prevents_publication() {
+    let lab = Lab::new();
+    let (source, manifest, record, observations) = lab.sample();
+    let wrapper = lab.root.join("restic-wrapper");
+    symlink(&lab.restic, lab.root.join("real-restic")).unwrap();
+    fs::write(&wrapper, r#"#!/bin/sh
+real="$(dirname "$0")/real-restic"
+case " $* " in
+    *" ls --json "*) "$real" "$@" | sed '/"path":"\/data\/hardlink"/s/"uid":[0-9][0-9]*/"uid":4294967294/' ;;
+    *) exec "$real" "$@" ;;
+esac
+"#).unwrap();
+    fs::set_permissions(&wrapper, Permissions::from_mode(0o700)).unwrap();
+    let adapter = lab.adapter(&wrapper);
+    let error = adapter
+        .publish_capture(&source, &record, &manifest, Some(&observations))
+        .unwrap_err();
+    let Error::Tree {
+        phase: "stored ownership",
+        report,
+        snapshot: Some(_),
+        ..
+    } = error.error
+    else {
+        panic!("expected a stored ownership report");
+    };
+    assert_eq!(
+        report.differences[0].path.components(),
+        &[b"hardlink".to_vec()]
+    );
+    assert!(matches!(
+        report.differences[0].field,
+        Field::Ownership { .. }
+    ));
+    assert!(adapter.list_records(None).unwrap().value.is_empty());
+}
+
+#[test]
+#[ignore = "requires DIRT_TEST_RESTIC"]
+fn restore_leaves_destination_empty_on_content_mismatch() {
+    let lab = Lab::new();
+    let data = lab.root.join("data");
+    fs::create_dir(&data).unwrap();
+    fs::write(data.join("file"), b"wrong").unwrap();
+    let mut builder = ManifestBuilder::default();
+    builder.push(Entry {
+        path: EntryPath::new(vec![b"file".to_vec()]).unwrap(),
+        kind: regular(b"right"),
+        metadata: EntryMetadata::default(),
+    });
+    let manifest = builder.build().unwrap();
+    let record = record(&manifest);
+    let meta = lab.root.join("meta");
+    seed_record(&meta, &record);
+    lab.run(&["backup", "--force", "--tag", &tags("record"), "meta"]);
+    fs::write(meta.join("manifest"), encode_manifest(&manifest).unwrap()).unwrap();
+    lab.run(&[
+        "backup",
+        "--force",
+        "--tag",
+        &tags("complete"),
+        "data",
+        "meta",
+    ]);
+    let destination = lab.root.join("destination");
+    fs::create_dir(&destination).unwrap();
+    let error = lab
+        .adapter(&lab.restic)
+        .restore_capture(record.id(), &destination)
+        .unwrap_err();
+    let Error::Tree { report, .. } = error.error else {
+        panic!("expected a content report")
+    };
+    assert_eq!(report.differences.len(), 1);
+    assert_eq!(report.differences[0].field, Field::Digest);
+    assert_eq!(fs::read_dir(destination).unwrap().count(), 0);
 }

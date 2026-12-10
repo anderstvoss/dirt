@@ -4,6 +4,7 @@
 
 mod acquire;
 mod json;
+mod namespace;
 mod restic;
 pub mod tree;
 
@@ -13,6 +14,7 @@ use std::{
     ffi::OsString,
     fmt::{self, Write as _},
     fs, io,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
 };
 
@@ -25,15 +27,16 @@ use dirt_core::{
     graph::{CaptureRecord, Catalog, CatalogError},
     hash::HashAlgorithm,
     identity::{CaptureId, DatasetId},
-    manifest::Manifest,
+    manifest::{EntryPath, Manifest, Ownership},
     observations::Observations,
     state::record_digest,
 };
 
 use acquire::Scratch;
 pub use acquire::{Acquisition, LinuxCopy};
+use namespace::{Identity, Mount};
 use restic::{Cli, Snapshot};
-use tree::{Report, UnsupportedXattrs, Xattrs};
+use tree::{Field, Report, UnsupportedXattrs, Xattrs};
 
 const README: &str = include_str!("../RECOVERY.txt");
 const RECORD: &str = "/meta/record";
@@ -122,11 +125,28 @@ pub enum Error {
         snapshot: Option<SnapshotId>,
         report: Report,
     },
+    NamespaceUnavailable,
+    Shadowed(ShadowedPath),
+    SnapshotPaths(SnapshotId),
+    UnmappedOwnership {
+        path: EntryPath,
+        owner: Ownership,
+    },
     RecordIntegrity(SnapshotId),
     ConflictingRecord(CaptureId),
     MissingCapture(CaptureId),
     DestinationOccupied,
     CleanupRefused(SnapshotId),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ShadowedPath {
+    Repository,
+    Password,
+    Scratch,
+    Program,
+    WorkingDirectory,
+    MountContents,
 }
 
 impl fmt::Display for Error {
@@ -247,9 +267,24 @@ impl Repository {
                 location,
                 password,
                 workdir,
+                mount: Mount::default(),
             },
             scratch: scratch.canonicalize()?,
         })
+    }
+
+    /// Opt in to exposing the absolute staging path if namespace setup is unavailable.
+    #[must_use]
+    pub fn allow_visible_staging_path(mut self, allow: bool) -> Self {
+        self.cli.mount.allow_visible = allow;
+        self
+    }
+
+    /// Specify a trusted util-linux unshare binary instead of resolving it on PATH.
+    #[must_use]
+    pub fn with_unshare_program(mut self, program: impl Into<PathBuf>) -> Self {
+        self.cli.mount.program = program.into();
+        self
     }
 
     fn operation<T>(&self, run: impl FnOnce() -> Result<T, Error>) -> ResultOf<T> {
@@ -302,6 +337,12 @@ impl Repository {
             )
             .into());
         }
+        let identity = Identity::read()?;
+        self.cli
+            .check_shadowed(&self.scratch, Path::new(namespace::TARGET))?;
+        for entry in manifest.entries() {
+            check_mapped(&entry.path, owner(&source, &entry.path)?.0, identity)?;
+        }
         let bytes = encode_record(record)?;
         if self
             .records(None, Some(record.id()))?
@@ -332,24 +373,27 @@ impl Repository {
         let complete = self.cli.backup(
             &scratch.0,
             &tags(record.id(), record.dataset(), "complete"),
-            true,
+            identity,
         )?;
+        let stored = compare_snapshot_owners(&data, manifest, self.cli.owners(&complete)?)?;
+        require_exact(stored, "stored ownership", Some(&complete))?;
         let readback = Scratch::new(&self.scratch)?;
-        self.verify_complete(&complete, bytes.as_bytes(), &readback.0)?;
+        let report = self.verify_complete(&complete, bytes.as_bytes(), &readback.0)?;
+        require_exact(report, "restored data", Some(&complete))?;
         if self.cli.dump(&complete, "/meta/README")? != README.as_bytes() {
             return Err(Error::Protocol("recovery README readback"));
         }
-        fs::remove_file(meta.join("manifest"))?;
-        fs::remove_file(meta.join("README"))?;
-        if observations.is_some() {
-            fs::remove_file(meta.join("observations"))?;
-        }
+        let pending_root = Scratch::new(&self.scratch)?;
+        let pending_meta = pending_root.0.join("meta");
+        fs::create_dir(&pending_meta)?;
+        fs::write(pending_meta.join("record"), &bytes)?;
+        fs::write(pending_meta.join("record.digest"), sidecar(record)?)?;
         // A backup returning 3 may have committed a snapshot. Only promote
         // after successful backup and readback, so an exit-3 record stays hidden.
         let pending = self.cli.backup(
-            &scratch.0,
+            &pending_root.0,
             &tags(record.id(), record.dataset(), "pending-record"),
-            false,
+            identity,
         )?;
         if self.read_record(&pending)?.bytes != bytes.as_bytes() {
             return Err(Error::RecordIntegrity(pending));
@@ -375,7 +419,7 @@ impl Repository {
         Ok(RecordCopy { record, bytes })
     }
 
-    fn verify_complete(&self, id: &SnapshotId, bytes: &[u8], root: &Path) -> Result<(), Error> {
+    fn verify_complete(&self, id: &SnapshotId, bytes: &[u8], root: &Path) -> Result<Report, Error> {
         let copy = self.read_record(id)?;
         if copy.bytes != bytes {
             return Err(Error::ConflictingRecord(copy.record.id()));
@@ -392,13 +436,11 @@ impl Repository {
             .transpose()?;
         validate_capture(&copy.record, &manifest, observations.as_ref())?;
         self.cli.restore_data(id, root)?;
-        verify(
+        Ok(tree::verify(
             &root.join("data"),
             &manifest,
-            "restored data",
-            Some(id),
             &UnsupportedXattrs,
-        )
+        )?)
     }
 
     fn tagged(
@@ -480,15 +522,18 @@ impl Repository {
 
     /// Restores a published capture into a new or empty directory.
     ///
+    /// An empty report means the restored tree verified exactly. Callers must
+    /// surface every ownership difference in a successful report to the user.
+    ///
     /// # Errors
     ///
-    /// Returns an error and leaves the destination alone if verification fails,
-    /// the capture is missing, or the destination is occupied.
-    pub fn restore_capture(&self, id: CaptureId, destination: &Path) -> ResultOf<()> {
+    /// Leaves the destination alone on any other difference, on unverified
+    /// required metadata, when the capture is missing or the destination is occupied.
+    pub fn restore_capture(&self, id: CaptureId, destination: &Path) -> ResultOf<Report> {
         self.operation(|| self.restore(id, destination))
     }
 
-    fn restore(&self, id: CaptureId, destination: &Path) -> Result<(), Error> {
+    fn restore(&self, id: CaptureId, destination: &Path) -> Result<Report, Error> {
         check_destination(destination)?;
         let destination = env::current_dir()?.join(destination);
         let parent = destination.parent().ok_or(Error::DestinationOccupied)?;
@@ -502,13 +547,16 @@ impl Repository {
                 return Err(Error::RecordIntegrity(snapshot.id));
             }
             let scratch = Scratch::new(parent)?;
-            match self.verify_complete(&snapshot.id, &copy.bytes, &scratch.0) {
-                Ok(()) => {
-                    check_destination(&destination)?;
-                    fs::rename(scratch.0.join("data"), &destination)?;
-                    return Ok(());
+            let report = match self.verify_complete(&snapshot.id, &copy.bytes, &scratch.0) {
+                Ok(report) => report,
+                Err(error) => {
+                    failure = error;
+                    continue;
                 }
-                Err(error) => failure = error,
+            };
+            match install_restore(&scratch.0, &destination, &snapshot.id, report) {
+                Err(error @ Error::Tree { .. }) => failure = error,
+                result => return result,
             }
         }
         Err(failure)
@@ -589,15 +637,126 @@ fn verify(
     snapshot: Option<&SnapshotId>,
     xattrs: &dyn Xattrs,
 ) -> Result<(), Error> {
-    let report = tree::verify(root, manifest, xattrs)?;
-    if !report.is_match() {
-        return Err(Error::Tree {
+    require_exact(tree::verify(root, manifest, xattrs)?, phase, snapshot)
+}
+
+fn require_exact(
+    report: Report,
+    phase: &'static str,
+    snapshot: Option<&SnapshotId>,
+) -> Result<(), Error> {
+    if report.is_match() {
+        Ok(())
+    } else {
+        Err(Error::Tree {
             phase,
             snapshot: snapshot.cloned(),
             report,
+        })
+    }
+}
+
+fn restore_error(snapshot: &SnapshotId, report: Report) -> Error {
+    Error::Tree {
+        phase: "restored data",
+        snapshot: Some(snapshot.clone()),
+        report,
+    }
+}
+
+fn install_restore(
+    root: &Path,
+    destination: &Path,
+    snapshot: &SnapshotId,
+    report: Report,
+) -> Result<Report, Error> {
+    if !report.can_install() {
+        return Err(restore_error(snapshot, report));
+    }
+    check_destination(destination)?;
+    fs::rename(root.join("data"), destination)?;
+    Ok(report)
+}
+
+fn owner(root: &Path, path: &EntryPath) -> io::Result<(Ownership, u64)> {
+    let mut local = root.to_path_buf();
+    for component in path.components() {
+        local.push(std::ffi::OsStr::from_bytes(component));
+    }
+    let meta = fs::symlink_metadata(local)?;
+    Ok((
+        Ownership {
+            uid: meta.uid(),
+            gid: meta.gid(),
+        },
+        meta.ino(),
+    ))
+}
+
+fn check_mapped(path: &EntryPath, owner: Ownership, identity: Identity) -> Result<(), Error> {
+    if identity.uid != 0 && (identity.uid != owner.uid || identity.gid != owner.gid) {
+        return Err(Error::UnmappedOwnership {
+            path: path.clone(),
+            owner,
         });
     }
     Ok(())
+}
+
+// encoding/json (used by Restic) replaces each invalid UTF-8 byte with U+FFFD.
+// Match that spelling together with the Linux inode so colliding spellings or
+// hardlinked raw names can be checked individually.
+fn snapshot_name(path: &EntryPath) -> String {
+    let mut name = String::from("/data");
+    for component in path.components() {
+        name.push('/');
+        let mut remaining = component.as_slice();
+        while !remaining.is_empty() {
+            match std::str::from_utf8(remaining) {
+                Ok(valid) => {
+                    name.push_str(valid);
+                    break;
+                }
+                Err(error) => {
+                    let (valid, invalid) = remaining.split_at(error.valid_up_to());
+                    name.push_str(&String::from_utf8_lossy(valid));
+                    name.push(char::REPLACEMENT_CHARACTER);
+                    remaining = &invalid[1..];
+                }
+            }
+        }
+    }
+    name
+}
+
+fn compare_snapshot_owners(
+    data: &Path,
+    manifest: &Manifest,
+    stored: Vec<(String, u64, Ownership)>,
+) -> Result<Report, Error> {
+    let mut by_entry = BTreeMap::<_, Vec<_>>::new();
+    for (name, inode, owner) in stored {
+        by_entry.entry((name, inode)).or_default().push(owner);
+    }
+    let mut report = Report::default();
+    for entry in manifest.entries() {
+        let (staged, inode) = owner(data, &entry.path)?;
+        let expected = entry.metadata.owner.unwrap_or(staged);
+        let key = (snapshot_name(&entry.path), inode);
+        if let Some(actual) = by_entry.get_mut(&key).and_then(Vec::pop) {
+            if expected != actual {
+                report.difference(&entry.path, Field::Ownership { expected, actual });
+            }
+        } else {
+            report.difference(&entry.path, Field::Missing);
+        }
+    }
+    if by_entry.values().any(|remaining| !remaining.is_empty()) {
+        return Err(Error::Protocol(
+            "unexpected entry or inode in stored ownership listing",
+        ));
+    }
+    Ok(report)
 }
 
 fn check_destination(path: &Path) -> Result<(), Error> {

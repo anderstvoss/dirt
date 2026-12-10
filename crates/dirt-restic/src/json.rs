@@ -7,6 +7,7 @@ pub(crate) struct InvalidJson;
 
 pub(crate) enum Value {
     String(String),
+    Number(String),
     Array(Vec<Self>),
     Object(BTreeMap<String, Self>),
     Other,
@@ -23,6 +24,13 @@ impl Value {
     pub(crate) fn text(&self) -> Option<&str> {
         match self {
             Self::String(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn unsigned<T: std::str::FromStr>(&self) -> Option<T> {
+        match self {
+            Self::Number(value) => value.parse().ok(),
             _ => None,
         }
     }
@@ -163,8 +171,11 @@ impl Reader<'_> {
                 Ok(Value::Object(fields.into_iter().collect()))
             }
             Some('-' | '0'..='9') => {
+                let before = self.0;
                 self.number()?;
-                Ok(Value::Other)
+                Ok(Value::Number(
+                    before[..before.len() - self.0.len()].to_owned(),
+                ))
             }
             _ if self.take("true") || self.take("false") || self.take("null") => Ok(Value::Other),
             _ => Err(InvalidJson),

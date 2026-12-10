@@ -2,6 +2,7 @@
 
 ## Unreleased
 - Publish and verify Linux captures in Restic and rebuild catalogs from record snapshots alone.
+- Hide Restic staging paths by default and report ownership-only differences on successful restores.
 - Print canonical tagged digests and escaped entry paths in error messages.
 - Validate capture references and observation keys against the manifest, and publish complete captures with the record last.
 - Encode and store per-capture birth times and observed account names in a separate v1 object linked by digest from the record.

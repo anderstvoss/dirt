@@ -1,18 +1,43 @@
 # Restic adapter
 
-The Linux adapter requires Restic 0.20.0 or later and GNU coreutils. Pass a
+The Linux adapter requires Restic 0.20.0 or later, GNU coreutils, and
+util-linux `unshare`, `mount` and `setpriv` for private backups. Pass a
 repository location, a user-supplied password file or command, and a
-private scratch parent on a compatible filesystem. Password commands and
-path-based backend locators should use absolute paths. Each public
+private scratch parent on a compatible filesystem. Password commands
+and path-based backend locators should use absolute paths. Each public
 operation probes and reports the Restic version.
 
-On unprivileged Linux with Restic 0.20.0, passing the relative arguments
-`data meta` from a private staging directory produced the tree roots
-`/data` and `/meta`. A native restore with `--include /data` recovered the
-tree. The separate Restic snapshot `paths` field contains absolute input
-paths and can expose the scratch location to repository readers. It is
-excluded from dirt identity and discovery. The adapter uses `--force` in
-place of a parent. Restic 0.20.0 treats `--parent none` as an ID lookup.
+## Private backup paths
+
+The adapter bind-mounts the staging directory at the existing, empty
+`/srv` directory in a private mount namespace. This fixed location is
+independent of the account and scratch location. It needs no directory
+creation in the host's root filesystem, and the mount disappears with
+the namespace. Restic backs up `.` from there, so `paths` contains exactly
+`["/srv"]` and the snapshot trees still have `/data` and `/meta` roots.
+Native recovery uses `restic restore <id> --include /data`. The input-path
+check applies to the complete and record backups. Restic also has
+separate native snapshot metadata, including its own account field.
+
+Non-root backups use `--user --map-current-user --keep-caps --mount`,
+and drop the namespace capabilities before starting Restic. The adapter
+rejects source entries with a different UID or primary GID before backup.
+Root backups use a mount namespace and the original UID/GID mappings.
+After backup, the adapter compares the stored UID and GID of every
+manifest entry with the manifest or, for an unspecified owner, with the
+staged entry.
+
+Repository and credential paths, the scratch directory, and the binary and
+working directory must remain accessible outside the mount point. The
+adapter checks direct paths and aliases. It requires an empty `/srv` to
+avoid shadowing indirect dependencies of opaque commands and backends.
+
+A missing or unavailable namespace returns `Error::NamespaceUnavailable`.
+A caller may choose `allow_visible_staging_path(true)` to back up directly
+if namespace setup is unavailable. This exposes the absolute scratch
+path to readers of the repository. Shadowing and backup or verification
+failures still return errors. Restore, listing and other reads use Restic
+directly and require no namespace tools.
 
 ## Verification and publication
 
@@ -23,6 +48,7 @@ and falls back to copying. It preserves raw names, links and filesystem
 metadata where allowed. The verifier checks both the source and the
 staged copy, then checks a fresh restored tree and the metadata objects.
 This is a verified copy, with no live filesystem snapshot guarantee.
+Restic backups use `--force` in place of a parent.
 
 The complete snapshot is written first. A second backup contains only
 the record and digest. It has a pending role until a successful backup
@@ -31,12 +57,17 @@ failure with a snapshot ID returns that ID. Listing uses only published
 records and their digest sidecars. Rebuild needs neither manifest nor
 file payload. Native IDs are locators and can change on retag or copy.
 
-Restore uses private staging next to the destination and installs data
-after verification. Ownership mismatches include the numeric expected
-and observed IDs and prevent installing the staged tree. The Linux
-`Xattrs` trait implementation reports xattrs as unavailable. A manifest
-that specifies xattrs therefore cannot produce a verified capture until
-the platform reader is provided. Entries without a manifest xattr field
+Restore uses private staging next to the destination. An empty report
+means the tree was restored and verified exactly. If ownership alone
+differs, the adapter installs the staged tree and returns each affected
+path with its expected and observed numeric IDs. Callers must surface
+those differences to the user. Other differences or unverified required
+metadata leave the destination untouched and return a typed error with
+the report. Publication still requires an exact readback.
+
+The Linux `Xattrs` trait implementation reports xattrs as unavailable.
+A manifest that specifies xattrs blocks exact verification until the
+platform reader is provided. Entries without a manifest xattr field
 make no xattr fidelity claim. Birth times remain observations. Sparse
 allocation, inode flags and cross-filesystem fidelity have no adapter
 guarantee.
@@ -56,8 +87,8 @@ DIRT_TEST_RESTIC="$(command -v restic)" cargo test --locked -p dirt-restic --tes
 ```
 
 Tests create synthetic repositories beneath `TMPDIR`. Run them as a
-regular user with unprivileged user namespaces enabled for the ownership
-test. The normal Rust test jobs run the
-unit tests. Running the opt-in suite in CI would require provisioning a
-checksum-verified Linux Restic binary and selecting a suitable filesystem
-and an unprivileged runner.
+regular user with unprivileged user namespaces enabled, an empty `/srv`,
+and membership in a secondary group for the foreign-group fixture. The
+normal Rust test jobs run unit tests without invoking Restic or mounting.
+The opt-in CI suite would also need a checksum-verified Linux Restic
+binary and a suitable Linux runner.
