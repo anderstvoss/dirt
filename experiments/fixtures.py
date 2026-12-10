@@ -21,23 +21,27 @@ def payload(root, size, count, seed, compressible):
                 remaining -= length
 
 
-def fidelity(root, env):
+def fidelity(root, env, *, portable=False):
     (root / "empty").mkdir()
     (root / "folder").mkdir()
     (root / "folder" / "old-name.txt").write_text("rename fixture\n", encoding="utf-8")
     (root / "remove.txt").write_text("deletion fixture\n", encoding="utf-8")
     note = root / "note.txt"
     note.write_text("synthetic content\n", encoding="utf-8")
-    note.chmod(0o640)
     executable = root / "run.sh"
     executable.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    executable.chmod(0o751)
-    os.link(note, root / "linked-note.txt")
-    (root / "symlink").symlink_to("note.txt")
+    if not portable:
+        note.chmod(0o640)
+        executable.chmod(0o751)
+        os.link(note, root / "linked-note.txt")
+        (root / "symlink").symlink_to("note.txt")
     with (root / "sparse.dat").open("wb") as output:
         output.write(b"start")
         output.seek(MIB - 3)
         output.write(b"end")
+    if portable:
+        stamp(root)
+        return ["Portable byte control omits required mode, links, ACLs and xattrs after capability rejection."]
     unsupported = []
     try:
         os.setxattr(note, "user.dirt", b"synthetic metadata")
