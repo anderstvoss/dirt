@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- Encode and store per-capture birth times and observed account names in a separate v1 object linked by digest from the record.
 - Add optional numeric ownership to v1 manifest metadata and full-state digests, with consistency checks for hardlinks.
 - Verify record digest sidecars and preserve them on conflicts, open objects by canonical path and publish files without clobbering on filesystems that support hard links.
 - Add a local canonical record and manifest store with record-only catalog rebuild.

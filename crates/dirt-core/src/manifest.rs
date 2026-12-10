@@ -92,14 +92,20 @@ pub enum UnsupportedKind {
     Other,
 }
 
-/// Modification time expressed in seconds and nanoseconds.
+/// A Unix timestamp in whole seconds and a nonnegative nanosecond offset.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ModificationTime {
+pub struct Timestamp {
     pub seconds: i64,
     pub nanoseconds: u32,
 }
 
-/// Numeric user and group ownership.
+/// Modification time expressed in seconds and nanoseconds.
+pub type ModificationTime = Timestamp;
+
+/// POSIX-profile ownership, encoded as `owner=UID:GID` in v1.
+///
+/// Other profiles, such as Windows ownership by SID, will get their own
+/// form in the versioned grammar.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Ownership {
     pub uid: u32,

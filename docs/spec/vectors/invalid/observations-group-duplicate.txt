@@ -1,0 +1,6 @@
+dirt-observations 1
+users supported
+groups supported
+group 0 name=group-a
+group 0 name=group-b
+birth-times supported

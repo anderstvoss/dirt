@@ -1,14 +1,18 @@
-//! Domain-separated digests for canonical v1 state and capture records.
+//! Domain-separated digests for canonical v1 state, capture records and observations.
 
 use crate::{
     digest::{
         CONTENT_TREE_V1_PREFIX, ContentTreeDigest, DigestValue, FULL_STATE_V1_PREFIX,
-        FullStateDigest, RECORD_V1_PREFIX, RecordDigest,
+        FullStateDigest, OBSERVATIONS_V1_PREFIX, ObservationsDigest, RECORD_V1_PREFIX,
+        RecordDigest,
     },
-    encoding::{EncodeError, encode_content_tree, encode_manifest, encode_record},
+    encoding::{
+        EncodeError, encode_content_tree, encode_manifest, encode_observations, encode_record,
+    },
     graph::CaptureRecord,
     hash::HashAlgorithm,
     manifest::Manifest,
+    observations::Observations,
 };
 
 /// Hashes the canonical v1 manifest with entry metadata omitted.
@@ -45,7 +49,7 @@ pub fn full_state_digest(
     )))
 }
 
-/// Hashes the canonical v1 record, including its stored state digest.
+/// Hashes the canonical v1 record, including its state and optional observations digests.
 ///
 /// # Errors
 ///
@@ -56,6 +60,23 @@ pub fn record_digest(
 ) -> Result<RecordDigest, EncodeError> {
     let encoded = encode_record(record)?;
     Ok(RecordDigest(hash(algorithm, RECORD_V1_PREFIX, &encoded)))
+}
+
+/// Hashes the canonical v1 capture observations.
+///
+/// # Errors
+///
+/// Returns the same error as [`encode_observations`] for an unrepresentable value.
+pub fn observations_digest(
+    observations: &Observations,
+    algorithm: HashAlgorithm,
+) -> Result<ObservationsDigest, EncodeError> {
+    let encoded = encode_observations(observations)?;
+    Ok(ObservationsDigest(hash(
+        algorithm,
+        OBSERVATIONS_V1_PREFIX,
+        &encoded,
+    )))
 }
 
 fn hash(algorithm: HashAlgorithm, prefix: &[u8], encoded: &str) -> DigestValue {

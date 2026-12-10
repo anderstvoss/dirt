@@ -1,0 +1,11 @@
+dirt-observations 1
+users supported
+user 2 name=user%2Fa
+user 10 name=user-a%FF
+groups supported
+group 0 name=
+group 1000 name=group-a
+birth-times supported
+birth a -1.500000000
+birth a/b%20c 0.000000000
+birth a-b 1.123456789

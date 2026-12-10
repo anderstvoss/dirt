@@ -5,13 +5,17 @@ use std::{
 };
 
 use dirt_core::{
-    digest::FullStateDigest,
-    encoding::{DecodeErrorKind, decode_manifest, digest_parts, encode_manifest, encode_record},
+    digest::{ContentDigest, FullStateDigest, ObservationsDigest},
+    encoding::{
+        DecodeErrorKind, decode_manifest, decode_observations, digest_parts, encode_manifest,
+        encode_observations, encode_record,
+    },
     graph::{CaptureRecord, Catalog},
     hash::HashAlgorithm,
     identity::{CaptureId, DatasetId},
     manifest::{Entry, EntryKind, EntryMetadata, EntryPath, Manifest, ManifestBuilder},
-    state::{full_state_digest, record_digest},
+    observations::Observations,
+    state::{content_tree_digest, full_state_digest, observations_digest, record_digest},
 };
 use dirt_store::{Store, StoreError};
 
@@ -51,6 +55,11 @@ impl Fixture {
     fn manifest_path(&self, digest: &FullStateDigest) -> PathBuf {
         let (algorithm, hex) = digest_parts(&digest.0).unwrap();
         self.0.join("manifests").join(algorithm).join(hex)
+    }
+
+    fn observations_path(&self, digest: &ObservationsDigest) -> PathBuf {
+        let (algorithm, hex) = digest_parts(&digest.0).unwrap();
+        self.0.join("observations").join(algorithm).join(hex)
     }
 }
 
@@ -143,6 +152,128 @@ fn round_trips_a_manifest_with_ownership() {
         fs::read_to_string(fixture.manifest_path(&state)).unwrap(),
         canonical
     );
+}
+
+fn observations(seconds: u32) -> Observations {
+    decode_observations(&format!(
+        "dirt-observations 1\nusers supported\nuser 1000 name=user-a\ngroups unsupported\nbirth-times supported\nbirth dir {seconds}.000000000\n"
+    ))
+    .unwrap()
+}
+
+#[test]
+fn captures_share_a_manifest_and_keep_distinct_observations() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let mut builder = ManifestBuilder::default();
+    builder.push(manifest(0o755).entries()[0].clone());
+    let mut hasher = ALGORITHM.hasher(1);
+    hasher.update(b"data");
+    builder.push(Entry {
+        path: EntryPath::new(vec![b"dir".to_vec(), b"file".to_vec()]).unwrap(),
+        kind: EntryKind::RegularFile {
+            size: 4,
+            digest: ContentDigest(hasher.finalize()),
+        },
+        metadata: EntryMetadata::default(),
+    });
+    let tree = builder.build().unwrap();
+    let content = content_tree_digest(&tree, ALGORITHM).unwrap();
+    let first_observations = observations(0);
+    let second_observations = observations(1);
+    let first_key = store.put_observations(&first_observations).unwrap();
+    let second_key = store.put_observations(&second_observations).unwrap();
+    assert_ne!(first_key, second_key);
+    assert_eq!(
+        store.put_observations(&first_observations).unwrap(),
+        first_key
+    );
+
+    let state = store.put_manifest(&tree).unwrap();
+    let first = CaptureRecord::try_new(id(1), DATASET, vec![], state.clone())
+        .unwrap()
+        .with_observations(first_key);
+    let second_state = store.put_manifest(&tree).unwrap();
+    let second = CaptureRecord::try_new(id(2), DATASET, vec![first.id()], second_state)
+        .unwrap()
+        .with_observations(second_key);
+    store.put_record(&first).unwrap();
+    store.put_record(&second).unwrap();
+    let first_loaded = store.get_record(first.id()).unwrap();
+    let second_loaded = store.get_record(second.id()).unwrap();
+    assert_eq!(first_loaded, first);
+    assert_eq!(second_loaded, second);
+    for record in [&first_loaded, &second_loaded] {
+        assert_eq!(record.state(), &state);
+        let stored = store.get_manifest(record.state()).unwrap();
+        assert_eq!(stored, tree);
+        assert_eq!(content_tree_digest(&stored, ALGORITHM).unwrap(), content);
+    }
+    assert_eq!(
+        fixture
+            .manifest_path(&state)
+            .parent()
+            .unwrap()
+            .read_dir()
+            .unwrap()
+            .count(),
+        1
+    );
+    assert_ne!(
+        record_digest(&first_loaded, ALGORITHM).unwrap(),
+        record_digest(&second_loaded, ALGORITHM).unwrap()
+    );
+    assert_eq!(
+        store
+            .get_observations(first_loaded.observations().unwrap())
+            .unwrap(),
+        first_observations
+    );
+    assert_eq!(
+        store
+            .get_observations(second_loaded.observations().unwrap())
+            .unwrap(),
+        second_observations
+    );
+
+    fs::remove_dir_all(fixture.0.join("observations")).unwrap();
+    fs::remove_dir_all(fixture.0.join("manifests")).unwrap();
+    let catalog = store.rebuild_catalog(DATASET).unwrap();
+    assert_eq!(catalog.record(first.id()), Some(&first));
+    assert_eq!(catalog.record(second.id()), Some(&second));
+}
+
+#[test]
+fn verifies_observations_on_read_and_preserves_conflicting_bytes() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let original = observations(0);
+    let expected = store.put_observations(&original).unwrap();
+    let path = fixture.observations_path(&expected);
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        encode_observations(&original).unwrap()
+    );
+
+    let replacement = observations(1);
+    let actual = observations_digest(&replacement, ALGORITHM).unwrap();
+    let changed = encode_observations(&replacement).unwrap();
+    fs::write(&path, &changed).unwrap();
+    assert!(matches!(
+        store.get_observations(&expected),
+        Err(StoreError::ObservationsDigestMismatch { expected: key, actual: value })
+            if key == expected && value == actual
+    ));
+    assert!(
+        matches!(store.put_observations(&original), Err(StoreError::Conflict(key)) if key == path)
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), changed);
+
+    fs::write(&path, "dirt-observations 1\n").unwrap();
+    assert!(matches!(
+        store.get_observations(&expected),
+        Err(StoreError::Decode { path: key, source }) if key == path && source.line == 2
+    ));
 }
 
 #[test]

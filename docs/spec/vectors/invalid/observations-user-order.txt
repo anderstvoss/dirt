@@ -1,0 +1,6 @@
+dirt-observations 1
+users supported
+user 10 name=user-a
+user 2 name=user-b
+groups supported
+birth-times supported

@@ -22,8 +22,12 @@ storing the input literally would violate the repository's text-file checks.
 | ownership-only.txt | The worked full-state example with only the empty directory's ownership changed. |
 | worked-projection.txt | The same manifest without metadata, matching the specification's content-tree projection. |
 | record-root.txt | Capture with zero parents. |
-| record-linear.txt | Capture whose only parent is its base. |
+| record-linear.txt | Capture whose only parent is its base, with an observations reference. |
 | record-merge.txt | Capture with two parents in descending UUID order. |
+| record-without-observations.txt | A record with no observations reference. |
+| record-with-observations.txt | The same record with the populated observations reference. |
+| observations.txt | Numeric ID order, escaped name bytes, a recorded empty name, and component-wise birth path order. |
+| observations-availability.txt | Supported users with no recorded names, unsupported groups and unsupported birth times. |
 
 Expected structured digests are indexed by filename in [digests/](digests/README.md).
 
@@ -80,5 +84,19 @@ Expected structured digests are indexed by filename in [digests/](digests/README
 | invalid/record-order.txt | record | Field | 2 | Record fields out of order. |
 | invalid/record-extra.txt | record | Field | 6 | Unexpected content following the state digest. |
 | invalid/record-missing.txt | record | Field | 5 | Missing state digest line. |
+| invalid/record-observations-order.txt | record | Field | 5 | Observations reference before state. |
+| invalid/record-observations-duplicate.txt | record | Field | 7 | Repeated observations reference. |
+| invalid/record-observations-digest.txt | record | Digest | 6 | Short observations digest. |
+| invalid/observations-status.txt | observations | Field | 2 | Unknown availability status. |
+| invalid/observations-missing-section.txt | observations | Field | 4 | Missing birth-times header. |
+| invalid/observations-row-unsupported.txt | observations | Field | 3 | Name recorded in an unsupported section. |
+| invalid/observations-user-order.txt | observations | ObservationIdOrder | 4 | IDs sorted as text. |
+| invalid/observations-group-duplicate.txt | observations | ObservationIdOrder | 5 | Repeated group ID. |
+| invalid/observations-id.txt | observations | Number | 3 | Leading zero in an ID. |
+| invalid/observations-name-escape.txt | observations | Escape | 3 | Raw slash in an observed name. |
+| invalid/observations-birth-order.txt | observations | EntryOrder | 6 | Paths sorted as slash-joined text. |
+| invalid/observations-birth-path.txt | observations | Path | 5 | Dot-dot birth path component. |
+| invalid/observations-birth-time.txt | observations | Number | 5 | Negative zero in birth time. |
+| invalid/observations-ctime.txt | observations | Field | 5 | ctime row outside the grammar. |
 | invalid/escaped-target-slash.txt | manifest | Escape | 2 | Unnecessary slash escape in a symlink target. |
 | invalid/escaped-xattr-equals.txt | manifest | Escape | 2 | Unnecessary equals escape in an xattr value. |

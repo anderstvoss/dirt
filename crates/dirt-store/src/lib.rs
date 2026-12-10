@@ -1,4 +1,4 @@
-//! Local storage for canonical v1 records and manifests.
+//! Local storage for canonical v1 records, manifests and observations.
 //!
 //! The provisional layout under a caller-provided root is:
 //!
@@ -7,11 +7,13 @@
 //!   records/<capture-uuid>
 //!   record-digests/<capture-uuid>
 //!   manifests/<algorithm>/<hex>
+//!   observations/<algorithm>/<hex>
 //! ```
 //!
 //! Capture UUIDs and digest hex use the lowercase forms from the encoding.
-//! A record refers to a manifest by its full-state digest. Catalog rebuild
-//! requires only the records and their digest sidecars.
+//! A record refers to a manifest by its full-state digest and may reference
+//! observations by their own digest. Catalog rebuild requires only the records
+//! and their digest sidecars.
 //!
 //! The sidecar contains the tagged canonical v1 record digest and a trailing
 //! LF. The record file is the publication point. Readers ignore an orphan
@@ -38,16 +40,17 @@ use std::{
 };
 
 use dirt_core::{
-    digest::{FullStateDigest, RecordDigest},
+    digest::{DigestValue, FullStateDigest, ObservationsDigest, RecordDigest},
     encoding::{
-        DecodeError, EncodeError, decode_digest, decode_manifest, decode_record, digest_parts,
-        encode_manifest, encode_record,
+        DecodeError, EncodeError, decode_digest, decode_manifest, decode_observations,
+        decode_record, digest_parts, encode_manifest, encode_observations, encode_record,
     },
     graph::{CaptureRecord, Catalog, CatalogError},
     hash::HashAlgorithm,
     identity::{CaptureId, DatasetId},
     manifest::Manifest,
-    state::{full_state_digest, record_digest},
+    observations::Observations,
+    state::{full_state_digest, observations_digest, record_digest},
 };
 
 /// An error reading or writing the local store.
@@ -79,6 +82,10 @@ pub enum StoreError {
     ManifestDigestMismatch {
         expected: FullStateDigest,
         actual: FullStateDigest,
+    },
+    ObservationsDigestMismatch {
+        expected: ObservationsDigest,
+        actual: ObservationsDigest,
     },
     Conflict(PathBuf),
     Catalog(CatalogError),
@@ -116,6 +123,12 @@ impl fmt::Display for StoreError {
                 write!(
                     out,
                     "manifest digest mismatch: expected {expected:?}, got {actual:?}"
+                )
+            }
+            Self::ObservationsDigestMismatch { expected, actual } => {
+                write!(
+                    out,
+                    "observations digest mismatch: expected {expected:?}, got {actual:?}"
                 )
             }
             Self::Conflict(path) => {
@@ -159,7 +172,7 @@ pub struct Store {
 }
 
 impl Store {
-    /// Uses the supplied algorithm for new manifest keys and record digests.
+    /// Uses the supplied algorithm for new manifest keys, observations keys and record digests.
     #[must_use]
     pub fn new(root: impl Into<PathBuf>, algorithm: HashAlgorithm) -> Self {
         Self {
@@ -217,13 +230,37 @@ impl Store {
     pub fn put_manifest(&self, manifest: &Manifest) -> Result<FullStateDigest, StoreError> {
         let text = encode_manifest(manifest)?;
         let digest = full_state_digest(manifest, self.algorithm)?;
-        let (algorithm, hex) = digest_parts(&digest.0)?;
-        let manifests = self.root.join("manifests");
-        let dir = manifests.join(algorithm);
-        files::ensure_dir(&manifests)?;
-        files::ensure_dir(&dir)?;
-        files::put(&dir, &hex, text.as_bytes())?;
+        self.put_addressed("manifests", &digest.0, &text)?;
         Ok(digest)
+    }
+
+    /// Writes canonical observations and returns their digest.
+    ///
+    /// # Errors
+    ///
+    /// Returns an encoding, I/O, file type, name or conflict error.
+    pub fn put_observations(
+        &self,
+        observations: &Observations,
+    ) -> Result<ObservationsDigest, StoreError> {
+        let text = encode_observations(observations)?;
+        let digest = observations_digest(observations, self.algorithm)?;
+        self.put_addressed("observations", &digest.0, &text)?;
+        Ok(digest)
+    }
+
+    fn put_addressed(
+        &self,
+        kind: &str,
+        digest: &DigestValue,
+        text: &str,
+    ) -> Result<(), StoreError> {
+        let (algorithm, hex) = digest_parts(digest)?;
+        let objects = self.root.join(kind);
+        let dir = objects.join(algorithm);
+        files::ensure_dir(&objects)?;
+        files::ensure_dir(&dir)?;
+        files::put(&dir, &hex, text.as_bytes())
     }
 
     /// Reads a canonical record and verifies its capture ID and digest.
@@ -244,12 +281,8 @@ impl Store {
     /// Returns an error for an invalid v1 key, a read or decoding failure,
     /// or a digest mismatch.
     pub fn get_manifest(&self, digest: &FullStateDigest) -> Result<Manifest, StoreError> {
-        let (algorithm, hex) = digest_parts(&digest.0)?;
-        let manifests = self.root.join("manifests");
-        files::check_dir(&manifests)?;
-        let dir = manifests.join(algorithm);
-        files::check_dir(&dir)?;
-        let manifest = read_object(&dir.join(hex), decode_manifest)?;
+        let path = self.addressed_path("manifests", &digest.0)?;
+        let manifest = read_object(&path, decode_manifest)?;
         let actual = full_state_digest(&manifest, digest.0.algorithm)?;
         if &actual != digest {
             return Err(StoreError::ManifestDigestMismatch {
@@ -258,6 +291,37 @@ impl Store {
             });
         }
         Ok(manifest)
+    }
+
+    /// Reads canonical observations and verifies their digest.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid v1 key, a read or decoding failure,
+    /// or a digest mismatch.
+    pub fn get_observations(
+        &self,
+        digest: &ObservationsDigest,
+    ) -> Result<Observations, StoreError> {
+        let path = self.addressed_path("observations", &digest.0)?;
+        let observations = read_object(&path, decode_observations)?;
+        let actual = observations_digest(&observations, digest.0.algorithm)?;
+        if &actual != digest {
+            return Err(StoreError::ObservationsDigestMismatch {
+                expected: digest.clone(),
+                actual,
+            });
+        }
+        Ok(observations)
+    }
+
+    fn addressed_path(&self, kind: &str, digest: &DigestValue) -> Result<PathBuf, StoreError> {
+        let (algorithm, hex) = digest_parts(digest)?;
+        let objects = self.root.join(kind);
+        files::check_dir(&objects)?;
+        let dir = objects.join(algorithm);
+        files::check_dir(&dir)?;
+        Ok(dir.join(hex))
     }
 
     /// Lists capture IDs by filename in ascending order. An absent records

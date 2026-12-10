@@ -1,8 +1,11 @@
 use std::{collections::BTreeMap, fmt::Write as _, fs, path::Path};
 
 use crate::{
-    encoding::{decode_manifest, decode_record},
-    manifest::{Entry, EntryKind, EntryPath, HardlinkGroup, ManifestBuilder, ModificationTime},
+    encoding::{decode_manifest, decode_observations, decode_record},
+    manifest::{
+        Entry, EntryKind, EntryPath, HardlinkGroup, ManifestBuilder, ModificationTime, Timestamp,
+    },
+    observations::ObservationTable,
 };
 
 use super::*;
@@ -39,6 +42,13 @@ fn every_accepted_vector_matches_its_expected_digests() {
             ] {
                 write_vector_line(&mut actual, kind, &digest);
             }
+        } else if text.starts_with("dirt-observations ") {
+            let observations = decode_observations(&text).unwrap();
+            write_vector_line(
+                &mut actual,
+                "observations",
+                &observations_digest(&observations, ALGORITHM).unwrap().0,
+            );
         } else {
             let record = decode_record(&text).unwrap();
             write_vector_line(
@@ -99,6 +109,44 @@ fn changing_ownership_keeps_the_content_tree_and_changes_full_state() {
     let (changed_content, changed_full) = digests(&decode_manifest(OWNERSHIP_ONLY).unwrap());
     assert_eq!(content, changed_content);
     assert_ne!(full, changed_full);
+}
+
+#[test]
+fn observations_change_only_the_observations_and_record_digests() {
+    let manifest = decode_manifest(WORKED_FULL).unwrap();
+    let (content, full) = digests(&manifest);
+    let root = decode_record(ROOT_RECORD).unwrap();
+    let record = CaptureRecord::try_new(root.id(), root.dataset(), vec![], full.clone()).unwrap();
+    let first = decode_observations(
+        "dirt-observations 1\nusers unsupported\ngroups unsupported\nbirth-times supported\nbirth empty 0.000000000\n",
+    )
+    .unwrap();
+    let mut second = first.clone();
+    let ObservationTable::Supported(times) = &mut second.birth_times else {
+        panic!("expected birth times");
+    };
+    times.insert(
+        manifest.entries()[0].path.clone(),
+        Timestamp {
+            seconds: 2,
+            nanoseconds: 0,
+        },
+    );
+
+    let first_key = observations_digest(&first, ALGORITHM).unwrap();
+    let second_key = observations_digest(&second, ALGORITHM).unwrap();
+    assert_ne!(first_key, second_key);
+    let first_record = record.clone().with_observations(first_key);
+    let second_record = record.clone().with_observations(second_key);
+    assert_eq!(first_record.state(), second_record.state());
+    assert_eq!(first_record.state(), &full);
+    assert_eq!(digests(&manifest), (content, full));
+    let first_digest = record_digest(&first_record, ALGORITHM).unwrap();
+    assert_ne!(
+        first_digest,
+        record_digest(&second_record, ALGORITHM).unwrap()
+    );
+    assert_ne!(first_digest, record_digest(&record, ALGORITHM).unwrap());
 }
 
 #[test]

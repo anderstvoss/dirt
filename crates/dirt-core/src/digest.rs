@@ -11,6 +11,9 @@ pub const FULL_STATE_V1_PREFIX: &[u8] = b"dirt/full-state/v1\n";
 /// Domain prefix and LF separator for the canonical v1 capture record.
 pub const RECORD_V1_PREFIX: &[u8] = b"dirt/record/v1\n";
 
+/// Domain prefix and LF separator for canonical v1 capture observations.
+pub const OBSERVATIONS_V1_PREFIX: &[u8] = b"dirt/observations/v1\n";
+
 /// An algorithm-tagged digest with a caller-selected schema version.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct DigestValue {
@@ -40,6 +43,10 @@ digest_type!(
     "Digest of the content tree and defined filesystem metadata."
 );
 digest_type!(RecordDigest, "Digest of a canonical capture record.");
+digest_type!(
+    ObservationsDigest,
+    "Digest of canonical capture observations."
+);
 
 #[cfg(test)]
 mod tests {
@@ -50,6 +57,7 @@ mod tests {
         assert_eq!(CONTENT_TREE_V1_PREFIX, b"dirt/content-tree/v1\n");
         assert_eq!(FULL_STATE_V1_PREFIX, b"dirt/full-state/v1\n");
         assert_eq!(RECORD_V1_PREFIX, b"dirt/record/v1\n");
+        assert_eq!(OBSERVATIONS_V1_PREFIX, b"dirt/observations/v1\n");
     }
 
     #[test]
