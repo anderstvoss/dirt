@@ -1,0 +1,23 @@
+Recover a dirt v1 capture with Restic
+
+You need the repository location and your own Restic password, password
+file or password command. dirt never generates or keeps a recovery password.
+
+List snapshots with: restic snapshots --tag dirt-v1
+Locate the dirt-role=complete snapshot with the same dirt-capture and
+dirt-dataset tags as its dirt-role=record publication marker. Use the
+current native snapshot ID: a copy or retag can change it.
+
+Restore the original tree with:
+  restic restore <id> --include /data --target <empty-directory>
+
+The complete snapshot has the original Linux names and file contents under
+/data, and a record, record.digest, manifest, optional observations and this
+README under /meta. /meta entries are separate from the original tree.
+
+In plaintext metadata, %XX encodes a byte using uppercase hexadecimal.
+Percent signs, spaces, control bytes and invalid UTF-8 are escaped.
+Path components also escape slash and equals. Symlink targets can retain
+slash and equals. Restic stores native /data names and link targets directly;
+do not percent-decode the names output by native restore. Use a compatible
+filesystem and sufficient permissions to recover numeric ownership and modes.

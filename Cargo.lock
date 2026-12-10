@@ -7,6 +7,13 @@ name = "dirt-core"
 version = "0.0.0"
 
 [[package]]
+name = "dirt-restic"
+version = "0.0.0"
+dependencies = [
+ "dirt-core",
+]
+
+[[package]]
 name = "dirt-store"
 version = "0.0.0"
 dependencies = [
