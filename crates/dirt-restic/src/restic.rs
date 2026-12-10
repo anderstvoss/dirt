@@ -19,7 +19,20 @@ pub(crate) struct Cli {
     pub(crate) location: OsString,
     pub(crate) password: PasswordSource,
     pub(crate) workdir: PathBuf,
+    pub(crate) cache: Option<PathBuf>,
     pub(crate) mount: Mount,
+}
+
+pub(crate) fn resolve_cache_dir(
+    restic: Option<&OsStr>,
+    xdg: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Option<PathBuf> {
+    let absolute =
+        |value: Option<&OsStr>| value.map(PathBuf::from).filter(|path| path.is_absolute());
+    absolute(restic)
+        .or_else(|| absolute(xdg).map(|path| path.join("restic")))
+        .or_else(|| absolute(home).map(|path| path.join(".cache/restic")))
 }
 
 pub(crate) struct Snapshot {
@@ -139,7 +152,15 @@ impl Cli {
     }
 
     fn repo_command(&self) -> Command {
+        self.repo_command_with_cache(self.cache.as_deref())
+    }
+
+    fn repo_command_with_cache(&self, cache: Option<&Path>) -> Command {
         let mut command = self.command();
+        match cache {
+            Some(path) => command.env("RESTIC_CACHE_DIR", path),
+            None => command.env_remove("RESTIC_CACHE_DIR").arg("--no-cache"),
+        };
         command.arg("--repo").arg(&self.location);
         match &self.password {
             PasswordSource::File(path) => command.arg("--password-file").arg(path),
@@ -168,9 +189,19 @@ impl Cli {
                 namespace::check_words(target, command, &self.workdir, Password)?;
             }
         }
+        if let Some(cache) = &self.cache {
+            namespace::check_path(target, cache, ShadowedPath::Cache)?;
+        }
         namespace::check_path(target, stage, Scratch)?;
         namespace::check_path(target, &self.program, Program)?;
         namespace::check_path(target, &self.workdir, WorkingDirectory)
+    }
+
+    pub(crate) fn check_backup_paths(&self, stage: &Path) -> Result<(), Error> {
+        for target in [namespace::TARGET, "/etc/passwd", "/etc/group"] {
+            self.check_shadowed(stage, Path::new(target))?;
+        }
+        Ok(())
     }
 
     pub(crate) fn backup(
@@ -180,8 +211,17 @@ impl Cli {
         identity: Identity,
     ) -> Result<SnapshotId, Error> {
         let target = Path::new(namespace::TARGET);
-        self.check_shadowed(root, target)?;
-        let mut command = self.repo_command();
+        self.check_backup_paths(root)?;
+        if let Some(cache) = &self.cache {
+            namespace::check_path(root, cache, ShadowedPath::Cache)?;
+        }
+        let parent = root
+            .parent()
+            .ok_or(Error::Protocol("backup staging parent"))?;
+        let scratch = Scratch::new(parent)?;
+        let scratch_cache = scratch.0.join("cache");
+        let cache = self.cache.as_deref().unwrap_or(&scratch_cache);
+        let mut command = self.repo_command_with_cache(Some(cache));
         command.current_dir(root).args([
             "backup",
             "--json",
@@ -194,17 +234,10 @@ impl Cli {
             ".",
         ]);
         let private = namespace::check_mount(target).and_then(|()| {
-            for identity_file in ["/etc/passwd", "/etc/group"] {
-                self.check_shadowed(root, Path::new(identity_file))?;
-            }
-            let parent = root
-                .parent()
-                .ok_or(Error::Protocol("backup staging parent"))?;
-            let account_files = Scratch::new(parent)?;
-            identity.write_accounts(&account_files.0)?;
+            identity.write_accounts(&scratch.0)?;
             let mut output = self
                 .mount
-                .command(root, &account_files.0, &command, identity)
+                .command(root, &scratch.0, &command, identity)
                 .output()
                 .map_err(|_| Error::NamespaceUnavailable)?;
             if !output.stdout.starts_with(namespace::READY) {

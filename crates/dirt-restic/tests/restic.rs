@@ -78,6 +78,7 @@ impl Lab {
             &self.root,
         )
         .unwrap()
+        .with_cache_dir(self.root.join("cache"))
     }
 
     fn sample(&self) -> (PathBuf, Manifest, CaptureRecord, Observations) {
@@ -639,4 +640,81 @@ esac
             .stdout,
         b"[]\n"
     );
+}
+
+#[test]
+#[ignore = "requires DIRT_TEST_RESTIC"]
+fn private_backups_reuse_one_cache_without_archiving_or_recording_it() {
+    let lab = Lab::new();
+    let (source, manifest, record, observations) = lab.sample();
+    let cache = lab.root.join("persistent-cache");
+    let adapter = lab.adapter(&lab.restic).with_cache_dir(&cache);
+    let second = CaptureRecord::try_new(
+        "01930000-0000-7000-8000-000000000002".parse().unwrap(),
+        record.dataset(),
+        vec![record.id()],
+        record.state().clone(),
+    )
+    .unwrap()
+    .with_observations(record.observations().unwrap().clone());
+
+    assert!(!cache.exists());
+    for record in [&record, &second] {
+        let published = adapter
+            .publish_capture(&source, record, &manifest, Some(&observations))
+            .unwrap()
+            .value;
+        assert!(cache.join("CACHEDIR.TAG").is_file());
+        let repo_cache = fs::read_dir(&cache)
+            .unwrap()
+            .map(Result::unwrap)
+            .find(|entry| entry.file_type().unwrap().is_dir())
+            .unwrap()
+            .path();
+        assert!(fs::read_dir(&repo_cache).unwrap().next().is_some());
+        let marker = repo_cache.join("reuse-fixture");
+        if record.id() == second.id() {
+            assert_eq!(fs::read(marker).unwrap(), b"persistent cache");
+        } else {
+            fs::write(marker, b"persistent cache").unwrap();
+        }
+        for id in [published.complete, published.record] {
+            let path = cache.to_str().unwrap();
+            let snapshot =
+                String::from_utf8(lab.run(&["snapshots", "--json", id.as_str()]).stdout).unwrap();
+            let native =
+                String::from_utf8(lab.run(&["cat", "snapshot", id.as_str()]).stdout).unwrap();
+            for (json, separator) in [(&snapshot, ":"), (&native, ": ")] {
+                assert!(!json.contains(path));
+                assert!(json.contains(&format!(r#""username"{separator}"dirt""#)));
+                assert!(json.contains(&format!(r#""hostname"{separator}"dirt""#)));
+            }
+            assert!(snapshot.contains(r#""paths":["/srv"]"#));
+            let listing =
+                String::from_utf8(lab.run(&["ls", "--json", id.as_str()]).stdout).unwrap();
+            assert!(!listing.contains("persistent-cache") && !listing.contains("CACHEDIR.TAG"));
+        }
+    }
+    assert_eq!(
+        adapter
+            .list_records(Some(record.dataset()))
+            .unwrap()
+            .value
+            .len(),
+        2
+    );
+}
+
+#[test]
+#[ignore = "requires DIRT_TEST_RESTIC"]
+fn cache_under_source_is_refused_before_cache_creation() {
+    let lab = Lab::new();
+    let (source, manifest, record, observations) = lab.sample();
+    let cache = source.join("cache-inside");
+    let adapter = lab.adapter(&lab.restic).with_cache_dir(&cache);
+    let error = adapter
+        .publish_capture(&source, &record, &manifest, Some(&observations))
+        .unwrap_err();
+    assert!(matches!(error.error, Error::CacheInsideSource));
+    assert!(!cache.exists());
 }

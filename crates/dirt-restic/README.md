@@ -25,8 +25,20 @@ account name in the snapshot on the tested build. The synthetic entries
 resolve the existing numeric UID and primary GID to `dirt`. The process
 uses `USER=dirt`, `LOGNAME=dirt`, and a neutral `HOME`. Use explicit
 credentials or configuration for backend helpers that ordinarily
-search the user's home directory. An absolute `RESTIC_CACHE_DIR` is
-honored. The default private cache is outside the archived tree.
+search the user's home directory.
+
+The repository handle resolves the cache directory before the namespace
+changes `HOME`. `Repository::with_cache_dir` takes precedence, followed by
+absolute `RESTIC_CACHE_DIR`, `$XDG_CACHE_HOME/restic`, and
+`$HOME/.cache/restic`. Empty and relative environment values are skipped.
+Restic receives the same absolute `RESTIC_CACHE_DIR` for private backups
+and repository reads, so the cache persists across backups. Cache paths
+must be outside the source tree and accessible after the private mounts.
+The cache is local and its path is excluded from snapshot metadata.
+
+If no directory resolves, each backup uses its own cache in scratch and
+read operations run without a cache. Those operations may reread repository
+metadata and the cost grows with repository size.
 
 Before publication, both backups must report the expected input path,
 the original numeric UID/GID, the hostname `dirt`, no exclude patterns,

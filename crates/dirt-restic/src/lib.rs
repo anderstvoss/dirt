@@ -137,11 +137,13 @@ pub enum Error {
     ConflictingRecord(CaptureId),
     MissingCapture(CaptureId),
     DestinationOccupied,
+    CacheInsideSource,
     CleanupRefused(SnapshotId),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ShadowedPath {
+    Cache,
     Repository,
     Password,
     Scratch,
@@ -268,10 +270,23 @@ impl Repository {
                 location,
                 password,
                 workdir,
+                cache: restic::resolve_cache_dir(
+                    env::var_os("RESTIC_CACHE_DIR").as_deref(),
+                    env::var_os("XDG_CACHE_HOME").as_deref(),
+                    env::var_os("HOME").as_deref(),
+                ),
                 mount: Mount::default(),
             },
             scratch: scratch.canonicalize()?,
         })
+    }
+
+    /// Use a persistent Restic cache instead of the environment-derived default.
+    /// Relative paths are resolved from the working directory at handle creation.
+    #[must_use]
+    pub fn with_cache_dir(mut self, path: impl AsRef<Path>) -> Self {
+        self.cli.cache = Some(self.cli.workdir.join(path));
+        self
     }
 
     /// Opt in to exposing the absolute staging path and native account name
@@ -340,8 +355,11 @@ impl Repository {
             .into());
         }
         let identity = Identity::read()?;
-        self.cli
-            .check_shadowed(&self.scratch, Path::new(namespace::TARGET))?;
+        self.cli.check_backup_paths(&self.scratch)?;
+        if let Some(cache) = &self.cli.cache {
+            namespace::check_path(&source, cache, ShadowedPath::Cache)
+                .map_err(|_| Error::CacheInsideSource)?;
+        }
         for entry in manifest.entries() {
             check_mapped(&entry.path, owner(&source, &entry.path)?.0, identity)?;
         }

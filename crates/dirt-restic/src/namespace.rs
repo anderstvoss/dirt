@@ -1,7 +1,6 @@
 //! Run backups with a stable input path without changing the host mount table.
 
 use std::{
-    env,
     ffi::OsStr,
     fs, io,
     os::unix::ffi::OsStrExt,
@@ -104,10 +103,15 @@ pub(crate) fn check_mount(target: &Path) -> Result<(), Error> {
 pub(crate) fn check_path(target: &Path, path: &Path, resource: ShadowedPath) -> Result<(), Error> {
     // Check the supplied spelling and every existing ancestor. This includes
     // symlink aliases into the mount and paths whose leaf does not yet exist.
+    let resolved_target = target.canonicalize().ok();
     if path.starts_with(target)
         || path.ancestors().any(|part| {
-            part.canonicalize()
-                .is_ok_and(|resolved| resolved.starts_with(target))
+            part.canonicalize().is_ok_and(|resolved| {
+                resolved.starts_with(target)
+                    || resolved_target
+                        .as_ref()
+                        .is_some_and(|alias| resolved.starts_with(alias))
+            })
         })
     {
         return Err(Error::Shadowed(resource));
@@ -199,11 +203,6 @@ impl Mount {
             .env("LOGNAME", ACCOUNT)
             .env("HOME", HOME)
             .env("TZ", "UTC");
-        // A neutral HOME may not exist. Keep a default cache outside the
-        // archived staging tree, while honoring an explicit Restic cache.
-        if env::var_os("RESTIC_CACHE_DIR").is_none_or(|value| !Path::new(&value).is_absolute()) {
-            command.env("RESTIC_CACHE_DIR", accounts.join("cache"));
-        }
         command
     }
 }

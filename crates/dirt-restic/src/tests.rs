@@ -321,6 +321,7 @@ fn shadowed_repositories_passwords_and_scratch_are_refused() {
         location: lab.0.join("repository").into_os_string(),
         password: PasswordSource::File(lab.0.join("password")),
         workdir: lab.0.clone(),
+        cache: None,
         mount: Mount::default(),
     };
     assert!(cli.check_shadowed(&lab.0, &target).is_ok());
@@ -351,6 +352,18 @@ fn shadowed_repositories_passwords_and_scratch_are_refused() {
         cli.check_shadowed(&alias.join("scratch"), &target),
         Err(Error::Shadowed(ShadowedPath::Scratch))
     ));
+    cli.cache = Some(alias.join("cache"));
+    assert!(matches!(
+        cli.check_shadowed(&lab.0, &target),
+        Err(Error::Shadowed(ShadowedPath::Cache))
+    ));
+    for target in ["/etc/passwd", "/etc/group"] {
+        cli.cache = Some(Path::new(target).join("cache"));
+        assert!(matches!(
+            cli.check_backup_paths(&lab.0),
+            Err(Error::Shadowed(ShadowedPath::Cache))
+        ));
+    }
     assert!(namespace::check_mount(&target).is_ok());
     fs::write(target.join("could-be-a-command-dependency"), []).unwrap();
     assert!(matches!(
@@ -583,4 +596,39 @@ fn backup_metadata_refuses_unexpected_identity_or_offset() {
     make("", "/fixture", "fixture-user", "dirt", utc)
         .verify_backup_metadata(Path::new("/fixture"), root, false)
         .unwrap();
+}
+
+#[test]
+fn cache_resolution_prefers_absolute_explicit_then_xdg_then_home() {
+    use std::ffi::OsStr;
+
+    let resolve = |restic: Option<&str>, xdg: Option<&str>, home: Option<&str>| {
+        restic::resolve_cache_dir(
+            restic.map(OsStr::new),
+            xdg.map(OsStr::new),
+            home.map(OsStr::new),
+        )
+    };
+    assert_eq!(
+        resolve(
+            Some("/fixture/explicit"),
+            Some("/fixture/xdg"),
+            Some("/fixture/account")
+        ),
+        Some(PathBuf::from("/fixture/explicit"))
+    );
+    assert_eq!(
+        resolve(
+            Some("relative-cache"),
+            Some("/fixture/xdg"),
+            Some("/fixture/account")
+        ),
+        Some(PathBuf::from("/fixture/xdg/restic"))
+    );
+    assert_eq!(
+        resolve(Some(""), Some("relative-xdg"), Some("/fixture/account")),
+        Some(PathBuf::from("/fixture/account/.cache/restic"))
+    );
+    assert_eq!(resolve(None, None, None), None);
+    assert_eq!(resolve(None, Some(""), Some("relative-home")), None);
 }
