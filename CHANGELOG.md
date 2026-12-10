@@ -2,6 +2,7 @@
 
 ## Unreleased
 - Add immutable capture records and an in-memory revision DAG that can replay unordered records.
+- Reject repeated capture parents and document ordered capture-base semantics.
 - Add typed UUIDs and separate versioned content, content-tree and full-state digest values.
 
 - Bootstrap the experimental Rust workspace and repository checks.
