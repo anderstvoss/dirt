@@ -1,0 +1,36 @@
+{
+  "schema_version": 2,
+  "run_id": "run-matrix-exfat-filesystem-rerun",
+  "source": {
+    "dirty_experiment_tree": false,
+    "git_head": "5dfedaa0c9f48e862e266a51fda32695b7915bbb",
+    "harness_sha256": "fce307b579473d6f8f0bb24a304fc37808940f904d76478aa62eca0300d34618"
+  },
+  "host": {
+    "system": "Linux",
+    "kernel_release": "6.12.118+deb13-arm64",
+    "machine": "aarch64",
+    "logical_cpus": 8,
+    "distribution": "Debian GNU/Linux 13 (trixie)",
+    "mount_profile": "exfat rw,nosuid,nodev,noexec,relatime,uid=<runner>,gid=<runner>,fmask=0177,dmask=0077,iocharset=utf8,errors=remount-ro"
+  },
+  "backend_versions": {
+    "git": "git version 2.47.3",
+    "restic": "restic 0.20.0 compiled with go1.27.4 on linux/arm64"
+  },
+  "reproduction_command": "python3 experiments/run.py --lab-root \"$LAB_ROOT\" --fs-profile exfat --case filesystem --repetitions 5",
+  "workload_budget": {
+    "command_timeout_seconds": 120,
+    "estimated_root_limit_bytes": 134217728,
+    "max_case_input_bytes": 16777216,
+    "minimum_free_bytes": 33554432
+  },
+  "errors": [],
+  "cases": [
+    {"experiment":"E12","subcase":"filesystem","repetition":1,"workload":"Linux filename and normalization probes","observations":[{"classification":"observed","expected":"record host behavior","observed":false,"property":"case pairs"},{"classification":"observed","expected":"record host behavior","observed":true,"property":"NFC/NFD pairs"},{"classification":"unsupported source","expected":true,"observed":false,"property":"arbitrary filename bytes"},{"classification":"unsupported source","expected":false,"observed":false,"property":"explicit reflink"}],"limitations":["Linux probe only. Alternate streams, resource forks, birth time and foreign-UID application untested."],"measurements":[]},
+    {"experiment":"E12","subcase":"filesystem","repetition":2,"workload":"Linux filename and normalization probes","observations":[{"classification":"observed","expected":"record host behavior","observed":false,"property":"case pairs"},{"classification":"observed","expected":"record host behavior","observed":true,"property":"NFC/NFD pairs"},{"classification":"unsupported source","expected":true,"observed":false,"property":"arbitrary filename bytes"},{"classification":"unsupported source","expected":false,"observed":false,"property":"explicit reflink"}],"limitations":["Linux probe only. Alternate streams, resource forks, birth time and foreign-UID application untested."],"measurements":[]},
+    {"experiment":"E12","subcase":"filesystem","repetition":3,"workload":"Linux filename and normalization probes","observations":[{"classification":"observed","expected":"record host behavior","observed":false,"property":"case pairs"},{"classification":"observed","expected":"record host behavior","observed":true,"property":"NFC/NFD pairs"},{"classification":"unsupported source","expected":true,"observed":false,"property":"arbitrary filename bytes"},{"classification":"unsupported source","expected":false,"observed":false,"property":"explicit reflink"}],"limitations":["Linux probe only. Alternate streams, resource forks, birth time and foreign-UID application untested."],"measurements":[]},
+    {"experiment":"E12","subcase":"filesystem","repetition":4,"workload":"Linux filename and normalization probes","observations":[{"classification":"observed","expected":"record host behavior","observed":false,"property":"case pairs"},{"classification":"observed","expected":"record host behavior","observed":true,"property":"NFC/NFD pairs"},{"classification":"unsupported source","expected":true,"observed":false,"property":"arbitrary filename bytes"},{"classification":"unsupported source","expected":false,"observed":false,"property":"explicit reflink"}],"limitations":["Linux probe only. Alternate streams, resource forks, birth time and foreign-UID application untested."],"measurements":[]},
+    {"experiment":"E12","subcase":"filesystem","repetition":5,"workload":"Linux filename and normalization probes","observations":[{"classification":"observed","expected":"record host behavior","observed":false,"property":"case pairs"},{"classification":"observed","expected":"record host behavior","observed":true,"property":"NFC/NFD pairs"},{"classification":"unsupported source","expected":true,"observed":false,"property":"arbitrary filename bytes"},{"classification":"unsupported source","expected":false,"observed":false,"property":"explicit reflink"}],"limitations":["Linux probe only. Alternate streams, resource forks, birth time and foreign-UID application untested."],"measurements":[]}
+  ]
+}
