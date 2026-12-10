@@ -7,7 +7,7 @@ use crate::{
 
 use super::{
     DecodeError, EncodeError, Kind, Parsed, at_line, checked_line, digest, field, object_lines,
-    write_digest,
+    parse_time, validate_time, write_digest, write_time,
 };
 
 const HEADER: &str = "dirt-record 1";
@@ -16,14 +16,17 @@ const HEADER: &str = "dirt-record 1";
 ///
 /// # Errors
 ///
-/// Returns an error for repeated parents or a digest outside the v1 encoding.
+/// Returns an error for repeated parents, an invalid timestamp offset, or a digest outside v1.
 pub fn encode_record(record: &CaptureRecord) -> Result<String, EncodeError> {
     CaptureRecord::check_parents(record.id(), record.parents()).map_err(EncodeError::Record)?;
+    validate_time(record.captured())?;
     let mut out = format!(
-        "{HEADER}\nid {}\ndataset {}\nparents",
+        "{HEADER}\nid {}\ndataset {}\ncaptured ",
         record.id(),
         record.dataset()
     );
+    write_time(&mut out, record.captured());
+    out.push_str("\nparents");
     // Formatting into a String cannot fail.
     for parent in record.parents() {
         let _ = write!(out, " {parent}");
@@ -48,18 +51,19 @@ pub fn decode_record(text: &str) -> Result<CaptureRecord, DecodeError> {
     let mut lines = object_lines(text, HEADER)?;
     let id = at_line(2, field(lines.next(), "id ").and_then(uuid))?;
     let dataset = at_line(3, field(lines.next(), "dataset ").and_then(uuid))?;
-    let parents = at_line(4, parse_parents(lines.next()))?;
-    let state = at_line(5, field(lines.next(), "state ").and_then(digest))?;
+    let captured = at_line(4, field(lines.next(), "captured ").and_then(parse_time))?;
+    let parents = at_line(5, parse_parents(lines.next()))?;
+    let state = at_line(6, field(lines.next(), "state ").and_then(digest))?;
     let observations = lines
         .next()
-        .map(|line| at_line(6, field(Some(line), "observations ").and_then(digest)))
+        .map(|line| at_line(7, field(Some(line), "observations ").and_then(digest)))
         .transpose()?;
     if let Some(line) = lines.next() {
-        return at_line(7, checked_line(Some(line)).and(Err(Kind::Field)));
+        return at_line(8, checked_line(Some(line)).and(Err(Kind::Field)));
     }
     let record = at_line(
-        4,
-        CaptureRecord::try_new(id, dataset, parents, FullStateDigest(state))
+        5,
+        CaptureRecord::try_new(id, dataset, captured, parents, FullStateDigest(state))
             .map_err(|_| Kind::RepeatedParent),
     )?;
     Ok(match observations {

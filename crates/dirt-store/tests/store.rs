@@ -14,13 +14,17 @@ use dirt_core::{
     graph::{CaptureRecord, Catalog},
     hash::HashAlgorithm,
     identity::{CaptureId, DatasetId},
-    manifest::{Entry, EntryKind, EntryMetadata, EntryPath, Manifest, ManifestBuilder},
+    manifest::{Entry, EntryKind, EntryMetadata, EntryPath, Manifest, ManifestBuilder, Timestamp},
     observations::Observations,
     state::{content_tree_digest, full_state_digest, observations_digest, record_digest},
 };
 use dirt_store::{Capture, Store, StoreError};
 
 const ALGORITHM: HashAlgorithm = HashAlgorithm::Sha256;
+const CAPTURED: Timestamp = Timestamp {
+    seconds: -1,
+    nanoseconds: 123_456_789,
+};
 const DATASET: DatasetId = DatasetId::from_bytes([1; 16]);
 const OTHER_DATASET: DatasetId = DatasetId::from_bytes([2; 16]);
 
@@ -91,6 +95,7 @@ fn record(value: u8, dataset: DatasetId, parents: Vec<CaptureId>) -> CaptureReco
     CaptureRecord::try_new(
         id(value),
         dataset,
+        CAPTURED,
         parents,
         full_state_digest(&manifest(0o755), ALGORITHM).unwrap(),
     )
@@ -172,7 +177,7 @@ fn capture_record(
     observations: Option<&Observations>,
 ) -> CaptureRecord {
     let state = full_state_digest(manifest, ALGORITHM).unwrap();
-    let record = CaptureRecord::try_new(id(value), DATASET, vec![], state).unwrap();
+    let record = CaptureRecord::try_new(id(value), DATASET, CAPTURED, vec![], state).unwrap();
     match observations {
         Some(observations) => {
             record.with_observations(observations_digest(observations, ALGORITHM).unwrap())
@@ -354,11 +359,11 @@ fn captures_share_a_manifest_and_keep_distinct_observations() {
     );
 
     let state = store.put_manifest(&tree).unwrap();
-    let first = CaptureRecord::try_new(id(1), DATASET, vec![], state.clone())
+    let first = CaptureRecord::try_new(id(1), DATASET, CAPTURED, vec![], state.clone())
         .unwrap()
         .with_observations(first_key);
     let second_state = store.put_manifest(&tree).unwrap();
-    let second = CaptureRecord::try_new(id(2), DATASET, vec![first.id()], second_state)
+    let second = CaptureRecord::try_new(id(2), DATASET, CAPTURED, vec![first.id()], second_state)
         .unwrap()
         .with_observations(second_key);
     store.put_record(&first).unwrap();
@@ -793,6 +798,25 @@ fn state_digest_edit_is_detected_even_with_canonical_text() {
 }
 
 #[test]
+fn capture_time_edit_is_detected_even_with_canonical_text() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let capture = record(1, DATASET, vec![]);
+    store.put_record(&capture).unwrap();
+    assert_eq!(store.get_record(capture.id()).unwrap().captured(), CAPTURED);
+
+    let path = fixture.record_path(capture.id());
+    let original = fs::read_to_string(&path).unwrap();
+    let edited = original.replace("captured -1.123456789", "captured -1.123456788");
+    assert_ne!(original, edited);
+    fs::write(path, edited).unwrap();
+
+    assert!(
+        matches!(store.get_record(capture.id()), Err(StoreError::RecordDigestMismatch { id, .. }) if id == capture.id())
+    );
+}
+
+#[test]
 fn existing_record_without_sidecar_is_rejected() {
     let fixture = Fixture::new();
     let store = fixture.store();
@@ -891,6 +915,7 @@ fn direct_lookup_verifies_many_records_independently_of_listing() {
             CaptureRecord::try_new(
                 CaptureId::from_bytes(index.to_be_bytes()),
                 DATASET,
+                CAPTURED,
                 vec![],
                 state.clone(),
             )

@@ -8,6 +8,7 @@ use std::{
 use crate::{
     digest::{FullStateDigest, ObservationsDigest},
     identity::{CaptureId, DatasetId, WorkspaceId},
+    manifest::Timestamp,
 };
 
 /// Immutable history for one capture. It refers to state and optional
@@ -21,6 +22,7 @@ use crate::{
 pub struct CaptureRecord {
     id: CaptureId,
     dataset: DatasetId,
+    captured: Timestamp,
     parents: Vec<CaptureId>,
     state: FullStateDigest,
     observations: Option<ObservationsDigest>,
@@ -35,6 +37,7 @@ impl CaptureRecord {
     pub fn try_new(
         id: CaptureId,
         dataset: DatasetId,
+        captured: Timestamp,
         parents: Vec<CaptureId>,
         state: FullStateDigest,
     ) -> Result<Self, CatalogError> {
@@ -42,6 +45,7 @@ impl CaptureRecord {
         Ok(Self {
             id,
             dataset,
+            captured,
             parents,
             state,
             observations: None,
@@ -69,6 +73,12 @@ impl CaptureRecord {
     #[must_use]
     pub fn dataset(&self) -> DatasetId {
         self.dataset
+    }
+
+    /// The Unix time at which source acquisition started.
+    #[must_use]
+    pub fn captured(&self) -> Timestamp {
+        self.captured
     }
 
     #[must_use]

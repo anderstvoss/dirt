@@ -98,6 +98,9 @@ the staged copy against the manifest before backup. Acquisition requires a
 quiescent source tree.
 Restic backups use `--force` in place of a parent.
 
+The record carries the source acquisition start time. Restic's native time
+fields still reflect the timing of its own backup operations.
+
 The complete snapshot is written first. A second backup contains only
 the record and digest. It has a pending role until a successful backup
 and record readback, then an explicit retag publishes it. A Restic

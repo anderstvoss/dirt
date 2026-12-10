@@ -79,14 +79,17 @@ Expected structured digests are indexed by filename in [digests/](digests/README
 | invalid/duplicate-xattr.txt | manifest | XattrOrder | 2 | Repeated xattr name. |
 | invalid/hardlink-directory.txt | manifest | HardlinkOnNonRegularFile | 2 | Hardlink key on a directory whose name matches the header prefix. |
 | invalid/hardlink-conflict.txt | manifest | InconsistentHardlinkGroup | 3 | Hardlink members disagree on size. |
-| invalid/repeated-parent.txt | record | RepeatedParent | 4 | Nonadjacent repeated parent. |
+| invalid/repeated-parent.txt | record | RepeatedParent | 5 | Nonadjacent repeated parent. |
 | invalid/uppercase-uuid.txt | record | Uuid | 2 | Uppercase UUID hex. |
 | invalid/record-order.txt | record | Field | 2 | Record fields out of order. |
-| invalid/record-extra.txt | record | Field | 6 | Unexpected content following the state digest. |
-| invalid/record-missing.txt | record | Field | 5 | Missing state digest line. |
-| invalid/record-observations-order.txt | record | Field | 5 | Observations reference before state. |
-| invalid/record-observations-duplicate.txt | record | Field | 7 | Repeated observations reference. |
-| invalid/record-observations-digest.txt | record | Digest | 6 | Short observations digest. |
+| invalid/record-extra.txt | record | Field | 7 | Unexpected content following the state digest. |
+| invalid/record-missing.txt | record | Field | 6 | Missing state digest line. |
+| invalid/record-captured-missing.txt | record | Field | 4 | Missing capture time. |
+| invalid/record-captured-order.txt | record | Field | 4 | Capture time after parents. |
+| invalid/record-captured-duplicate.txt | record | Field | 5 | Repeated capture time. |
+| invalid/record-observations-order.txt | record | Field | 6 | Observations reference before state. |
+| invalid/record-observations-duplicate.txt | record | Field | 8 | Repeated observations reference. |
+| invalid/record-observations-digest.txt | record | Digest | 7 | Short observations digest. |
 | invalid/observations-status.txt | observations | Field | 2 | Unknown availability status. |
 | invalid/observations-missing-section.txt | observations | Field | 4 | Missing birth-times header. |
 | invalid/observations-row-unsupported.txt | observations | Field | 3 | Name recorded in an unsupported section. |

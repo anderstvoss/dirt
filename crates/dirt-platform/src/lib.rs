@@ -13,10 +13,12 @@ use dirt_core::{
     observations::ObservationTable,
 };
 
+mod clock;
 #[cfg(target_os = "linux")]
 mod linux;
 mod names;
 
+pub use clock::{CaptureStart, Clock, OsClock};
 #[cfg(target_os = "linux")]
 pub use names::{LinuxNameResolver, ParseCounts};
 pub use names::{Lookup, LookupFailure, NameResolver, OsNameResolver, owner_names};

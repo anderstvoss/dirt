@@ -178,11 +178,17 @@ fn regular(bytes: &[u8]) -> EntryKind {
     }
 }
 
+const CAPTURED: Timestamp = Timestamp {
+    seconds: -1,
+    nanoseconds: 123_456_789,
+};
+
 fn record(manifest: &Manifest) -> CaptureRecord {
     let (id, dataset) = ids();
     CaptureRecord::try_new(
         id,
         dataset,
+        CAPTURED,
         Vec::new(),
         full_state_digest(manifest, HashAlgorithm::Sha256).unwrap(),
     )
@@ -357,6 +363,7 @@ fn catalog_rebuild_and_missing_complete() {
     let conflicting = CaptureRecord::try_new(
         record.id(),
         record.dataset(),
+        record.captured(),
         vec!["01930000-0000-7000-8000-000000000009".parse().unwrap()],
         record.state().clone(),
     )
@@ -712,6 +719,7 @@ fn private_backups_reuse_one_cache_without_archiving_or_recording_it() {
     let second = CaptureRecord::try_new(
         "01930000-0000-7000-8000-000000000002".parse().unwrap(),
         record.dataset(),
+        CAPTURED,
         vec![record.id()],
         record.state().clone(),
     )

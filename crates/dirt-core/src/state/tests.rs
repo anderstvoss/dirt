@@ -116,7 +116,14 @@ fn observations_change_only_the_observations_and_record_digests() {
     let manifest = decode_manifest(WORKED_FULL).unwrap();
     let (content, full) = digests(&manifest);
     let root = decode_record(ROOT_RECORD).unwrap();
-    let record = CaptureRecord::try_new(root.id(), root.dataset(), vec![], full.clone()).unwrap();
+    let record = CaptureRecord::try_new(
+        root.id(),
+        root.dataset(),
+        root.captured(),
+        vec![],
+        full.clone(),
+    )
+    .unwrap();
     let first = decode_observations(
         "dirt-observations 1\nusers unsupported\ngroups unsupported\nbirth-times supported\nbirth empty 0.000000000\n",
     )
@@ -269,7 +276,14 @@ fn unrepresentable_objects_return_the_canonical_encoding_error() {
     let record = decode_record(ROOT_RECORD).unwrap();
     let mut state = record.state().clone();
     state.0.schema_version = 2;
-    let invalid = CaptureRecord::try_new(record.id(), record.dataset(), vec![], state).unwrap();
+    let invalid = CaptureRecord::try_new(
+        record.id(),
+        record.dataset(),
+        record.captured(),
+        vec![],
+        state,
+    )
+    .unwrap();
     let error = encode_record(&invalid).unwrap_err();
     assert_eq!(record_digest(&invalid, ALGORITHM), Err(error));
 }

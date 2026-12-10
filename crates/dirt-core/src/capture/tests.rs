@@ -24,6 +24,10 @@ fn record(manifest: &Manifest, observations: Option<&Observations>) -> CaptureRe
     let record = CaptureRecord::try_new(
         CaptureId::from_bytes([1; 16]),
         DatasetId::from_bytes([2; 16]),
+        Timestamp {
+            seconds: -1,
+            nanoseconds: 123_456_789,
+        },
         vec![],
         full_state_digest(manifest, ALGORITHM).unwrap(),
     )
