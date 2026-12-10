@@ -1,0 +1,196 @@
+{
+  "findings": {
+    "birth_time": {
+      "classification": "unsupported source"
+    },
+    "case_pair": {
+      "classification": "exact",
+      "distinct": true,
+      "exact_spellings": true
+    },
+    "component_length": {
+      "ascii_component": 255,
+      "capped": false,
+      "classification": "observed"
+    },
+    "git_names": {
+      "cases": {
+        "attributes": {
+          "classification": "exact",
+          "distinct": true,
+          "exact_spellings": true
+        },
+        "case": {
+          "classification": "exact",
+          "distinct": true,
+          "exact_spellings": true
+        },
+        "ignore": {
+          "classification": "exact",
+          "distinct": true,
+          "exact_spellings": true
+        },
+        "modules": {
+          "classification": "exact",
+          "distinct": true,
+          "exact_spellings": true
+        },
+        "short_alias": {
+          "classification": "exact",
+          "distinct": true,
+          "exact_spellings": true
+        },
+        "trailing_dot": {
+          "classification": "exact",
+          "distinct": true,
+          "exact_spellings": true
+        }
+      },
+      "classification": "observed"
+    },
+    "hardlink": {
+      "classification": "exact",
+      "same_file": true,
+      "shared_update": true
+    },
+    "invalid_utf8": {
+      "classification": "unsupported source",
+      "errno": 92
+    },
+    "mac_xattrs": {
+      "classification": "exact",
+      "round_trips": true
+    },
+    "mode_bits": {
+      "classification": "exact",
+      "executable_mode": 448,
+      "read_only_mode": 256
+    },
+    "mtime": {
+      "classification": "exact",
+      "exact_samples": 13,
+      "samples": 13,
+      "smallest_observed_step_ns": 1
+    },
+    "normalization_pair": {
+      "classification": "observed",
+      "distinct": false,
+      "first_spelling": true
+    },
+    "path_length": {
+      "absolute_path_units": 1023,
+      "capped": false,
+      "classification": "observed"
+    },
+    "reserved_names": {
+      "cases": {
+        "asterisk": {
+          "classification": "exact",
+          "exact_spelling": true
+        },
+        "aux": {
+          "classification": "exact",
+          "exact_spelling": true
+        },
+        "backslash": {
+          "classification": "exact",
+          "exact_spelling": true
+        },
+        "colon": {
+          "classification": "exact",
+          "exact_spelling": true
+        },
+        "con": {
+          "classification": "exact",
+          "exact_spelling": true
+        },
+        "control": {
+          "classification": "exact",
+          "exact_spelling": true
+        },
+        "greater_than": {
+          "classification": "exact",
+          "exact_spelling": true
+        },
+        "less_than": {
+          "classification": "exact",
+          "exact_spelling": true
+        },
+        "nul": {
+          "classification": "exact",
+          "exact_spelling": true
+        },
+        "pipe": {
+          "classification": "exact",
+          "exact_spelling": true
+        },
+        "printer": {
+          "classification": "exact",
+          "exact_spelling": true
+        },
+        "printer_console": {
+          "classification": "exact",
+          "exact_spelling": true
+        },
+        "question": {
+          "classification": "exact",
+          "exact_spelling": true
+        },
+        "quote": {
+          "classification": "exact",
+          "exact_spelling": true
+        },
+        "serial": {
+          "classification": "exact",
+          "exact_spelling": true
+        },
+        "slash": {
+          "classification": "unsupported source",
+          "separator": true
+        },
+        "superscript_device": {
+          "classification": "exact",
+          "exact_spelling": true
+        },
+        "trailing_dot": {
+          "classification": "exact",
+          "exact_spelling": true
+        },
+        "trailing_space": {
+          "classification": "exact",
+          "exact_spelling": true
+        }
+      },
+      "classification": "observed"
+    },
+    "sparse": {
+      "allocated_bytes": 4096,
+      "classification": "observed",
+      "logical_bytes": 1048598,
+      "reduced_allocation": true,
+      "zero_prefix": true
+    },
+    "symlink": {
+      "classification": "exact",
+      "dangling_target_round_trips": true,
+      "effective_root": false
+    },
+    "windows_streams": {
+      "classification": "unsupported source"
+    }
+  },
+  "machine": "arm64",
+  "os": "macos",
+  "os_version": [
+    15,
+    8,
+    2
+  ],
+  "profile": "apfs-sensitive",
+  "python": [
+    3,
+    13,
+    17
+  ],
+  "schema": 1
+}

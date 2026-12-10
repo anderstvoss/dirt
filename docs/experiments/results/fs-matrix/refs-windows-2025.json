@@ -1,0 +1,21 @@
+{
+  "findings": {
+    "volume": {
+      "classification": "unsupported source"
+    }
+  },
+  "machine": "x86_64",
+  "os": "windows",
+  "os_version": [
+    10,
+    0,
+    26100
+  ],
+  "profile": "refs-dev-drive",
+  "python": [
+    3,
+    13,
+    17
+  ],
+  "schema": 1
+}

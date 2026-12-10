@@ -1,0 +1,209 @@
+{
+  "findings": {
+    "birth_time": {
+      "classification": "observed",
+      "max_observed_fraction_digits": 7,
+      "samples": 4
+    },
+    "case_pair": {
+      "classification": "observed",
+      "distinct": false,
+      "first_spelling": true
+    },
+    "component_length": {
+      "classification": "unsupported source",
+      "errno": 22,
+      "winerror": 123
+    },
+    "git_names": {
+      "cases": {
+        "attributes": {
+          "classification": "observed",
+          "distinct": false,
+          "first_spelling": true
+        },
+        "case": {
+          "classification": "observed",
+          "distinct": false,
+          "first_spelling": true
+        },
+        "ignore": {
+          "classification": "observed",
+          "distinct": false,
+          "first_spelling": true
+        },
+        "modules": {
+          "classification": "observed",
+          "distinct": false,
+          "first_spelling": true
+        },
+        "short_alias": {
+          "classification": "observed",
+          "distinct": false,
+          "first_spelling": true
+        },
+        "trailing_dot": {
+          "classification": "observed",
+          "distinct": false,
+          "first_spelling": true
+        }
+      },
+      "classification": "observed"
+    },
+    "hardlink": {
+      "classification": "exact",
+      "same_file": true,
+      "shared_update": true
+    },
+    "invalid_utf16": {
+      "classification": "exact",
+      "round_trips": true
+    },
+    "mac_xattrs": {
+      "classification": "unsupported source"
+    },
+    "mode_bits": {
+      "classification": "observed",
+      "executable_mode": 438,
+      "read_only_mode": 292
+    },
+    "mtime": {
+      "classification": "observed",
+      "exact_samples": 8,
+      "samples": 13,
+      "smallest_observed_step_ns": 100
+    },
+    "normalization_pair": {
+      "classification": "exact",
+      "distinct": true,
+      "exact_spellings": true
+    },
+    "path_length": {
+      "classification": "unsupported source",
+      "errno": 22,
+      "winerror": 123
+    },
+    "reserved_names": {
+      "cases": {
+        "asterisk": {
+          "classification": "unsupported source",
+          "errno": 22,
+          "winerror": 123
+        },
+        "aux": {
+          "classification": "exact",
+          "exact_spelling": true
+        },
+        "backslash": {
+          "classification": "unsupported source",
+          "separator": true
+        },
+        "colon": {
+          "classification": "observed",
+          "errno": 20,
+          "winerror": 267
+        },
+        "con": {
+          "classification": "exact",
+          "exact_spelling": true
+        },
+        "control": {
+          "classification": "unsupported source",
+          "errno": 22,
+          "winerror": 123
+        },
+        "greater_than": {
+          "classification": "unsupported source",
+          "errno": 22,
+          "winerror": 123
+        },
+        "less_than": {
+          "classification": "unsupported source",
+          "errno": 22,
+          "winerror": 123
+        },
+        "nul": {
+          "classification": "observed",
+          "errno": 2,
+          "winerror": 3
+        },
+        "pipe": {
+          "classification": "unsupported source",
+          "errno": 22,
+          "winerror": 123
+        },
+        "printer": {
+          "classification": "exact",
+          "exact_spelling": true
+        },
+        "printer_console": {
+          "classification": "exact",
+          "exact_spelling": true
+        },
+        "question": {
+          "classification": "unsupported source",
+          "errno": 22,
+          "winerror": 123
+        },
+        "quote": {
+          "classification": "unsupported source",
+          "errno": 22,
+          "winerror": 123
+        },
+        "serial": {
+          "classification": "exact",
+          "exact_spelling": true
+        },
+        "slash": {
+          "classification": "unsupported source",
+          "separator": true
+        },
+        "superscript_device": {
+          "classification": "exact",
+          "exact_spelling": true
+        },
+        "trailing_dot": {
+          "classification": "observed",
+          "exact_spelling": false
+        },
+        "trailing_space": {
+          "classification": "observed",
+          "exact_spelling": false
+        }
+      },
+      "classification": "observed"
+    },
+    "sparse": {
+      "allocated_bytes": 65536,
+      "classification": "observed",
+      "logical_bytes": 1048598,
+      "reduced_allocation": true,
+      "zero_prefix": true
+    },
+    "symlink": {
+      "administrator_token": true,
+      "classification": "exact",
+      "dangling_target_round_trips": true,
+      "developer_mode": true,
+      "token_lists_symlink_privilege": true
+    },
+    "windows_streams": {
+      "classification": "exact",
+      "independent_stream": true
+    }
+  },
+  "machine": "x86_64",
+  "os": "windows",
+  "os_version": [
+    10,
+    0,
+    26100
+  ],
+  "profile": "ntfs-system",
+  "python": [
+    3,
+    13,
+    17
+  ],
+  "schema": 1
+}
