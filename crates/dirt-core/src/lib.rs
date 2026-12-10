@@ -4,3 +4,5 @@ pub mod digest;
 pub mod graph;
 pub mod hash;
 pub mod identity;
+pub mod manifest;
+pub mod naming;
