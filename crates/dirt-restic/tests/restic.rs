@@ -809,6 +809,62 @@ fn named_acl(uid: u32, user: u16, group: u16, other: u16) -> Vec<u8> {
 }
 
 #[test]
+#[ignore = "requires DIRT_TEST_RESTIC and Linux xattr support"]
+fn read_only_file_and_directory_round_trip_with_xattrs() {
+    let lab = Lab::new();
+    let source = lab.root.join("source");
+    let folder = source.join("folder");
+    let file = folder.join("file");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(&file, b"fixture").unwrap();
+    let time = Timestamp {
+        seconds: 1_600_000_001,
+        nanoseconds: 123_456_789,
+    };
+    for (path, mode, value) in [
+        (&file, 0o400, b"file".as_slice()),
+        (&folder, 0o500, b"folder"),
+    ] {
+        dirt_platform::set_xattr(path, b"user.fixture", value).unwrap();
+        dirt_platform::set_mode(path, mode).unwrap();
+        dirt_platform::set_mtime(path, time).unwrap();
+    }
+    let file_metadata = observed_metadata(&file);
+    let folder_metadata = observed_metadata(&folder);
+    let mut builder = ManifestBuilder::default();
+    builder.push(Entry {
+        path: EntryPath::new(vec![b"folder".to_vec()]).unwrap(),
+        kind: EntryKind::Directory,
+        metadata: folder_metadata.clone(),
+    });
+    builder.push(Entry {
+        path: EntryPath::new(vec![b"folder".to_vec(), b"file".to_vec()]).unwrap(),
+        kind: regular(b"fixture"),
+        metadata: file_metadata.clone(),
+    });
+    let manifest = builder.build().unwrap();
+    let capture = record(&manifest);
+    let adapter = lab.adapter(&lab.restic);
+    adapter
+        .publish_capture(&source, &capture, &manifest, None)
+        .unwrap();
+    let destination = lab.root.join("destination");
+    let report = adapter
+        .restore_capture(capture.id(), &destination)
+        .unwrap()
+        .value;
+    assert!(report.is_match(), "{report:?}");
+    assert_eq!(
+        observed_metadata(&destination.join("folder")),
+        folder_metadata
+    );
+    assert_eq!(
+        observed_metadata(&destination.join("folder/file")),
+        file_metadata
+    );
+}
+
+#[test]
 #[ignore = "requires DIRT_TEST_RESTIC, ext4 and an ordinary user with private namespaces"]
 fn manifest_round_trips_raw_xattr_names_and_named_acls() {
     let lab = Lab::new();
@@ -823,7 +879,7 @@ fn manifest_round_trips_raw_xattr_names_and_named_acls() {
         return;
     }
     let foreign = if uid == 12345 { 12346 } else { 12345 };
-    let file_acl = named_acl(foreign, 6, 4, 0);
+    let file_acl = named_acl(foreign, 4, 5, 0);
     let default_acl = named_acl(foreign, 7, 5, 0);
     let raw_name = b"user.raw/equals=\xff";
     let raw_value = b"fixture\0\xff";
@@ -867,6 +923,7 @@ fn manifest_round_trips_raw_xattr_names_and_named_acls() {
     assert!(report.is_match());
     let actual_file = observed_metadata(&destination.join("folder/file"));
     let actual_dir = observed_metadata(&destination.join("folder"));
+    assert_eq!(actual_file.mode, Some(0o450));
     let attrs = actual_file.xattrs.unwrap();
     assert_eq!(
         attrs.get(raw_name.as_slice()).unwrap().as_slice(),

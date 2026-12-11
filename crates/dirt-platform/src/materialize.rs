@@ -160,10 +160,6 @@ fn apply(
         }
         Err(error) => Err(error),
     };
-    let mode = metadata.mode.filter(|_| !is_symlink);
-    if let Some(mode) = mode {
-        record(crate::set_mode(path, mode))?;
-    }
     let actual = fs::symlink_metadata(path)
         .map_err(|error| filesystem_error("read ownership", path, Field::Ownership, error))?;
     if let Some(owner) = metadata.owner.filter(|owner| {
@@ -173,18 +169,16 @@ fn apply(
                 gid: actual.gid(),
             })
     }) {
-        let result = crate::set_owner(path, owner);
-        let changed = result.is_ok();
-        record(result)?;
-        if let Some(mode) = mode.filter(|_| changed) {
-            // chown can clear set-ID bits.
-            record(crate::set_mode(path, mode))?;
-        }
+        record(crate::set_owner(path, owner))?;
     }
     if let Some(xattrs) = &metadata.xattrs {
         for failure in crate::apply_xattrs(path, xattrs)? {
             record(Err(failure))?;
         }
+    }
+    // User xattrs require write permission, so apply the final mode afterward.
+    if let Some(mode) = metadata.mode.filter(|_| !is_symlink) {
+        record(crate::set_mode(path, mode))?;
     }
     if let Some(mtime) = metadata.mtime {
         record(crate::set_mtime(path, mtime))?;

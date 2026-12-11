@@ -617,7 +617,7 @@ fn opaque_staging_materialization_and_offline_recovery() {
         .output()
         .unwrap();
     assert!(
-        output.status.success(),
+        output.status.success() && output.stderr.is_empty(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
@@ -659,7 +659,7 @@ fn materialization_fixture(root: &Path) -> (PathBuf, Manifest) {
             uid: owner.uid(),
             gid: owner.gid(),
         }),
-        mode: Some(0o640),
+        mode: Some(0o400),
         mtime: Some(when),
         xattrs: Some([(raw_xattr.clone(), b"a/b=\0\xff".to_vec())].into()),
         hardlink_group: Some(HardlinkGroup(b"same".to_vec())),
@@ -670,7 +670,8 @@ fn materialization_fixture(root: &Path) -> (PathBuf, Manifest) {
         EntryKind::Directory,
         EntryMetadata {
             mtime: Some(when),
-            mode: Some(0o750),
+            mode: Some(0o500),
+            xattrs: Some([(b"user.directory".to_vec(), b"fixture".to_vec())].into()),
             ..EntryMetadata::default()
         },
     ));

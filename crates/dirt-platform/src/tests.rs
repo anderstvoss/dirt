@@ -260,3 +260,109 @@ fn trailing_separator_cannot_redirect_no_follow_operations_to_a_directory() {
         Err(error) => panic!("{error}"),
     }
 }
+
+fn read_only_manifest(uid: u32) -> dirt_core::manifest::Manifest {
+    use dirt_core::{
+        digest::ContentDigest,
+        hash::HashAlgorithm,
+        manifest::{Entry, EntryKind, EntryMetadata, ManifestBuilder},
+    };
+
+    let mut access_acl = 2_u32.to_le_bytes().to_vec();
+    let named_uid = if uid == 12_345 { 12_346 } else { 12_345 };
+    // The group permission bits represent the mask (5), not the owning
+    // group's ACL entry (4). Reapplying the mode must preserve both.
+    for (tag, permission, id) in [
+        (1_u16, 4_u16, u32::MAX),
+        (2, 5, named_uid),
+        (4, 4, u32::MAX),
+        (16, 5, u32::MAX),
+        (32, 0, u32::MAX),
+    ] {
+        access_acl.extend_from_slice(&tag.to_le_bytes());
+        access_acl.extend_from_slice(&permission.to_le_bytes());
+        access_acl.extend_from_slice(&id.to_le_bytes());
+    }
+    let empty = EntryKind::RegularFile {
+        size: 0,
+        digest: ContentDigest(HashAlgorithm::Sha256.hasher(1).finalize()),
+    };
+    let mut builder = ManifestBuilder::default();
+    for (name, kind, mode) in [
+        (b"file".as_slice(), empty.clone(), 0o400),
+        (b"directory", EntryKind::Directory, 0o500),
+        (b"acl", empty, 0o450),
+    ] {
+        let mut xattrs = Attributes::from([(b"user.fixture".to_vec(), name.to_vec())]);
+        if name == b"acl" {
+            xattrs.insert(b"system.posix_acl_access".to_vec(), access_acl.clone());
+        }
+        builder.push(Entry {
+            path: EntryPath::new(vec![name.to_vec()]).unwrap(),
+            kind,
+            metadata: EntryMetadata {
+                mode: Some(mode),
+                mtime: Some(Timestamp {
+                    seconds: 1_600_000_001,
+                    nanoseconds: 123_456_789,
+                }),
+                xattrs: Some(xattrs),
+                ..EntryMetadata::default()
+            },
+        });
+    }
+    builder.build().unwrap()
+}
+
+fn assert_read_only_metadata(root: &Path, manifest: &dirt_core::manifest::Manifest) {
+    for entry in manifest.entries() {
+        let path = materialize::path_in(root, &entry.path);
+        let observed = fs::metadata(&path).unwrap();
+        assert_eq!(observed.mode() & 0o7777, entry.metadata.mode.unwrap());
+        let time = entry.metadata.mtime.unwrap();
+        assert_eq!(observed.mtime(), time.seconds);
+        assert_eq!(observed.mtime_nsec(), i64::from(time.nanoseconds));
+        assert_eq!(
+            &read_xattrs(&path).unwrap().attributes,
+            entry.metadata.xattrs.as_ref().unwrap()
+        );
+    }
+}
+
+#[test]
+fn materializer_preserves_read_only_xattrs_and_acl_mask() {
+    let lab = Lab::new();
+    let manifest = read_only_manifest(fs::metadata(&lab.0).unwrap().uid());
+    let output = lab.0.join("materialized");
+    let differences = materialize::from_manifest(&manifest, |_| None, &output).unwrap();
+    assert_eq!(differences.len(), 0);
+    assert_read_only_metadata(&output, &manifest);
+}
+
+#[test]
+fn tree_copy_preserves_read_only_xattrs_and_acl_mask() {
+    let lab = Lab::new();
+    let manifest = read_only_manifest(fs::metadata(&lab.0).unwrap().uid());
+    let source = lab.0.join("source");
+    fs::create_dir(&source).unwrap();
+    for entry in manifest.entries() {
+        let path = materialize::path_in(&source, &entry.path);
+        if matches!(entry.kind, dirt_core::manifest::EntryKind::Directory) {
+            fs::create_dir(&path).unwrap();
+        } else {
+            fs::write(&path, []).unwrap();
+        }
+        let attrs = entry.metadata.xattrs.as_ref().unwrap();
+        set_xattr(&path, b"user.fixture", &attrs[b"user.fixture".as_slice()]).unwrap();
+        if let Some(acl) = attrs.get(b"system.posix_acl_access".as_slice()) {
+            set_xattr(&path, b"system.posix_acl_access", acl).unwrap();
+        }
+        set_mode(&path, entry.metadata.mode.unwrap()).unwrap();
+        set_mtime(&path, entry.metadata.mtime.unwrap()).unwrap();
+    }
+    assert_read_only_metadata(&source, &manifest);
+    let output = lab.0.join("copied");
+    let report = copy_tree(&source, &output).unwrap();
+    assert!(report.differences.is_empty(), "{:?}", report.differences);
+    assert_read_only_metadata(&output, &manifest);
+}

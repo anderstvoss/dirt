@@ -175,12 +175,19 @@ pub(in crate::linux) fn reconcile(
             differences.push(error);
         }
     }
-    // Capability bits can be cleared by ownership changes. Layout-affecting ACLs
-    // precede capability application, and callers set mtime after reconciliation.
+    // An access ACL can remove write permission before user xattrs are set.
+    // Apply it after ordinary attributes, keeping capabilities last.
+    let last = [
+        b"system.posix_acl_access".as_slice(),
+        b"security.capability".as_slice(),
+    ];
     for (name, value) in expected
         .iter()
-        .filter(|(name, _)| name.as_slice() != b"security.capability")
-        .chain(expected.get_key_value(b"security.capability".as_slice()))
+        .filter(|(name, _)| !last.contains(&name.as_slice()))
+        .chain(
+            last.into_iter()
+                .filter_map(|name| expected.get_key_value(name)),
+        )
     {
         if actual.get(name) != Some(value)
             && let Err(error) = target.set(path, name, value)

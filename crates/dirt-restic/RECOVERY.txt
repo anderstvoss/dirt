@@ -172,16 +172,11 @@ def apply(path, kind, fields):
         except OSError as error:
             print(f"{path!r} {label}: {error.strerror}", file=sys.stderr)
 
-    if b"mode" in fields and kind != b"l":
-        mode = int(fields[b"mode"], 8)
-        attempt("mode", lambda: os.chmod(path, mode))
     if b"owner" in fields:
         uid, gid = map(int, fields[b"owner"].split(b":"))
         current = os.lstat(path)
         if (uid, gid) != (current.st_uid, current.st_gid):
             attempt("owner", lambda: os.chown(path, uid, gid, follow_symlinks=False))
-            if b"mode" in fields and kind != b"l":
-                attempt("mode after owner", lambda: os.chmod(path, mode))
     if b"xattrs" in fields:
         wanted = fields[b"xattrs"]
         try:
@@ -191,8 +186,16 @@ def apply(path, kind, fields):
             actual = set()
         for name in actual - wanted.keys():
             attempt(f"remove xattr {name!r}", lambda: os.removexattr(path, name, follow_symlinks=False))
-        for name, value in wanted.items():
-            attempt(f"set xattr {name!r}", lambda: os.setxattr(path, name, value, follow_symlinks=False))
+        # An access ACL can remove write permission before user xattrs are set.
+        last = (b"system.posix_acl_access", b"security.capability")
+        names = [name for name in wanted if name not in last]
+        names.extend(name for name in last if name in wanted)
+        for name in names:
+            attempt(f"set xattr {name!r}", lambda: os.setxattr(path, name, wanted[name],
+                                                            follow_symlinks=False))
+    if b"mode" in fields and kind != b"l":
+        mode = int(fields[b"mode"], 8)
+        attempt("mode", lambda: os.chmod(path, mode))
     if b"mtime" in fields:
         seconds, fraction = fields[b"mtime"].split(b".")
         mtime = int(seconds) * 1_000_000_000 + int(fraction)

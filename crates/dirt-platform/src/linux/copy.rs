@@ -415,14 +415,14 @@ impl Copier {
     ) -> Result<(), PlatformError> {
         let (uid, gid) = owner_ids(dst_path, owner(before))?;
         self.ownership(fs::fchown(destination, Some(uid), Some(gid)), dst_path)?;
-        fs::fchmod(destination, Mode::from_bits_truncate(before.st_mode))
-            .map_err(|error| filesystem_error("set", dst_path, Field::Mode, error))?;
         self.attributes(
             Target::Descriptor(source.as_fd()),
             Target::Descriptor(destination.as_fd()),
             src_path,
             dst_path,
         )?;
+        fs::fchmod(destination, Mode::from_bits_truncate(before.st_mode))
+            .map_err(|error| filesystem_error("set", dst_path, Field::Mode, error))?;
         fs::futimens(
             destination,
             &times(before.st_mtime, nanos(before.st_mtime_nsec)),
