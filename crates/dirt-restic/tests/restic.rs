@@ -1310,14 +1310,25 @@ fn deduplication_and_default_shared_store_retention() {
     assert_eq!(adapter.list_records(None).unwrap().value.len(), 2);
 }
 
+fn random_credential_text() -> String {
+    use std::fmt::Write as _;
+    let mut bytes = [0; 32];
+    dirt_platform::random_bytes(&mut bytes).unwrap();
+    let mut text = String::new();
+    for byte in bytes {
+        write!(text, "{byte:02x}").unwrap();
+    }
+    text
+}
+
 #[test]
 #[ignore = "requires DIRT_TEST_RESTIC"]
 fn initializes_and_enrolls_neutral_installation_keys() {
     let lab = Lab::new();
     let local = lab.root.join("new-repository");
     let bootstrap = lab.root.join("password");
-    let next = lab.root.join("installation-password");
-    fs::write(&next, b"synthetic-installation-test\n").unwrap();
+    let next = lab.root.join(random_credential_text());
+    fs::write(&next, random_credential_text()).unwrap();
     let adapter = |password: &Path, location: &Path| {
         Repository::new(
             &lab.restic,
