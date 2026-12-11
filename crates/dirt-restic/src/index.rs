@@ -54,6 +54,40 @@ pub(crate) fn write_ids(path: &Path, ids: &BTreeSet<CaptureId>) -> Result<(), Er
     })
 }
 
+pub(crate) fn write_transaction(
+    path: &Path,
+    ids: &BTreeSet<CaptureId>,
+    mut observe: impl FnMut(&'static str) -> io::Result<()>,
+) -> Result<(), Error> {
+    use dirt_platform::durable;
+
+    let parent = path
+        .parent()
+        .ok_or(Error::Protocol("published index path"))?;
+    let mut name = path
+        .file_name()
+        .ok_or(Error::Protocol("published index path"))?
+        .to_os_string();
+    name.push(".transaction-new");
+    let pending = parent.join(name);
+    match fs::remove_file(&pending) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let mut file = durable::private_file(&pending)?;
+    for id in ids {
+        writeln!(file, "{id}")?;
+    }
+    observe("index-write")?;
+    durable::sync(&file)?;
+    observe("index-sync")?;
+    fs::rename(pending, path)?;
+    observe("index-rename")?;
+    durable::sync_dir(parent)?;
+    Ok(())
+}
+
 pub(crate) fn replace(
     path: &Path,
     write: impl FnOnce(&mut File) -> io::Result<()>,

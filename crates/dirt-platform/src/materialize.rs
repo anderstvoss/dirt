@@ -46,6 +46,27 @@ pub fn from_manifest(
     source: impl Fn(&ContentDigest) -> Option<PathBuf>,
     destination: &Path,
 ) -> Result<Vec<Application>, PlatformError> {
+    build(manifest, source, destination, false)
+}
+
+/// Builds and flushes a privately staged tree before its caller installs it.
+///
+/// # Errors
+/// Returns materialization or file and directory sync failures.
+pub fn durable_from_manifest(
+    manifest: &Manifest,
+    source: impl Fn(&ContentDigest) -> Option<PathBuf>,
+    destination: &Path,
+) -> Result<Vec<Application>, PlatformError> {
+    build(manifest, source, destination, true)
+}
+
+fn build(
+    manifest: &Manifest,
+    source: impl Fn(&ContentDigest) -> Option<PathBuf>,
+    destination: &Path,
+    durable: bool,
+) -> Result<Vec<Application>, PlatformError> {
     let mkdir = |path: &Path| {
         fs::DirBuilder::new()
             .mode(0o700)
@@ -102,7 +123,7 @@ pub fn from_manifest(
         let local = path_in(destination, &entry.path);
         let failures = if let Some(key) = &entry.metadata.hardlink_group {
             if let Some((first, fields)) = links.remove(&key.0) {
-                group_failures.insert(&key.0, apply(&first, &fields, false)?);
+                group_failures.insert(&key.0, apply(&first, &fields, false, durable)?);
             }
             group_failures.get(&key.0).cloned().unwrap_or_default()
         } else {
@@ -110,6 +131,7 @@ pub fn from_manifest(
                 &local,
                 &entry.metadata,
                 matches!(entry.kind, EntryKind::Symlink { .. }),
+                durable,
             )?
         };
         applications.extend(
@@ -122,6 +144,16 @@ pub fn from_manifest(
                     reason,
                 }),
         );
+    }
+    if durable
+        && !manifest
+            .entries()
+            .iter()
+            .any(|entry| entry.path.components().is_empty())
+    {
+        crate::durable::sync_dir(destination).map_err(|error| {
+            filesystem_error("sync materialized root", destination, Field::Entry, error)
+        })?;
     }
     Ok(applications)
 }
@@ -141,7 +173,17 @@ fn apply(
     path: &Path,
     metadata: &EntryMetadata,
     is_symlink: bool,
+    durable: bool,
 ) -> Result<Vec<Failure>, PlatformError> {
+    // Open before applying ownership and mode, which can revoke access.
+    let file = if durable && !is_symlink {
+        Some(
+            fs::File::open(path)
+                .map_err(|error| filesystem_error("open for sync", path, Field::Entry, error))?,
+        )
+    } else {
+        None
+    };
     let mut failures = Vec::new();
     let mut record = |result: Result<(), PlatformError>| match result {
         Ok(()) => Ok(()),
@@ -182,6 +224,11 @@ fn apply(
     }
     if let Some(mtime) = metadata.mtime {
         record(crate::set_mtime(path, mtime))?;
+    }
+    if let Some(file) = file {
+        crate::durable::sync(&file).map_err(|error| {
+            filesystem_error("sync materialized entry", path, Field::Entry, error)
+        })?;
     }
     Ok(failures)
 }

@@ -521,6 +521,7 @@ fn index_atomic_replace_and_loss_reports_track_both_roles() {
     let _lock = index::lock(&index_path).unwrap();
     index::write_ids(&index_path, &[first, second].into()).unwrap();
     let snapshot = |capture, role| Snapshot {
+        host: String::new(),
         id: test_snapshot(),
         tags: tags(capture, dataset, role)
             .split(',')
@@ -856,6 +857,7 @@ fn concurrent_namespaced_reads_keep_each_others_locks() {
         workdir: lab.0.clone(),
         cache: Some(lab.0.join("cache")),
         mount: Mount::default(),
+        operation_lock: None,
     };
     cli.run("init", ["--json"]).unwrap();
     let size = 4 * 1024 * 1024;

@@ -9,6 +9,8 @@ mod keys;
 mod layout;
 mod namespace;
 mod restic;
+mod transaction;
+pub use transaction::{PublicationEvent, PublicationTokens};
 mod scratch;
 mod time;
 pub mod tree;
@@ -78,6 +80,7 @@ pub struct Locators {
 }
 
 /// Explicit credential source. The adapter does not read or generate passwords.
+#[derive(Clone)]
 pub enum PasswordSource {
     File(PathBuf),
     /// Trusted command passed to Restic. Use absolute paths within the command.
@@ -313,6 +316,7 @@ impl Repository {
                     env::var_os("HOME").as_deref(),
                 ),
                 mount: Mount::default(),
+                operation_lock: None,
             },
         })
     }
@@ -412,12 +416,6 @@ impl Repository {
         capture: Option<&Part>,
     ) -> Result<Locators, Error> {
         let metadata = validate_capture(record, filesystem, capture)?;
-        for path in [&self.cli.scratch, &self.cli.workdir, &self.cli.program] {
-            for target in ["/data", "/meta"] {
-                namespace::check_path(Path::new(target), path, ShadowedPath::WorkingDirectory)?;
-            }
-        }
-        self.cli.check_paths()?;
         let _lock = index::lock(&self.published_index)?;
         let mut published = index::read(&self.published_index)?;
         let inventory = self.inventory()?;
@@ -430,6 +428,38 @@ impl Repository {
                 return Err(Error::ConflictingRecord(record.id()));
             }
         }
+        let host = namespace::host_token()?;
+        let complete = self.write_complete(spool, record, filesystem, capture, &metadata, &host)?;
+        let copy = RecordCopy {
+            record: record.clone(),
+            bytes: bytes.as_bytes().to_vec(),
+        };
+        self.verify_complete(&complete, &copy, filesystem, capture, &host)?;
+        let marker = self.publish_marker(&copy, &bytes, &namespace::host_token()?)?;
+        published.insert(record.id());
+        index::write_ids(&self.published_index, &published)?;
+        Ok(Locators {
+            complete,
+            record: marker,
+        })
+    }
+
+    fn write_complete(
+        &self,
+        spool: &PayloadSpool,
+        record: &CaptureRecord,
+        filesystem: &Part,
+        capture: Option<&Part>,
+        metadata: &CaptureMetadata,
+        host: &str,
+    ) -> Result<SnapshotId, Error> {
+        for path in [&self.cli.scratch, &self.cli.workdir, &self.cli.program] {
+            for target in ["/data", "/meta"] {
+                namespace::check_path(Path::new(target), path, ShadowedPath::WorkingDirectory)?;
+            }
+        }
+        self.cli.check_paths()?;
+        let bytes = encode_record(record)?;
         let scratch = Scratch::new(&self.cli.scratch)?;
         let blobs = layout::blobs(&metadata.manifest)?;
         let data = scratch.0.join("data");
@@ -445,40 +475,56 @@ impl Repository {
         layout::neutralize(&data)?;
         layout::neutralize(&meta)?;
 
-        let (complete, host) = self.cli.backup(
+        self.cli.backup_owned(
             &scratch.0,
             &tags(record.id(), record.dataset(), "complete"),
             record.captured(),
-        )?;
-        let copy = RecordCopy {
-            record: record.clone(),
-            bytes: bytes.as_bytes().to_vec(),
-        };
+            host,
+        )
+    }
+
+    fn verify_complete(
+        &self,
+        complete: &SnapshotId,
+        copy: &RecordCopy,
+        filesystem: &Part,
+        capture: Option<&Part>,
+        host: &str,
+    ) -> Result<(), Error> {
         let expected = NativeWrite {
-            host: &host,
+            host,
             original: None,
         };
-        let checked = self.check_complete(&complete, &copy, Some(&expected))?;
+        let checked = self.check_complete(complete, copy, Some(&expected))?;
         if &checked.filesystem != filesystem || checked.capture.as_ref() != capture {
-            return Err(metadata_mismatch(&complete));
+            return Err(metadata_mismatch(complete));
         }
         let readback = Scratch::new(&self.cli.scratch)?;
-        let report = self.materialize(&complete, &copy, &checked, &readback.0)?;
-        require_exact(report, "restored data", Some(&complete))?;
+        let report = self.materialize(complete, copy, &checked, &readback.0, false)?;
+        require_exact(report, "restored data", Some(complete))?;
         if fs::read(readback.0.join("native/meta/README"))? != README.as_bytes() {
             return Err(Error::Protocol("recovery README readback"));
         }
 
-        let marker = self.publish_marker(&copy, &bytes)?;
-        published.insert(record.id());
-        index::write_ids(&self.published_index, &published)?;
-        Ok(Locators {
-            complete,
-            record: marker,
-        })
+        Ok(())
     }
 
-    fn publish_marker(&self, copy: &RecordCopy, bytes: &str) -> Result<SnapshotId, Error> {
+    fn publish_marker(
+        &self,
+        copy: &RecordCopy,
+        bytes: &str,
+        host: &str,
+    ) -> Result<SnapshotId, Error> {
+        let pending = self.write_pending_marker(copy, bytes, host)?;
+        self.promote_marker(&pending, copy, host)
+    }
+
+    fn write_pending_marker(
+        &self,
+        copy: &RecordCopy,
+        bytes: &str,
+        host: &str,
+    ) -> Result<SnapshotId, Error> {
         let record = &copy.record;
         let pending_root = Scratch::new(&self.cli.scratch)?;
         let pending_meta = pending_root.0.join("meta");
@@ -489,21 +535,31 @@ impl Repository {
         layout::neutralize(&pending_meta)?;
         // Exit 3 can leave a snapshot behind. Only an exact pending snapshot
         // can be promoted into the publication marker.
-        let (pending, host) = self.cli.backup(
+        self.cli.backup_owned(
             &pending_root.0,
             &tags(record.id(), record.dataset(), "pending-record"),
             record.captured(),
-        )?;
+            host,
+        )
+    }
+
+    fn promote_marker(
+        &self,
+        pending: &SnapshotId,
+        copy: &RecordCopy,
+        host: &str,
+    ) -> Result<SnapshotId, Error> {
+        let record = &copy.record;
         let expected = NativeWrite {
-            host: &host,
+            host,
             original: None,
         };
-        self.check_marker(&pending, copy, "pending-record", Some(&expected))?;
+        self.check_marker(pending, copy, "pending-record", Some(&expected))?;
         let marker = self
             .cli
-            .promote(&pending, &tags(record.id(), record.dataset(), "record"))?;
+            .promote(pending, &tags(record.id(), record.dataset(), "record"))?;
         let expected = NativeWrite {
-            original: Some(&pending),
+            original: Some(pending),
             ..expected
         };
         self.check_marker(&marker, copy, "record", Some(&expected))?;
@@ -597,9 +653,20 @@ impl Repository {
         expected: &RecordCopy,
         checked: &CheckedParts,
         root: &Path,
+        durable: bool,
+    ) -> Result<Report, Error> {
+        self.cli.restore_data(id, &root.join("native"))?;
+        Self::materialize_download(id, expected, checked, root, durable)
+    }
+
+    fn materialize_download(
+        id: &SnapshotId,
+        expected: &RecordCopy,
+        checked: &CheckedParts,
+        root: &Path,
+        durable: bool,
     ) -> Result<Report, Error> {
         let native = root.join("native");
-        self.cli.restore_data(id, &native)?;
         let meta = native.join("meta");
         let record = decode_record_copy(
             id,
@@ -622,14 +689,15 @@ impl Repository {
         let data = native.join("data");
         layout::verify_payloads(&data, &layout::blobs(manifest)?)?;
         let output = root.join("data");
-        let applications = materialize::from_manifest(
-            manifest,
-            |digest| {
-                let (_, hex) = digest_parts(&digest.0).ok()?;
-                layout::blob_path(&data, &hex)
-            },
-            &output,
-        )?;
+        let payload = |digest: &dirt_core::digest::ContentDigest| {
+            let (_, hex) = digest_parts(&digest.0).ok()?;
+            layout::blob_path(&data, &hex)
+        };
+        let applications = if durable {
+            materialize::durable_from_manifest(manifest, payload, &output)
+        } else {
+            materialize::from_manifest(manifest, payload, &output)
+        }?;
         let mut report = tree::verify(&output, manifest, &PlatformXattrs)?;
         for application in applications {
             match application.field {
@@ -792,7 +860,7 @@ impl Repository {
         let parent = destination.parent().ok_or(Error::DestinationOccupied)?;
         let (snapshot, copy, parts) = self.checked_capture(id)?;
         let scratch = Scratch::new(parent)?;
-        let report = self.materialize(&snapshot, &copy, &parts, &scratch.0)?;
+        let report = self.materialize(&snapshot, &copy, &parts, &scratch.0, false)?;
         install_restore(&scratch.0, &destination, &snapshot, report)
     }
 

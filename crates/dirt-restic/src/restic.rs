@@ -25,6 +25,7 @@ pub(crate) struct Cli {
     pub(crate) scratch: PathBuf,
     pub(crate) cache: Option<PathBuf>,
     pub(crate) mount: Mount,
+    pub(crate) operation_lock: Option<std::fs::File>,
 }
 
 pub(crate) fn resolve_cache_dir(
@@ -109,11 +110,13 @@ impl Cli {
         namespace::write_accounts(&setup.0)?;
         let mut command = self.repo_command(password);
         command.arg(action).args(args);
-        let mut output = self
-            .mount
-            .command(stage, &setup.0, &command, host)?
-            .output()
-            .map_err(|_| Error::NamespaceUnavailable)?;
+        let mut command = self.mount.command(stage, &setup.0, &command, host)?;
+        if let Some(lock) = &self.operation_lock {
+            // Child processes keep the operation lock if the coordinator dies.
+            // Namespace setup and the adapter never read stdin.
+            command.stdin(Stdio::from(lock.try_clone()?));
+        }
+        let mut output = command.output().map_err(|_| Error::NamespaceUnavailable)?;
         if !output.stdout.starts_with(namespace::READY) {
             return Err(Error::NamespaceUnavailable);
         }
@@ -152,24 +155,24 @@ impl Cli {
         Ok(())
     }
 
-    pub(crate) fn backup(
+    pub(crate) fn backup_owned(
         &self,
         root: &Path,
         tags: &str,
         captured: Timestamp,
-    ) -> Result<(SnapshotId, String), Error> {
+        host: &str,
+    ) -> Result<SnapshotId, Error> {
         let mut timestamp = time::format(captured).ok_or(Error::UnrepresentableTime)?;
         timestamp.pop();
         timestamp.replace_range(10..11, " ");
-        let host = namespace::host_token()?;
         let args = [
-            "--json", "--host", &host, "--tag", tags, "--time", &timestamp, "--force", "--",
+            "--json", "--host", host, "--tag", tags, "--time", &timestamp, "--force", "--",
             "/data", "/meta",
         ];
         let stdout = self.invoke("backup", args, &self.password, Some(root))?;
         let id = message_id(&stdout, "summary", "snapshot_id")
             .ok_or(Error::Protocol("backup summary"))?;
-        Ok((id, host))
+        Ok(id)
     }
 
     pub(crate) fn promote(&self, id: &SnapshotId, tags: &str) -> Result<SnapshotId, Error> {
@@ -199,7 +202,12 @@ impl Cli {
                     .into_iter()
                     .map(str::to_owned)
                     .collect();
-                Ok(Snapshot { id, tags })
+                let host = entry
+                    .get("hostname")
+                    .and_then(Value::text)
+                    .unwrap_or_default()
+                    .to_owned();
+                Ok(Snapshot { id, tags, host })
             })
             .collect()
     }

@@ -72,6 +72,12 @@ impl CaptureStart {
         })
     }
 
+    /// Reconstructs a previously recorded acquisition start.
+    #[must_use]
+    pub const fn recorded(id: CaptureId, captured: Timestamp) -> Self {
+        Self { id, captured }
+    }
+
     #[must_use]
     pub fn id(&self) -> CaptureId {
         self.id

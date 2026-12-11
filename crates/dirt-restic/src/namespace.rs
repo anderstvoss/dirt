@@ -110,6 +110,7 @@ pub(crate) fn check_path(target: &Path, path: &Path, resource: ShadowedPath) -> 
     Ok(())
 }
 
+#[derive(Clone)]
 pub(crate) struct Mount {
     pub(crate) program: PathBuf,
 }

@@ -21,6 +21,17 @@ name = "dirt-core"
 version = "0.0.0"
 
 [[package]]
+name = "dirt-local"
+version = "0.0.0"
+dependencies = [
+ "dirt-capture",
+ "dirt-core",
+ "dirt-platform",
+ "dirt-restic",
+ "dirt-store",
+]
+
+[[package]]
 name = "dirt-platform"
 version = "0.0.0"
 dependencies = [
@@ -43,6 +54,7 @@ name = "dirt-store"
 version = "0.0.0"
 dependencies = [
  "dirt-core",
+ "dirt-platform",
 ]
 
 [[package]]
