@@ -3,18 +3,21 @@
 #![cfg(target_os = "linux")]
 
 mod acquire;
+mod allowlist;
+mod index;
 mod json;
+mod keys;
+mod layout;
 mod namespace;
 mod restic;
+mod time;
 pub mod tree;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     env,
     ffi::OsString,
-    fmt::{self, Write as _},
-    fs, io,
-    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    fmt, fs, io,
     path::{Path, PathBuf},
 };
 
@@ -27,17 +30,19 @@ use dirt_core::{
     graph::{CaptureRecord, Catalog, CatalogError},
     hash::HashAlgorithm,
     identity::{CaptureId, DatasetId},
-    manifest::{EntryPath, Manifest, Ownership},
+    manifest::Manifest,
     observations::Observations,
     state::record_digest,
 };
 
-use dirt_platform::{Limit, PlatformError};
+use dirt_platform::{Limit, PlatformError, materialize};
 
 use acquire::Scratch;
 pub use acquire::{Acquisition, LinuxCopy};
-use namespace::{Identity, Mount};
-use restic::{Cli, Snapshot};
+use allowlist::{NativeWrite, Snapshot};
+pub use keys::KeyReport;
+use namespace::Mount;
+use restic::Cli;
 use tree::{Field, PlatformXattrs, Report};
 #[cfg(test)]
 use tree::{UnsupportedXattrs, Xattrs};
@@ -134,12 +139,24 @@ pub enum Error {
     },
     NamespaceUnavailable,
     Shadowed(ShadowedPath),
-    SnapshotPaths(SnapshotId),
-    SnapshotMetadata(SnapshotId),
-    UnmappedOwnership {
-        path: EntryPath,
-        owner: Ownership,
+    UnsupportedLayout(SnapshotId),
+    Corruption {
+        snapshot: SnapshotId,
+        field: String,
+        expected: String,
+        actual: String,
     },
+    BlobSize {
+        digest: String,
+        expected: u64,
+        actual: u64,
+    },
+    BlobDigest {
+        expected: String,
+        actual: String,
+    },
+    UnrepresentableTime,
+    MissingPublished(Vec<MissingPair>),
     RecordIntegrity(SnapshotId),
     ConflictingRecord(CaptureId),
     MissingCapture(CaptureId),
@@ -156,7 +173,7 @@ pub enum ShadowedPath {
     Scratch,
     Program,
     WorkingDirectory,
-    MountContents,
+    PublishedIndex,
 }
 
 impl fmt::Display for Error {
@@ -234,7 +251,15 @@ pub struct Operation<T> {
 /// the transaction and locking contract is implemented.
 pub struct Repository {
     cli: Cli,
-    scratch: PathBuf,
+    published_index: PathBuf,
+}
+
+/// A locally tracked publication that has lost one or both snapshots.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MissingPair {
+    pub capture: CaptureId,
+    pub complete_missing: bool,
+    pub record_missing: bool,
 }
 
 type ResultOf<T> = Result<Operation<T>, OperationError>;
@@ -255,6 +280,7 @@ impl Repository {
         location: Location,
         password: PasswordSource,
         scratch: &Path,
+        published_index: &Path,
     ) -> io::Result<Self> {
         let workdir = env::current_dir()?;
         let program = if program.components().count() == 1 {
@@ -278,10 +304,12 @@ impl Repository {
             command @ PasswordSource::Command(_) => command,
         };
         Ok(Self {
+            published_index: workdir.join(published_index),
             cli: Cli {
-                program: workdir.join(program),
+                program: workdir.join(program).canonicalize()?,
                 location,
                 password,
+                scratch: scratch.canonicalize()?,
                 workdir,
                 cache: restic::resolve_cache_dir(
                     env::var_os("RESTIC_CACHE_DIR").as_deref(),
@@ -290,7 +318,6 @@ impl Repository {
                 ),
                 mount: Mount::default(),
             },
-            scratch: scratch.canonicalize()?,
         })
     }
 
@@ -299,14 +326,6 @@ impl Repository {
     #[must_use]
     pub fn with_cache_dir(mut self, path: impl AsRef<Path>) -> Self {
         self.cli.cache = Some(self.cli.workdir.join(path));
-        self
-    }
-
-    /// Opt in to exposing the absolute staging path and native account name
-    /// if namespace setup is unavailable.
-    #[must_use]
-    pub fn allow_visible_backup_identity(mut self, allow: bool) -> Self {
-        self.cli.mount.allow_visible_identity = allow;
         self
     }
 
@@ -334,11 +353,51 @@ impl Repository {
         }
     }
 
+    /// Creates a repository, installs a neutral key and removes the key
+    /// created by init. Use the new password source on subsequent handles.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if initialization, key validation, or ID persistence fails.
+    pub fn init(&self, installation_password: &Path, key_id: &Path) -> ResultOf<KeyReport> {
+        self.install_key(installation_password, key_id, true)
+    }
+
+    /// Adds an installation key to an existing store without removing any keys.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if key creation, validation, or ID persistence fails.
+    pub fn enroll(&self, installation_password: &Path, key_id: &Path) -> ResultOf<KeyReport> {
+        self.install_key(installation_password, key_id, false)
+    }
+
+    fn install_key(&self, password: &Path, key_id: &Path, initialize: bool) -> ResultOf<KeyReport> {
+        self.operation(|| {
+            keys::install(
+                &self.cli,
+                &self.cli.workdir.join(password),
+                &self.cli.workdir.join(key_id),
+                initialize,
+            )
+        })
+    }
+
+    /// Returns IDs of keys whose plaintext labels identify another account or host.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if Restic cannot list the keys.
+    pub fn key_warnings(&self) -> ResultOf<Vec<SnapshotId>> {
+        self.operation(|| keys::warnings(&self.cli))
+    }
+
     /// Validates a stable source tree and publishes its complete snapshot before its record.
     ///
     /// # Errors
     ///
-    /// Returns a typed error on invalid capture, read or fidelity failure, or Restic failure.
+    /// Returns a typed error on known publication loss, invalid capture, read or
+    /// fidelity failure, or Restic failure.
     pub fn publish_capture(
         &self,
         source: &Path,
@@ -346,7 +405,7 @@ impl Repository {
         manifest: &Manifest,
         observations: Option<&Observations>,
     ) -> ResultOf<Locators> {
-        self.operation(|| self.publish(source, record, manifest, observations, &LinuxCopy))
+        self.operation(|| self.publish(source, record, manifest, observations))
     }
 
     fn publish(
@@ -355,53 +414,49 @@ impl Repository {
         record: &CaptureRecord,
         manifest: &Manifest,
         observations: Option<&Observations>,
-        acquisition: &dyn Acquisition,
     ) -> Result<Locators, Error> {
         validate_capture(record, manifest, observations)?;
-        let canonical_source = source.canonicalize()?;
-        if self.scratch.starts_with(&canonical_source) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "scratch must be outside source tree",
-            )
-            .into());
-        }
-        let identity = Identity::read()?;
-        self.cli.check_backup_paths(&self.scratch)?;
+        let source = source.canonicalize()?;
+        namespace::check_path(&source, &self.cli.scratch, ShadowedPath::Scratch)?;
+        namespace::check_path(&source, &self.published_index, ShadowedPath::PublishedIndex)?;
         if let Some(cache) = &self.cli.cache {
-            namespace::check_path(&canonical_source, cache, ShadowedPath::Cache)
+            namespace::check_path(&source, cache, ShadowedPath::Cache)
                 .map_err(|_| Error::CacheInsideSource)?;
         }
-        for entry in manifest.entries() {
-            if let Some(owner) = entry.metadata.owner {
-                check_mapped(&entry.path, owner, identity)?;
+        for path in [&self.cli.scratch, &self.cli.workdir, &self.cli.program] {
+            for target in ["/data", "/meta"] {
+                namespace::check_path(Path::new(target), path, ShadowedPath::WorkingDirectory)?;
             }
         }
+        self.cli.check_paths()?;
+        let _lock = index::lock(&self.published_index)?;
+        let mut published = index::read(&self.published_index)?;
+        let inventory = self.inventory()?;
+        check_published(&published, &inventory)?;
         let bytes = encode_record(record)?;
-        if self
-            .records(None, Some(record.id()))?
-            .get(&record.id())
-            .is_some_and(|copy| copy.bytes != bytes.as_bytes())
-        {
-            return Err(Error::ConflictingRecord(record.id()));
+        let (_, markers) = snapshots_by_role(&inventory, record.id());
+        for marker in markers {
+            let copy = self.checked_record(marker)?;
+            if copy.bytes != bytes.as_bytes() {
+                return Err(Error::ConflictingRecord(record.id()));
+            }
         }
+        let parent = if let Some(base) = record.parents().first() {
+            self.parent_for(*base, record.dataset(), &inventory)?
+        } else {
+            None
+        };
 
-        let scratch = Scratch::new(&self.scratch)?;
+        let staged = tree::verify(&source, manifest, &PlatformXattrs)?;
+        let limits = staged.limits.clone();
+        require_exact(staged, "source view", None)?;
+        let scratch = Scratch::new(&self.cli.scratch)?;
+        let blobs = layout::blobs(manifest)?;
         let data = scratch.0.join("data");
-        let staged = acquisition.stage(source, &data)?;
-        if !staged.differences.is_empty() {
-            return Err(Error::AcquisitionMetadata(staged.differences));
-        }
-        let staged_report = tree::verify(&data, manifest, &PlatformXattrs)?;
-        require_exact(staged_report, "acquired view", None)?;
-        for entry in manifest.entries() {
-            check_mapped(&entry.path, owner(&data, &entry.path)?.0, identity)?;
-        }
+        layout::stage(&source, &data, &blobs)?;
 
         let meta = scratch.0.join("meta");
-        fs::create_dir(&meta)?;
-        fs::write(meta.join("record"), &bytes)?;
-        fs::write(meta.join("record.digest"), sidecar(record)?)?;
+        write_record(&meta, record, &bytes)?;
         fs::write(meta.join("manifest"), encode_manifest(manifest)?)?;
         fs::write(meta.join("README"), README)?;
         if let Some(observations) = observations {
@@ -410,115 +465,296 @@ impl Repository {
                 encode_observations(observations)?,
             )?;
         }
+        layout::neutralize(&data)?;
+        layout::neutralize(&meta)?;
 
-        let complete = self.cli.backup(
+        let (complete, host) = self.cli.backup(
             &scratch.0,
             &tags(record.id(), record.dataset(), "complete"),
-            identity,
+            record.captured(),
+            parent.as_ref(),
         )?;
-        let stored = compare_snapshot_owners(&data, manifest, self.cli.owners(&complete)?)?;
-        require_exact(stored, "stored ownership", Some(&complete))?;
-        let readback = Scratch::new(&self.scratch)?;
-        let report = self.verify_complete(&complete, bytes.as_bytes(), &readback.0)?;
+        let copy = RecordCopy {
+            record: record.clone(),
+            bytes: bytes.as_bytes().to_vec(),
+        };
+        let expected = NativeWrite {
+            host: &host,
+            parent: parent.as_ref(),
+            original: None,
+        };
+        self.check_complete(&complete, &copy, Some(&expected))?;
+        let readback = Scratch::new(&self.cli.scratch)?;
+        let report = self.materialize(&complete, &copy, manifest, &readback.0)?;
         require_exact(report, "restored data", Some(&complete))?;
-        if self.cli.dump(&complete, "/meta/README")? != README.as_bytes() {
+        if fs::read(readback.0.join("native/meta/README"))? != README.as_bytes() {
             return Err(Error::Protocol("recovery README readback"));
         }
-        let pending_root = Scratch::new(&self.scratch)?;
-        let pending_meta = pending_root.0.join("meta");
-        fs::create_dir(&pending_meta)?;
-        fs::write(pending_meta.join("record"), &bytes)?;
-        fs::write(pending_meta.join("record.digest"), sidecar(record)?)?;
-        // A backup returning 3 may have committed a snapshot. Only promote
-        // after successful backup and readback, so an exit-3 record stays hidden.
-        let pending = self.cli.backup(
-            &pending_root.0,
-            &tags(record.id(), record.dataset(), "pending-record"),
-            identity,
-        )?;
-        if self.read_record(&pending)?.bytes != bytes.as_bytes() {
-            return Err(Error::RecordIntegrity(pending));
-        }
-        let record = self
-            .cli
-            .promote(&pending, &tags(record.id(), record.dataset(), "record"))?;
+
+        let marker = self.publish_marker(&copy, &bytes)?;
+        published.insert(record.id());
+        index::write_ids(&self.published_index, &published)?;
         Ok(Locators {
             complete,
-            record,
-            limits: staged.limits,
+            record: marker,
+            limits,
         })
     }
 
-    fn read_record(&self, id: &SnapshotId) -> Result<RecordCopy, Error> {
-        let bytes = self.cli.dump(id, RECORD)?;
-        let digest = self.cli.dump(id, RECORD_DIGEST)?;
-        let token = text(&digest)?
-            .strip_suffix('\n')
-            .ok_or_else(|| Error::RecordIntegrity(id.clone()))?;
-        let expected = decode_digest(token).map_err(|_| Error::RecordIntegrity(id.clone()))?;
-        let record = decode_record(text(&bytes)?)?;
-        let actual = record_digest(&record, expected.algorithm)?;
-        if expected != actual.0 || bytes != encode_record(&record)?.as_bytes() {
-            return Err(Error::RecordIntegrity(id.clone()));
-        }
-        Ok(RecordCopy { record, bytes })
+    fn publish_marker(&self, copy: &RecordCopy, bytes: &str) -> Result<SnapshotId, Error> {
+        let record = &copy.record;
+        let pending_root = Scratch::new(&self.cli.scratch)?;
+        let pending_meta = pending_root.0.join("meta");
+        let pending_data = pending_root.0.join("data");
+        fs::create_dir(&pending_data)?;
+        write_record(&pending_meta, record, bytes)?;
+        layout::neutralize(&pending_data)?;
+        layout::neutralize(&pending_meta)?;
+        // Exit 3 can leave a snapshot behind. Only an exact pending snapshot
+        // can be promoted into the publication marker.
+        let (pending, host) = self.cli.backup(
+            &pending_root.0,
+            &tags(record.id(), record.dataset(), "pending-record"),
+            record.captured(),
+            None,
+        )?;
+        let expected = NativeWrite {
+            host: &host,
+            parent: None,
+            original: None,
+        };
+        self.check_marker(&pending, copy, "pending-record", Some(&expected))?;
+        let marker = self
+            .cli
+            .promote(&pending, &tags(record.id(), record.dataset(), "record"))?;
+        let expected = NativeWrite {
+            original: Some(&pending),
+            ..expected
+        };
+        self.check_marker(&marker, copy, "record", Some(&expected))?;
+        Ok(marker)
     }
 
-    fn verify_complete(&self, id: &SnapshotId, bytes: &[u8], root: &Path) -> Result<Report, Error> {
-        let copy = self.read_record(id)?;
-        if copy.bytes != bytes {
-            return Err(Error::ConflictingRecord(copy.record.id()));
+    fn parent_for(
+        &self,
+        id: CaptureId,
+        dataset: DatasetId,
+        inventory: &[Snapshot],
+    ) -> Result<Option<SnapshotId>, Error> {
+        let (complete, markers) = snapshots_by_role(inventory, id);
+        let (Some(complete), Some(marker)) = (complete.first(), markers.first()) else {
+            return Ok(None);
+        };
+        let copy = self.checked_record(marker)?;
+        if copy.record.dataset() != dataset {
+            return Ok(None);
         }
-        let encoded = self.cli.dump(id, MANIFEST)?;
-        let manifest = decode_manifest(text(&encoded)?)?;
+        self.check_complete(&complete.id, &copy, None)?;
+        Ok(Some(complete.id.clone()))
+    }
+
+    fn check_native(
+        &self,
+        id: &SnapshotId,
+        record: &CaptureRecord,
+        role: &str,
+        native_write: Option<&NativeWrite<'_>>,
+        blobs: &layout::Blobs<'_>,
+    ) -> Result<(), Error> {
+        let native = self.cli.object("snapshot", id)?;
+        let tree = allowlist::verify_header(
+            id,
+            &native,
+            record.captured(),
+            &tags(record.id(), record.dataset(), role),
+            native_write,
+        )?;
+        let names = layout::expected_meta(record.observations().is_some(), role == "complete");
+        layout::verify_tree(&self.cli, id, &tree, blobs, &names)
+    }
+
+    fn checked_record(&self, snapshot: &Snapshot) -> Result<RecordCopy, Error> {
+        let copy = decode_record_copy(
+            &snapshot.id,
+            self.cli.dump(&snapshot.id, RECORD)?,
+            &self.cli.dump(&snapshot.id, RECORD_DIGEST)?,
+        )?;
+        self.check_native(
+            &snapshot.id,
+            &copy.record,
+            "record",
+            None,
+            &layout::Blobs::new(),
+        )?;
+        Ok(copy)
+    }
+
+    fn check_marker(
+        &self,
+        id: &SnapshotId,
+        copy: &RecordCopy,
+        role: &str,
+        write: Option<&NativeWrite<'_>>,
+    ) -> Result<(), Error> {
+        self.check_native(id, &copy.record, role, write, &layout::Blobs::new())?;
+        let stored = decode_record_copy(
+            id,
+            self.cli.dump(id, RECORD)?,
+            &self.cli.dump(id, RECORD_DIGEST)?,
+        )?;
+        compare_record(id, copy, &stored)
+    }
+
+    fn check_complete(
+        &self,
+        id: &SnapshotId,
+        copy: &RecordCopy,
+        write: Option<&NativeWrite<'_>>,
+    ) -> Result<Manifest, Error> {
+        let stored = decode_record_copy(
+            id,
+            self.cli.dump(id, RECORD)?,
+            &self.cli.dump(id, RECORD_DIGEST)?,
+        )?;
+        compare_record(id, copy, &stored)?;
+        let manifest = decode_manifest(text(&self.cli.dump(id, MANIFEST)?)?)?;
         let observations = copy
             .record
             .observations()
-            .map(|_| {
-                let encoded = self.cli.dump(id, OBSERVATIONS)?;
-                decode_observations(text(&encoded)?).map_err(Error::from)
-            })
+            .map(|_| self.cli.dump(id, OBSERVATIONS))
             .transpose()?;
-        validate_capture(&copy.record, &manifest, observations.as_ref())?;
-        self.cli.restore_data(id, root)?;
-        let data = root.join("data");
-        let before = tree::verify_fields(&data, &manifest, None)?;
-        if !before.can_install() {
-            return Ok(before);
-        }
-        apply_manifest_metadata(&data, &manifest)
+        validate_objects(id, &copy.record, &manifest, observations.as_deref())?;
+        self.check_native(
+            id,
+            &copy.record,
+            "complete",
+            write,
+            &layout::blobs(&manifest)?,
+        )?;
+        Ok(manifest)
     }
 
-    fn tagged(
+    fn materialize(
         &self,
-        role: &str,
-        dataset: Option<DatasetId>,
-        capture: Option<CaptureId>,
-    ) -> Result<Vec<Snapshot>, Error> {
-        let mut filter = format!("dirt-v1,dirt-role={role}");
-        if let Some(dataset) = dataset {
-            let _ = write!(filter, ",dirt-dataset={dataset}");
+        id: &SnapshotId,
+        expected: &RecordCopy,
+        manifest: &Manifest,
+        root: &Path,
+    ) -> Result<Report, Error> {
+        let native = root.join("native");
+        self.cli.restore_data(id, &native)?;
+        let meta = native.join("meta");
+        let record = decode_record_copy(
+            id,
+            fs::read(meta.join("record"))?,
+            &fs::read(meta.join("record.digest"))?,
+        )?;
+        compare_record(id, expected, &record)?;
+        let read = decode_manifest(text(&fs::read(meta.join("manifest"))?)?)?;
+        let observations = record
+            .record
+            .observations()
+            .map(|_| fs::read(meta.join("observations")))
+            .transpose()?;
+        validate_objects(id, &record.record, &read, observations.as_deref())?;
+        if read != *manifest {
+            return Err(allowlist::bad(
+                id,
+                "manifest",
+                "verified manifest",
+                "different restore manifest",
+            ));
         }
-        if let Some(capture) = capture {
-            let _ = write!(filter, ",dirt-capture={capture}");
+
+        let data = native.join("data");
+        layout::verify_payloads(&data, &layout::blobs(manifest)?)?;
+        let output = root.join("data");
+        let applications = materialize::from_manifest(
+            manifest,
+            |digest| {
+                let (_, hex) = digest_parts(&digest.0).ok()?;
+                layout::blob_path(&data, &hex)
+            },
+            &output,
+        )?;
+        let mut report = tree::verify(&output, manifest, &PlatformXattrs)?;
+        for application in applications {
+            match application.field {
+                dirt_platform::Field::Xattr(name) => report.difference(
+                    &application.path,
+                    Field::XattrApplication {
+                        name,
+                        operation: application.operation,
+                        reason: application.reason,
+                    },
+                ),
+                dirt_platform::Field::Ownership => {
+                    // The verifier reports expected and observed numeric owners.
+                }
+                field => report.difference(
+                    &application.path,
+                    Field::MetadataApplication {
+                        field,
+                        operation: application.operation,
+                        reason: application.reason,
+                    },
+                ),
+            }
         }
-        self.cli.snapshots(&["--tag", &filter])
+        Ok(report)
+    }
+
+    fn inventory(&self) -> Result<Vec<Snapshot>, Error> {
+        let snapshots = self.cli.snapshots(&[
+            "--tag",
+            "dirt-v1",
+            "--tag",
+            "dirt",
+            "--tag",
+            "dirt-layout=2",
+        ])?;
+        for snapshot in &snapshots {
+            if !snapshot.tags.iter().any(|tag| tag == "dirt-layout=2") {
+                return Err(Error::UnsupportedLayout(snapshot.id.clone()));
+            }
+            let capture = tag_id::<CaptureId>(snapshot, "dirt-capture=");
+            let dataset = tag_id::<DatasetId>(snapshot, "dirt-dataset=");
+            let role = ["complete", "record", "pending-record"]
+                .into_iter()
+                .find(|candidate| role(snapshot, candidate));
+            if !matches!((capture, dataset, role), (Some(capture), Some(dataset), Some(role))
+                if valid_tags(snapshot, capture, dataset, role))
+            {
+                return Err(allowlist::bad(
+                    &snapshot.id,
+                    "tags",
+                    "one level-2 capture, dataset and role",
+                    &format!("{:?}", snapshot.tags),
+                ));
+            }
+        }
+        Ok(snapshots)
     }
 
     fn records(
         &self,
+        inventory: &[Snapshot],
         dataset: Option<DatasetId>,
-        capture: Option<CaptureId>,
+        paired_only: bool,
     ) -> Result<BTreeMap<CaptureId, RecordCopy>, Error> {
         let mut records = BTreeMap::<CaptureId, RecordCopy>::new();
-        for snapshot in self.tagged("record", dataset, capture)? {
-            let copy = self.read_record(&snapshot.id)?;
-            let (id, owner) = (copy.record.id(), copy.record.dataset());
-            if capture.is_some_and(|capture| capture != id)
-                || dataset.is_some_and(|dataset| dataset != owner)
-                || !valid_tags(&snapshot, id, owner, "record")
-            {
-                return Err(Error::RecordIntegrity(snapshot.id));
+        for snapshot in inventory.iter().filter(|snapshot| role(snapshot, "record")) {
+            let copy = self.checked_record(snapshot)?;
+            let id = copy.record.id();
+            let (complete, _) = snapshots_by_role(inventory, id);
+            if paired_only && complete.is_empty() {
+                continue;
+            }
+            for capture in complete {
+                self.check_complete(&capture.id, &copy, None)?;
+            }
+            if dataset.is_some_and(|dataset| copy.record.dataset() != dataset) {
+                continue;
             }
             match records.entry(id) {
                 std::collections::btree_map::Entry::Vacant(entry) => {
@@ -535,22 +771,42 @@ impl Repository {
         Ok(records)
     }
 
-    /// Lists and verifies record snapshots alone, deduplicated by capture ID.
+    /// Lists verified records and checks every locally tracked publication for loss.
     ///
     /// # Errors
     ///
-    /// Returns an error on invalid records, conflicts or Restic failures.
+    /// Returns a typed error on known publication loss or inconsistent store state.
     pub fn list_records(&self, dataset: Option<DatasetId>) -> ResultOf<Vec<CaptureRecord>> {
         self.operation(|| {
+            let _lock = index::lock(&self.published_index)?;
+            let inventory = self.inventory()?;
+            check_published(&index::read(&self.published_index)?, &inventory)?;
             Ok(self
-                .records(dataset, None)?
+                .records(&inventory, dataset, false)?
                 .into_values()
                 .map(|copy| copy.record)
                 .collect())
         })
     }
 
-    /// Rebuilds one catalog from verified record snapshots alone.
+    /// Rebuilds the local loss-detection baseline from verified pairs in the store.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed error on invalid snapshots or failure to update the local index.
+    pub fn rebuild_published_index(&self) -> ResultOf<BTreeSet<CaptureId>> {
+        self.operation(|| {
+            let _lock = index::lock(&self.published_index)?;
+            let ids = self
+                .records(&self.inventory()?, None, true)?
+                .into_keys()
+                .collect();
+            index::write_ids(&self.published_index, &ids)?;
+            Ok(ids)
+        })
+    }
+
+    /// Rebuilds one catalog from verified record snapshots.
     ///
     /// # Errors
     ///
@@ -559,22 +815,20 @@ impl Repository {
         self.operation(|| {
             Ok(Catalog::rebuild(
                 dataset,
-                self.records(Some(dataset), None)?
+                self.records(&self.inventory()?, Some(dataset), false)?
                     .into_values()
                     .map(|copy| copy.record),
             )?)
         })
     }
 
-    /// Restores a published capture into a new or empty directory.
-    ///
-    /// An empty report means the restored tree verified exactly. Callers must
-    /// surface every ownership difference in a successful report to the user.
+    /// Restores a published capture into an explicit new or empty directory.
+    /// Callers must surface any reported metadata differences.
     ///
     /// # Errors
     ///
-    /// Leaves the destination alone on any other difference, on unverified
-    /// required metadata, when the capture is missing or the destination is occupied.
+    /// Leaves the destination alone on corruption, unverified required metadata,
+    /// when the capture is missing or the destination is occupied.
     pub fn restore_capture(&self, id: CaptureId, destination: &Path) -> ResultOf<Report> {
         self.operation(|| self.restore(id, destination))
     }
@@ -583,42 +837,33 @@ impl Repository {
         check_destination(destination)?;
         let destination = env::current_dir()?.join(destination);
         let parent = destination.parent().ok_or(Error::DestinationOccupied)?;
-        let records = self.records(None, Some(id))?;
-        let copy = records.get(&id).ok_or(Error::MissingCapture(id))?;
-        let dataset = copy.record.dataset();
-        let snapshots = self.tagged("complete", Some(dataset), Some(id))?;
-        let mut failure = Error::MissingCapture(id);
-        for snapshot in snapshots {
-            if !valid_tags(&snapshot, id, dataset, "complete") {
-                return Err(Error::RecordIntegrity(snapshot.id));
-            }
-            let scratch = Scratch::new(parent)?;
-            let report = match self.verify_complete(&snapshot.id, &copy.bytes, &scratch.0) {
-                Ok(report) => report,
-                Err(error) => {
-                    failure = error;
-                    continue;
-                }
-            };
-            match install_restore(&scratch.0, &destination, &snapshot.id, report) {
-                Err(error @ Error::Tree { .. }) => failure = error,
-                result => return result,
-            }
+        let inventory = self.inventory()?;
+        let (complete, markers) = snapshots_by_role(&inventory, id);
+        let first = markers.first().ok_or(Error::MissingCapture(id))?;
+        let copy = self.checked_record(first)?;
+        for marker in markers.iter().skip(1) {
+            compare_record(&marker.id, &copy, &self.checked_record(marker)?)?;
         }
-        Err(failure)
+        let snapshot = complete.first().ok_or(Error::MissingCapture(id))?;
+        let manifest = self.check_complete(&snapshot.id, &copy, None)?;
+        for alternate in complete.iter().skip(1) {
+            self.check_complete(&alternate.id, &copy, None)?;
+        }
+        let scratch = Scratch::new(parent)?;
+        let report = self.materialize(&snapshot.id, &copy, &manifest, &scratch.0)?;
+        install_restore(&scratch.0, &destination, &snapshot.id, report)
     }
 
-    /// Forgets one exact, unpublished complete snapshot. Serialize this with
-    /// publication of the same capture. Pruning is a separate maintenance operation.
+    /// Forgets one exact, unpublished complete snapshot. Pruning is separate.
     ///
     /// # Errors
     ///
-    /// Returns an error if the snapshot is missing, ineligible or published, or
-    /// if Restic fails. Invalid IDs cannot be passed to this method.
+    /// Returns an error if the snapshot is missing, ineligible or published.
     pub fn forget_unpublished(&self, id: &SnapshotId) -> ResultOf<()> {
         self.operation(|| {
-            let snapshots = self.cli.snapshots(&[id.as_str()])?;
-            let target = snapshots
+            let _lock = index::lock(&self.published_index)?;
+            let inventory = self.inventory()?;
+            let target = inventory
                 .iter()
                 .find(|snapshot| snapshot.id == *id)
                 .ok_or_else(|| Error::CleanupRefused(id.clone()))?;
@@ -628,7 +873,8 @@ impl Repository {
                 return Err(Error::CleanupRefused(id.clone()));
             };
             if !valid_tags(target, capture, dataset, "complete")
-                || !self.tagged("record", None, Some(capture))?.is_empty()
+                || !snapshots_by_role(&inventory, capture).1.is_empty()
+                || index::read(&self.published_index)?.contains(&capture)
             {
                 return Err(Error::CleanupRefused(id.clone()));
             }
@@ -637,8 +883,68 @@ impl Repository {
     }
 }
 
+fn write_record(meta: &Path, record: &CaptureRecord, bytes: &str) -> Result<(), Error> {
+    fs::create_dir(meta)?;
+    fs::write(meta.join("record"), bytes)?;
+    fs::write(meta.join("record.digest"), sidecar(record)?)?;
+    Ok(())
+}
+
+fn decode_record_copy(id: &SnapshotId, bytes: Vec<u8>, digest: &[u8]) -> Result<RecordCopy, Error> {
+    let token = text(digest)?
+        .strip_suffix('\n')
+        .ok_or_else(|| Error::RecordIntegrity(id.clone()))?;
+    let expected = decode_digest(token).map_err(|_| Error::RecordIntegrity(id.clone()))?;
+    let record = decode_record(text(&bytes)?)?;
+    let actual = record_digest(&record, expected.algorithm)?;
+    if expected != actual.0 {
+        return Err(allowlist::bad(
+            id,
+            "record digest",
+            &expected.to_string(),
+            &actual.to_string(),
+        ));
+    }
+    if bytes != encode_record(&record)?.as_bytes() {
+        return Err(Error::RecordIntegrity(id.clone()));
+    }
+    Ok(RecordCopy { record, bytes })
+}
+
+fn compare_record(
+    id: &SnapshotId,
+    wanted: &RecordCopy,
+    observed: &RecordCopy,
+) -> Result<(), Error> {
+    if wanted.bytes != observed.bytes {
+        let expected = record_digest(&wanted.record, HashAlgorithm::Sha256)?.to_string();
+        let actual = record_digest(&observed.record, HashAlgorithm::Sha256)?.to_string();
+        return Err(allowlist::bad(id, "record", &expected, &actual));
+    }
+    Ok(())
+}
+
+fn validate_objects(
+    id: &SnapshotId,
+    record: &CaptureRecord,
+    manifest: &Manifest,
+    observations: Option<&[u8]>,
+) -> Result<(), Error> {
+    let observations = observations
+        .map(|bytes| decode_observations(text(bytes)?).map_err(Error::from))
+        .transpose()?;
+    validate_capture(record, manifest, observations.as_ref()).map_err(|error| {
+        allowlist::bad(
+            id,
+            "capture objects",
+            "digests and observations matching the record",
+            &format!("{error:?}"),
+        )
+    })
+}
+
 fn tags(id: CaptureId, dataset: DatasetId, role: &str) -> String {
-    format!("dirt-v1,dirt-capture={id},dirt-dataset={dataset},dirt-role={role}")
+    format!("dirt,dirt-layout=2,dirt-v1,dirt-capture={id},dirt-dataset={dataset},dirt-role={role}")
 }
 
 fn tag_id<T: std::str::FromStr>(snapshot: &Snapshot, prefix: &str) -> Option<T> {
@@ -651,19 +957,53 @@ fn tag_id<T: std::str::FromStr>(snapshot: &Snapshot, prefix: &str) -> Option<T> 
 }
 
 fn valid_tags(snapshot: &Snapshot, id: CaptureId, dataset: DatasetId, role: &str) -> bool {
-    tags(id, dataset, role)
-        .split(',')
-        .all(|tag| snapshot.tags.iter().any(|value| value == tag))
-        && ["dirt-capture=", "dirt-dataset=", "dirt-role="]
-            .into_iter()
-            .all(|prefix| {
-                snapshot
-                    .tags
-                    .iter()
-                    .filter(|tag| tag.starts_with(prefix))
-                    .count()
-                    == 1
+    snapshot.tags.len() == 6
+        && tags(id, dataset, role)
+            .split(',')
+            .all(|tag| snapshot.tags.iter().any(|value| value == tag))
+}
+
+fn role(snapshot: &Snapshot, role: &str) -> bool {
+    snapshot
+        .tags
+        .iter()
+        .any(|tag| tag.strip_prefix("dirt-role=") == Some(role))
+}
+
+fn snapshots_by_role(inventory: &[Snapshot], id: CaptureId) -> (Vec<&Snapshot>, Vec<&Snapshot>) {
+    let mut complete = Vec::new();
+    let mut record = Vec::new();
+    for snapshot in inventory
+        .iter()
+        .filter(|snapshot| tag_id(snapshot, "dirt-capture=") == Some(id))
+    {
+        if role(snapshot, "complete") {
+            complete.push(snapshot);
+        }
+        if role(snapshot, "record") {
+            record.push(snapshot);
+        }
+    }
+    (complete, record)
+}
+
+fn check_published(ids: &BTreeSet<CaptureId>, inventory: &[Snapshot]) -> Result<(), Error> {
+    let missing: Vec<_> = ids
+        .iter()
+        .filter_map(|capture| {
+            let (complete, record) = snapshots_by_role(inventory, *capture);
+            (complete.is_empty() || record.is_empty()).then_some(MissingPair {
+                capture: *capture,
+                complete_missing: complete.is_empty(),
+                record_missing: record.is_empty(),
             })
+        })
+        .collect();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::MissingPublished(missing))
+    }
 }
 
 fn text(bytes: &[u8]) -> Result<&str, Error> {
@@ -674,65 +1014,6 @@ fn sidecar(record: &CaptureRecord) -> Result<String, Error> {
     let digest = record_digest(record, HashAlgorithm::Sha256)?;
     let (algorithm, hex) = digest_parts(&digest.0)?;
     Ok(format!("{algorithm}:{hex}\n"))
-}
-
-fn apply_manifest_metadata(root: &Path, manifest: &Manifest) -> Result<Report, Error> {
-    let mut applications = Report::default();
-    // Canonical manifest order places every directory ahead of its descendants.
-    for entry in manifest.entries().iter().rev() {
-        let local = local_path(root, &entry.path);
-        let current = fs::symlink_metadata(&local)?;
-        let actual = Ownership {
-            uid: current.uid(),
-            gid: current.gid(),
-        };
-        if let Some(expected) = entry.metadata.owner.filter(|owner| *owner != actual) {
-            match dirt_platform::set_owner(&local, expected) {
-                Ok(()) => {
-                    // A successful chown can clear set-ID bits.
-                    if let Some(mode) = entry.metadata.mode.filter(|_| !current.is_symlink()) {
-                        dirt_platform::set_mode(&local, mode)?;
-                    }
-                }
-                Err(PlatformError::Filesystem { source, .. })
-                    if source.kind() == io::ErrorKind::PermissionDenied => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
-        if let Some(expected) = &entry.metadata.xattrs {
-            for error in dirt_platform::apply_xattrs(&local, expected)? {
-                match error {
-                    PlatformError::Filesystem {
-                        field: dirt_platform::Field::Xattr(name),
-                        operation,
-                        source,
-                        ..
-                    } => {
-                        applications.difference(
-                            &entry.path,
-                            Field::XattrApplication {
-                                name,
-                                operation,
-                                reason: source.kind(),
-                            },
-                        );
-                    }
-                    other => return Err(other.into()),
-                }
-            }
-            let mtime = entry
-                .metadata
-                .mtime
-                .unwrap_or(dirt_core::manifest::Timestamp {
-                    seconds: current.mtime(),
-                    nanoseconds: u32::try_from(current.mtime_nsec()).map_err(io::Error::other)?,
-                });
-            dirt_platform::set_mtime(&local, mtime)?;
-        }
-    }
-    let mut report = tree::verify(root, manifest, &PlatformXattrs)?;
-    report.differences.extend(applications.differences);
-    Ok(report)
 }
 
 fn require_exact(
@@ -770,91 +1051,6 @@ fn install_restore(
     }
     check_destination(destination)?;
     fs::rename(root.join("data"), destination)?;
-    Ok(report)
-}
-
-fn local_path(root: &Path, path: &EntryPath) -> PathBuf {
-    let mut local = root.to_path_buf();
-    for component in path.components() {
-        local.push(std::ffi::OsStr::from_bytes(component));
-    }
-    local
-}
-
-fn owner(root: &Path, path: &EntryPath) -> io::Result<(Ownership, u64)> {
-    let meta = fs::symlink_metadata(local_path(root, path))?;
-    Ok((
-        Ownership {
-            uid: meta.uid(),
-            gid: meta.gid(),
-        },
-        meta.ino(),
-    ))
-}
-
-fn check_mapped(path: &EntryPath, owner: Ownership, identity: Identity) -> Result<(), Error> {
-    if identity.uid != 0 && (identity.uid != owner.uid || identity.gid != owner.gid) {
-        return Err(Error::UnmappedOwnership {
-            path: path.clone(),
-            owner,
-        });
-    }
-    Ok(())
-}
-
-// encoding/json (used by Restic) replaces each invalid UTF-8 byte with U+FFFD.
-// Match that spelling together with the Linux inode so colliding spellings or
-// hardlinked raw names can be checked individually.
-fn snapshot_name(path: &EntryPath) -> String {
-    let mut name = String::from("/data");
-    for component in path.components() {
-        name.push('/');
-        let mut remaining = component.as_slice();
-        while !remaining.is_empty() {
-            match std::str::from_utf8(remaining) {
-                Ok(valid) => {
-                    name.push_str(valid);
-                    break;
-                }
-                Err(error) => {
-                    let (valid, invalid) = remaining.split_at(error.valid_up_to());
-                    name.push_str(&String::from_utf8_lossy(valid));
-                    name.push(char::REPLACEMENT_CHARACTER);
-                    remaining = &invalid[1..];
-                }
-            }
-        }
-    }
-    name
-}
-
-fn compare_snapshot_owners(
-    data: &Path,
-    manifest: &Manifest,
-    stored: Vec<(String, u64, Ownership)>,
-) -> Result<Report, Error> {
-    let mut by_entry = BTreeMap::<_, Vec<_>>::new();
-    for (name, inode, owner) in stored {
-        by_entry.entry((name, inode)).or_default().push(owner);
-    }
-    let mut report = Report::default();
-    for entry in manifest.entries() {
-        let (staged, inode) = owner(data, &entry.path)?;
-        let expected = entry.metadata.owner.unwrap_or(staged);
-        let key = (snapshot_name(&entry.path), inode);
-        if let Some(actual) = by_entry.get_mut(&key).and_then(Vec::pop) {
-            if expected != actual {
-                report.difference(&entry.path, Field::Ownership { expected, actual });
-            }
-        } else {
-            report.difference(&entry.path, Field::Missing);
-        }
-    }
-    if by_entry.values().any(|remaining| !remaining.is_empty()) {
-        return Err(Error::Protocol(
-            "unexpected entry or inode in stored ownership listing",
-        ));
-    }
     Ok(report)
 }
 

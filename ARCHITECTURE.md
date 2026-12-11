@@ -1,6 +1,6 @@
 # Dirt architecture
 
-Dirt (DIrectory Revision Tree) captures, preserves and restores opaque filesystem states independently of storage backend. The first buildout is local-only Rust on Linux/Windows x86-64 and ARM64 and macOS ARM64. Restic and Git native executables are the initial engines. This document records owner directions and provisional contracts, not implemented capabilities. See [decision register](docs/planning/OPEN_DECISIONS.md), [roadmap](docs/planning/ROADMAP.md) and [experiment registry](docs/experiments/EXPERIMENT_PLAN.md). Latest issue decisions supersede earlier recovered requirements.
+Dirt (DIrectory Revision Tree) captures, preserves and restores opaque filesystem states independently of storage backend. The first buildout is local-only Rust on Linux/Windows x86-64 and ARM64 and macOS ARM64. Restic and Git native executables are the initial engines. This document records owner directions and provisional contracts and identifies implemented capabilities. See [decision register](docs/planning/OPEN_DECISIONS.md), [roadmap](docs/planning/ROADMAP.md) and [experiment registry](docs/experiments/EXPERIMENT_PLAN.md). Latest issue decisions supersede earlier recovered requirements.
 
 ## Scope and non-goals
 
@@ -22,7 +22,18 @@ A dirt instance manages external native repositories through adapters. Separate 
 
 Many datasets may share a repository; multiple repositories (including on the same drive) may serve a dataset. Desired placement is many-to-many per capture, independent of verified actual availability. Pending captures inherit predecessor's desired selection by default, configurable before capture; root defaults configurable. No implicit redirection to unauthorized targets. Require durable complete storage for success; define multi-destination partial-success semantics in #15. Dataset defaults are conveniences, not constraints. Local removal must not rewrite history.
 
-Backend compatibility planning encodes/decodes the abstract state losslessly within the supported profile; physical layout is an efficiency decision. Independent Git refs/root commits and Restic single/paired snapshots are candidates (#16), not requirements. Retaining F must not require ancestor A's unique data. Git object staging for remote pushes may be substantial. Support repository reconstruction of its captures and known ancestry without original local catalog. Shared native credentials are not per-dataset authorization; distinguish dedicated, shared managed namespace and foreign read-only/import access; avoid maintenance of unmanaged data. Local or remote storage endpoints do not require a dirt process at the physical storage host. Cross-backend conversion is experimental/follow-up, not required for 1.0.
+Backend compatibility planning encodes/decodes the abstract state losslessly within the supported profile; physical layout is an efficiency decision. Independent Git refs and root commits remain a candidate (#16). Retaining F must not require ancestor A's unique data. Git object staging for remote pushes may be substantial. Support repository reconstruction of its captures and known ancestry without original local catalog. Shared native credentials are not per-dataset authorization; distinguish dedicated, shared managed namespace and foreign read-only/import access; avoid maintenance of unmanaged data. Local or remote storage endpoints do not require a dirt process at the physical storage host. Cross-backend conversion is experimental/follow-up, not required for 1.0.
+
+The Linux Restic adapter implements the level-2 paired layout approved in
+#51. Complete snapshots use digest-sharded opaque blobs under `/data` and
+the authoritative manifest, capture record and optional observations under
+`/meta`. A verified record snapshot marks publication. Both use independent
+native host tokens and mirror the record's capture time. Reads cross-check
+the native representation against the logical objects, and a caller-owned
+local index detects deleted publications. Restore materializes a verified
+manifest into an explicit destination using the platform crate. Decision 19
+accepts Restic's runtime window and staging ctime, inode and device ID as
+residual metadata. See the [adapter documentation](crates/dirt-restic/README.md).
 
 ## Source acquisition and filesystem contract
 

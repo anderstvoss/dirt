@@ -5,11 +5,9 @@
 - Generate random UUIDv4 capture IDs ([issue #51, decision 13](https://github.com/anderstvoss/dirt/issues/51#decisions-owner-2026-12-10)).
 - Reapply manifest mode bits safely after a successful ownership change on Linux.
 - Add the Linux platform crate for OS randomness, owner name observations, birth time and raw xattrs.
-- Stage Restic captures with a native reflink and sparse copier, and restore xattrs from the verified manifest.
-- Publish and verify Linux captures in Restic and rebuild catalogs from record snapshots alone.
-- Hide Restic staging paths by default and report ownership and xattr application differences on successful restores.
-- Use a neutral account name and UTC timestamps in private Restic snapshots while preserving numeric ownership.
-- Reuse the caller's persistent Restic cache across private backups.
+- Store Linux Restic captures as level-2 digest-sharded blobs with manifest-authoritative restore, and include an independent Python recovery script.
+- Verify raw Restic headers and tree metadata, mirror nanosecond capture time, and use independent snapshot and lock host tokens.
+- Initialize and enroll neutral Restic installation keys, and report missing publications through a rebuildable local index.
 - Print canonical tagged digests and escaped entry paths in error messages.
 - Validate capture references and observation keys against the manifest, and publish complete captures with the record last.
 - Encode and store per-capture birth times and observed account names in a separate v1 object linked by digest from the record.

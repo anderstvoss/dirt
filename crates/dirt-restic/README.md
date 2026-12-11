@@ -1,163 +1,132 @@
 # Restic adapter
 
-The Linux adapter requires Restic 0.20.0 or later, GNU coreutils, and
-util-linux `unshare`, `mount` and `setpriv` for private backups. Pass a
-repository location, a user-supplied password file or command, and a
-private scratch parent on a compatible filesystem. Password commands
-and path-based backend locators should use absolute paths. Each public
-operation probes and reports the Restic version.
+The Linux adapter uses Restic 0.20.0 or later. Level 2 requires a mount and UTS
+namespace, and an unprivileged user namespace when running as a regular user.
+It uses util-linux `unshare`, `mount`, and `setpriv` plus GNU coreutils. A
+namespace setup failure returns `NamespaceUnavailable`.
 
-## Private backup paths
+## Storage and recovery
 
-The adapter bind-mounts the staging directory at the existing, empty
-`/srv` directory in a private mount namespace. This fixed location is
-independent of the account and scratch location. It needs no directory
-creation in the host's root filesystem, and the mount disappears with
-the namespace. Restic backs up `.` from there, so `paths` contains exactly
-`["/srv"]` and the snapshot trees still have `/data` and `/meta` roots.
-Native recovery uses `restic restore <id> --include /data`. The input-path
-check applies to the complete and record backups.
+A complete snapshot holds `/data` and `/meta`. File payloads live under
+`/data/<first two hex digits>/<lowercase SHA-256>`, once per distinct
+nonempty payload. Directories, empty files, symlinks, hardlink groups and all
+captured filesystem metadata are represented by the manifest. `/meta` holds
+the record, its digest sidecar, the manifest, optional observations, and a
+README with a Python 3 standard-library recovery script. A publication
+marker has the same two roots, with empty `/data` and the record and digest in
+`/meta`. Level-1 snapshots return a typed unsupported-layout error.
 
-The private namespace also bind-mounts synthetic `passwd` and `group`
-files over their standard Linux locations. Restic 0.20.0 uses Go's
-`os/user.Current`; setting environment variables alone left the native
-account name in the snapshot on the tested build. The synthetic entries
-resolve the existing numeric UID and primary GID to `dirt`. The process
-uses `USER=dirt`, `LOGNAME=dirt`, and a neutral `HOME`. Use explicit
-credentials or configuration for backend helpers that ordinarily
-search the user's home directory.
+A publish requires a quiescent source matching the supplied manifest. The
+adapter verifies the view, stages blobs by reflink or extent copy, and hashes
+each staged payload. It reads back and verifies the complete snapshot before
+writing a pending record. Successful pending readback precedes the tag
+operation that publishes the marker. Exit 3 can leave an orphan snapshot
+and never publishes a marker. The verification compares native fields and
+the blob inventory with the digest-verified capture objects.
 
-The repository handle resolves the cache directory before the namespace
-changes `HOME`. `Repository::with_cache_dir` takes precedence, followed by
-absolute `RESTIC_CACHE_DIR`, `$XDG_CACHE_HOME/restic`, and
-`$HOME/.cache/restic`. Empty and relative environment values are skipped.
-Restic receives the same absolute `RESTIC_CACHE_DIR` for private backups
-and repository reads, so the cache persists across backups. Cache paths
-must be outside the source tree and accessible after the private mounts.
-The cache is local and its path is excluded from snapshot metadata.
+Restore takes an explicit destination, restores the native trees privately,
+and verifies every blob before assembling the filesystem tree next to the
+destination. The manifest supplies the raw names, links, ownership, modes,
+xattrs and nanosecond mtimes. A successful report can contain ownership and
+xattr application differences that callers must surface. Content differences,
+unverified required fields, or other metadata differences prevent
+installation. Source xattrs are never written into native Restic nodes.
+The manifest also determines which xattrs are required. Observations remain
+a separate object and may contain observed account names and birth times.
 
-If no directory resolves, each backup uses its own cache in scratch and
-read operations run without a cache. Those operations may reread repository
-metadata and the cost grows with repository size.
+Restic restore requests `--sparse`, which can turn long zero runs into
+holes. The Linux materializer keeps the resulting extents on its copy
+fallback. Exact physical allocation and original hole boundaries are
+outside the manifest.
 
-Before publication, both backups must report the expected input path,
-the original numeric UID/GID, the hostname `dirt`, no exclude patterns,
-and UTC timestamps. Private backups must also report username `dirt`.
+## Private namespaces and credentials
 
-Non-root backups use `--user --map-current-user --keep-caps --mount`,
-and drop the namespace capabilities before starting Restic. The adapter
-rejects source entries with a different UID or primary GID before backup.
-Root backups use a mount namespace and the original UID/GID mappings.
-After backup, the adapter compares the stored UID and GID of every
-manifest entry with the manifest or, for an unspecified owner, with the
-staged entry.
+The backup namespace mirrors absolute host paths inside a private root so
+Restic sees exact `/data` and `/meta` roots without needing host mount points
+or an empty `/srv`. Those two paths are reserved during backup. Use absolute
+paths for local repository locators, password files and executables used by
+backend helpers. Use explicit credentials or configuration where helpers
+normally search the account's home directory.
 
-Repository and credential paths, the scratch directory, and the binary and
-working directory must remain accessible outside the mount point. The
-adapter checks direct paths and aliases. It requires an empty `/srv` to
-avoid shadowing indirect dependencies of opaque commands and backends.
+Every repository command enters the namespace with synthetic `passwd` and
+`group` for UID/GID 0 named `dirt`, neutral `HOME`, and `TZ=UTC`. Non-root
+callers map to zero and drop namespace capabilities before running Restic.
+Backup and read lock hostnames have independent 128-bit random `dirt-` tokens
+per invocation. Restic 0.20.0 considers a lock stale once its timestamp is
+more than **30 minutes** old. Running operations refresh locks. A crashed
+run's lock becomes eligible for ordinary stale-lock cleanup by age.
+Never use `restic unlock --remove-all` for dirt locks.
 
-A missing or unavailable namespace returns `Error::NamespaceUnavailable`.
-A caller may choose `allow_visible_backup_identity(true)` to back up
-directly if namespace setup is unavailable. This exposes the absolute
-scratch path and native account name to readers of the repository.
-Shadowing and backup or verification failures still return errors.
-Restore, listing and other reads use Restic directly and require no
-namespace tools.
+The cache resolves before the namespace changes `HOME`. The precedence is
+`Repository::with_cache_dir`, absolute `RESTIC_CACHE_DIR`, absolute
+`$XDG_CACHE_HOME/restic`, then absolute `$HOME/.cache/restic`. With no cache
+directory the commands run uncached. Keep the cache and the local index
+outside the source tree.
 
-### Snapshot metadata inventory
+A dedicated store is preferred. Call `Repository::init` with the new
+installation password file and local key-ID output path. Restic 0.20.0
+`init` has no label flags. Dirt initializes with the handle's bootstrap
+credentials, creates and verifies a key using `key add --user dirt --host
+dirt`, records its ID and removes the specific bootstrap key it observed
+from that init. For an existing store, call `enroll` with its authorized
+credentials. It adds a key and leaves existing keys in place. Use a handle
+configured with the installation credentials for subsequent operations.
+Dirt saves only the key ID. `KeyReport` and `key_warnings` surface other
+non-neutral keys by ID without failing on their account or host labels.
+Key-file labels and creation times are visible to the storage provider.
 
-Inventory from a synthetic complete snapshot and its promoted record
-using Restic 0.20.0. `restic snapshots --json` includes every field shown
-here when present. `restic cat snapshot <id>` omits the list-only `id`
-and `short_id`, which are derived from the snapshot object ID.
+## Snapshot and tree metadata
 
-| Field | Placeholder or default | Meaning and privacy treatment |
-| --- | --- | --- |
-| `username` | `<account>` → `dirt` | Native account name is replaced for private backups. |
-| `hostname` | `<host>` → `dirt` | Fixed label supplied to Restic. |
-| `paths` | `["<staging-path>"]` → `["/srv"]` | Private backups use a fixed input path. The tree retains native `/data` and `/meta`. |
-| `uid`, `gid` | `<uid>`, `<gid>` | Real numeric identity. Restic omits zero values. |
-| `time`, `summary.backup_start`, `summary.backup_end` | `<UTC timestamp>` | Backup timing is retained. The local timezone offset is removed. |
-| `excludes` | `<absent>` | Patterns could disclose names or paths. The adapter supplies none and rejects a nonempty list. |
-| `program_version` | `<Restic version>` | Backend version retained for interpretation. |
-| `id`, `short_id`, `tree` | `<snapshot ID>`, `<short ID>`, `<tree ID>` | Native object identifiers. |
-| `original` | `<previous snapshot ID>` | Present on the promoted record in the observed output. |
-| `parent` | `<absent>` | Full-read backups use no parent. |
-| `tags` | `<capture tags>` | Capture and dataset UUIDs, format, and publication role. |
-| Other `summary` fields | `<counts and byte totals>` | `files_new`, `files_changed`, `files_unmodified`, `dirs_new`, `dirs_changed`, `dirs_unmodified`, `data_blobs`, `tree_blobs`, `data_added`, `data_added_packed`, `total_files_processed`, `total_bytes_processed`. |
+The adapter checks raw JSON after each backup and retag and validates native
+copies again when reading. Unexpected fields fail closed.
 
+| Field | Value |
+| --- | --- |
+| `username` | `dirt`. |
+| `hostname` | Independent 128-bit random lowercase hexadecimal token prefixed by `dirt-` for each complete and record backup. |
+| `paths` | Exactly `["/data","/meta"]`. |
+| `time` | The record's UTC capture time at nanosecond precision in Restic 0.20.0. |
+| `tags` | `dirt`, `dirt-layout=2`, `dirt-v1`, capture ID, dataset ID and role. |
+| `uid`, `gid`, `excludes` | Absent. |
+| `tree`, `parent`, `original` | Native IDs. A locally available verified first parent is passed explicitly. Retag records the pending snapshot's ID. Listing adds `id` and `short_id`. |
+| `program_version` | Restic version. |
+| `summary.backup_start`, `summary.backup_end` | Actual UTC backup window. Both must fall on or after capture, in order, within seven days. The backup window and duration are a residual accepted in decision 19 and visible to password holders. |
+| Other `summary` fields | Unsigned Restic counters for files, directories, blobs, and added and processed bytes. |
+| Tree `name`, `type`, `content`, `subtree`, `size` | Allowlisted role-specific names, file or directory types, and native chunk IDs, subtree IDs and file lengths. |
+| Tree `mode`, `mtime`, `atime`, `uid`, `gid`, `user`, `group` | File mode 0400, directory mode 0500, Unix epoch, numeric zero, and `dirt` or empty account labels. Native xattrs are absent. |
+| Tree `links` | One for regular files. Absent for directories. |
+| Tree `ctime`, `inode`, `device_id` | Staging-copy values. Accepted residuals under decision 19. |
 
-## Verification and publication
+## Shared stores and capture-loss detection
 
-Supply a quiescent source and a validated manifest from the same view.
-The Linux acquisition provider uses descriptor-relative traversal. It tries
-reflink first, falls back to copying sparse data extents, and preserves raw
-names, links and filesystem metadata where permitted. The adapter verifies
-the staged copy against the manifest before backup. Acquisition requires a
-quiescent source tree.
-Restic backups use `--force` in place of a parent.
+`restic snapshots --host <yours>` and `restic forget --host <yours>` hide dirt
+snapshots for your regular backups. Under default grouping, ordinary keep
+rules retain dirt snapshots because each snapshot has an independent host.
+Deletion by snapshot ID, changing grouping with `--group-by ''`, or using
+`--unsafe-allow-remove-all` with a filter can still remove dirt snapshots.
+The adapter only exposes explicit cleanup of a full unpublished complete
+snapshot ID.
 
-The record carries the source acquisition start time. Restic's native time
-fields still reflect the timing of its own backup operations.
+Supply a path to the local plaintext published-ID index. Publish and
+`list_records` check the whole index for both complete and record snapshots
+and return every missing pair by capture ID. The index uses atomic replacement
+and a local file lock. `rebuild_published_index` deliberately resets the
+baseline to the verified pairs still in the store. Serialize writes from
+different installations and foreign tools for a given capture. Coordination
+of the local index with a crash between remote publication and local commit
+is part of the journal work in #15.
 
-The complete snapshot is written first. A second backup contains only
-the record and digest. It has a pending role until a successful backup
-and record readback, then an explicit retag publishes it. A Restic
-failure with a snapshot ID returns that ID. Listing uses only published
-records and their digest sidecars. Rebuild needs neither manifest nor
-file payload. Native IDs are locators and can change on retag or copy.
+## Verification on Linux
 
-Restore uses private staging next to the destination. Restic runs with
-`--exclude-xattr '**'` and restores the payload and other filesystem
-metadata. The adapter validates the manifest against the digest referenced
-by the record and reconciles those xattrs as raw bytes outside the private
-backup namespace, after applying numeric ownership. It sets mtime after
-xattrs and verifies the result. The native snapshot retains Restic's
-best-effort xattr copy for manual recovery.
-
-A report with no differences or unverified fields means the restored fields
-matched the manifest. The adapter can install a tree with individually
-reported ownership or xattr application differences. Callers must surface
-these differences and any declared visibility limits. A content difference,
-unexplained xattr mismatch, other metadata difference, or unreadable required
-field prevents installation. Publication always requires exact readback.
-
-Entries with an omitted manifest xattr field make no xattr fidelity claim.
-Birth times and owner names are observations. The manifest does not describe
-physical allocation or inode flags. Acquisition preserves sparse extents,
-and Restic restore requests sparse output.
-
-Serialize mutation for a given capture across callers and foreign tools.
-The transaction journal and cross-process locks are tracked in #15. An
-interrupted pending record is ignored by listing. The explicit
-`forget_unpublished` operation accepts only a full complete snapshot ID
-with no publication marker. Prune and maintenance cleanup of pending
-records are separate operator decisions. Repository-wide Restic
-retention can protect these snapshots with `--keep-tag dirt-v1`.
-
-## Tests with Restic
+Ordinary tests use synthetic trees and JSON and execute the embedded recovery
+script with Python 3. They require no Restic installation or namespaces.
 
 ```sh
-DIRT_TEST_RESTIC="$(command -v restic)" cargo test --locked -p dirt-restic --test restic -- --ignored
+DIRT_TEST_RESTIC="$(command -v restic)" cargo test --locked -p dirt-restic -- --ignored
 ```
 
-Tests create synthetic repositories beneath `TMPDIR`. Run them as a
-regular user with unprivileged user namespaces enabled, an empty `/srv`,
-and membership in a secondary group for the foreign-group fixture. The
-normal Rust test jobs run unit tests without invoking Restic or mounting.
-The opt-in CI suite would also need a checksum-verified Linux Restic
-binary and a suitable Linux runner.
-
-
-Privileged xattr tests use a separate invocation, as real root in the initial
-user namespace. Give the runner an ext4 scratch filesystem, the verified
-Restic binary, an empty `/srv` mount point for the private mount namespace,
-`CAP_SYS_ADMIN` and `CAP_SETFCAP`, and an active SELinux policy. The policy
-must allow reading, setting and restoring an alternate valid context
-supplied by `DIRT_TEST_SELINUX_LABEL`. Run only the privileged tests in that
-invocation.
-
-```sh
-DIRT_TEST_RESTIC="$(command -v restic)" cargo test --locked -p dirt-restic --test restic root_ -- --ignored --nocapture
-```
+Use a checksum-verified Restic binary, ext4 scratch, unprivileged user
+namespaces, and a secondary group for the ordinary-user fixtures. Privileged
+xattr cases require real root in the initial user namespace, CAP_SYS_ADMIN,
+CAP_SETFCAP and an active SELinux policy. Supply a valid alternate context
+with `DIRT_TEST_SELINUX_LABEL` where the policy permits relabeling.

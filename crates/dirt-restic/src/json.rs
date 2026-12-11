@@ -10,7 +10,8 @@ pub(crate) enum Value {
     Number(String),
     Array(Vec<Self>),
     Object(BTreeMap<String, Self>),
-    Other,
+    Null,
+    Boolean(bool),
 }
 
 impl Value {
@@ -31,6 +32,13 @@ impl Value {
     pub(crate) fn unsigned<T: std::str::FromStr>(&self) -> Option<T> {
         match self {
             Self::Number(value) => value.parse().ok(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn boolean(&self) -> Option<bool> {
+        match self {
+            Self::Boolean(value) => Some(*value),
             _ => None,
         }
     }
@@ -168,7 +176,13 @@ impl Reader<'_> {
                     let value = this.value(depth + 1)?;
                     Ok((key, value))
                 })?;
-                Ok(Value::Object(fields.into_iter().collect()))
+                let mut object = BTreeMap::new();
+                for (key, value) in fields {
+                    if object.insert(key, value).is_some() {
+                        return Err(InvalidJson);
+                    }
+                }
+                Ok(Value::Object(object))
             }
             Some('-' | '0'..='9') => {
                 let before = self.0;
@@ -177,7 +191,9 @@ impl Reader<'_> {
                     before[..before.len() - self.0.len()].to_owned(),
                 ))
             }
-            _ if self.take("true") || self.take("false") || self.take("null") => Ok(Value::Other),
+            _ if self.take("true") => Ok(Value::Boolean(true)),
+            _ if self.take("false") => Ok(Value::Boolean(false)),
+            _ if self.take("null") => Ok(Value::Null),
             _ => Err(InvalidJson),
         }
     }

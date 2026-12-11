@@ -345,7 +345,13 @@ impl Copier {
         .map(File::from)
         .map_err(|error| filesystem_error("create", &entry.destination, Field::Content, error))?;
         if fs::ioctl_ficlone(&destination, &source).is_err() {
-            copy_extents(&mut source, &mut destination, before, entry)?;
+            copy_extents(
+                &mut source,
+                &mut destination,
+                before,
+                &entry.source,
+                &entry.destination,
+            )?;
         }
         self.fd_metadata(
             &source,
@@ -409,14 +415,14 @@ impl Copier {
     ) -> Result<(), PlatformError> {
         let (uid, gid) = owner_ids(dst_path, owner(before))?;
         self.ownership(fs::fchown(destination, Some(uid), Some(gid)), dst_path)?;
-        fs::fchmod(destination, Mode::from_bits_truncate(before.st_mode))
-            .map_err(|error| filesystem_error("set", dst_path, Field::Mode, error))?;
         self.attributes(
             Target::Descriptor(source.as_fd()),
             Target::Descriptor(destination.as_fd()),
             src_path,
             dst_path,
         )?;
+        fs::fchmod(destination, Mode::from_bits_truncate(before.st_mode))
+            .map_err(|error| filesystem_error("set", dst_path, Field::Mode, error))?;
         fs::futimens(
             destination,
             &times(before.st_mtime, nanos(before.st_mtime_nsec)),
@@ -476,22 +482,75 @@ fn nanos(value: u64) -> i64 {
     i64::try_from(value).unwrap_or_default()
 }
 
+pub(crate) fn copy_payload(source: &Path, destination: &Path) -> Result<(), PlatformError> {
+    let input =
+        |operation, error: io::Error| filesystem_error(operation, source, Field::Content, error);
+    let pinned = fs::open(source, PIN, Mode::empty())
+        .map(File::from)
+        .map_err(|error| input("pin file", error.into()))?;
+    let before = stat(&pinned, source)?;
+    if FileType::from_raw_mode(before.st_mode) != FileType::RegularFile {
+        return Err(PlatformError::SpecialFile {
+            path: source.to_owned(),
+        });
+    }
+    let mut input_file = fs::open(
+        proc_path(&pinned),
+        OFlags::RDONLY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map(File::from)
+    .map_err(|error| input("read file", error.into()))?;
+    let mut output_file = fs::open(
+        destination,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )
+    .map(File::from)
+    .map_err(|error| filesystem_error("create file", destination, Field::Content, error))?;
+    if fs::ioctl_ficlone(&output_file, &input_file).is_err() {
+        match copy_extents(
+            &mut input_file,
+            &mut output_file,
+            &before,
+            source,
+            destination,
+        ) {
+            Err(PlatformError::SparseExtentsUnavailable { .. }) => {
+                // The manifest defines exact bytes, regardless of allocation.
+                use io::Seek as _;
+                let output =
+                    |error| filesystem_error("copy file", destination, Field::Content, error);
+                input_file
+                    .rewind()
+                    .map_err(|error| input("rewind file", error))?;
+                output_file.rewind().map_err(output)?;
+                output_file.set_len(0).map_err(output)?;
+                io::copy(&mut input_file, &mut output_file).map_err(output)?;
+            }
+            result => result?,
+        }
+    }
+    unchanged(&before, &stat(&pinned, source)?, source)
+}
+
 fn copy_extents(
     source: &mut File,
     destination: &mut File,
     before: &Stat,
-    entry: &Entry<'_>,
+    source_path: &Path,
+    destination_path: &Path,
 ) -> Result<(), PlatformError> {
     use io::{Read as _, Write as _};
-    let input_error = |error| filesystem_error("copy extent", &entry.source, Field::Content, error);
+    let input_error = |error| filesystem_error("copy extent", source_path, Field::Content, error);
     let output_error = |error: io::Error| {
-        filesystem_error("write extent", &entry.destination, Field::Content, error)
+        filesystem_error("write extent", destination_path, Field::Content, error)
     };
     let length = u64::try_from(before.st_size)
         .map_err(|_| input_error(io::ErrorKind::InvalidData.into()))?;
     let extents_error = |error: Errno| match error {
         Errno::INVAL | Errno::OPNOTSUPP | Errno::NOSYS => PlatformError::SparseExtentsUnavailable {
-            path: entry.source.clone(),
+            path: source_path.to_owned(),
             source: error.into(),
         },
         _ => input_error(error.into()),
@@ -505,7 +564,7 @@ fn copy_extents(
         let hole = fs::seek(&*source, SeekFrom::Hole(data)).map_err(extents_error)?;
         if data < position || hole <= data || hole > length {
             return Err(PlatformError::ChangedEntry {
-                path: entry.source.clone(),
+                path: source_path.to_owned(),
             });
         }
         fs::seek(&*source, SeekFrom::Start(data)).map_err(|error| input_error(error.into()))?;
@@ -517,7 +576,7 @@ fn copy_extents(
             let read = match extent.read(&mut buffer) {
                 Ok(0) => {
                     return Err(PlatformError::ChangedEntry {
-                        path: entry.source.clone(),
+                        path: source_path.to_owned(),
                     });
                 }
                 Ok(read) => read,
@@ -642,7 +701,14 @@ mod tests {
         input = File::open(&entry.source).unwrap();
         let mut output = File::create_new(&entry.destination).unwrap();
         let before = stat(&input, &entry.source).unwrap();
-        copy_extents(&mut input, &mut output, &before, &entry).unwrap();
+        copy_extents(
+            &mut input,
+            &mut output,
+            &before,
+            &entry.source,
+            &entry.destination,
+        )
+        .unwrap();
         assert_eq!(
             std::fs::read(&entry.source).unwrap(),
             std::fs::read(&entry.destination).unwrap()

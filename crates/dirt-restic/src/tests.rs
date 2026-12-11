@@ -74,11 +74,13 @@ fn exact_tags_and_recovery_instructions() {
             dataset.parse().unwrap(),
             "complete"
         ),
-        format!("dirt-v1,dirt-capture={capture},dirt-dataset={dataset},dirt-role=complete")
+        format!(
+            "dirt,dirt-layout=2,dirt-v1,dirt-capture={capture},dirt-dataset={dataset},dirt-role=complete"
+        )
     );
     for snippet in [
-        "restic snapshots --tag dirt-v1",
-        "restic restore <id> --include /data",
+        "restic snapshots --tag dirt-role=complete,dirt-layout=2",
+        "recover.py SNAPSHOT DEST",
         "%XX",
         "your own Restic password",
         "record.digest",
@@ -231,182 +233,50 @@ fn verifier_checks_hardlink_equivalence_in_both_directions() {
 }
 
 #[test]
-fn mount_commands_select_identity_and_private_propagation() {
-    let backup = std::process::Command::new("restic");
-    let mount = Mount::default();
-    let stage = Path::new("fixture-stage");
-    let accounts = Path::new("fixture-accounts");
-    let root = mount.command(stage, accounts, &backup, Identity { uid: 0, gid: 0 });
-    let user = mount.command(
-        stage,
-        accounts,
-        &backup,
-        Identity {
-            uid: 1000,
-            gid: 1000,
-        },
-    );
-    let args = |command: &std::process::Command| {
-        command
-            .get_args()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(root.get_program(), "unshare");
-    assert_eq!(&args(&root)[..3], ["--mount", "--propagation", "private"]);
-    assert_eq!(
-        &args(&user)[..6],
-        [
-            "--user",
-            "--map-current-user",
-            "--keep-caps",
-            "--mount",
-            "--propagation",
-            "private",
-        ]
-    );
-    assert!(args(&root).ends_with(&[
-        "fixture-stage".into(),
-        "/srv".into(),
-        "root".into(),
-        "fixture-accounts".into(),
-        "restic".into()
-    ]));
-    assert!(args(&user).ends_with(&[
-        "fixture-stage".into(),
-        "/srv".into(),
-        "user".into(),
-        "fixture-accounts".into(),
-        "restic".into()
-    ]));
-    for command in [&root, &user] {
-        let environment = command
-            .get_envs()
-            .collect::<std::collections::BTreeMap<_, _>>();
-        for (name, value) in [
-            ("USER", "dirt"),
-            ("LOGNAME", "dirt"),
-            ("HOME", "/nonexistent"),
-            ("TZ", "UTC"),
-        ] {
-            assert_eq!(
-                environment
-                    .get(std::ffi::OsStr::new(name))
-                    .copied()
-                    .flatten(),
-                Some(std::ffi::OsStr::new(value))
-            );
-        }
-        assert!(
-            args(command)
-                .iter()
-                .any(|arg| arg.contains(r#""$accounts/passwd" /etc/passwd"#))
-        );
-        assert!(
-            args(command)
-                .iter()
-                .any(|arg| arg.contains(r#""$accounts/group" /etc/group"#))
-        );
-    }
-}
-
-#[test]
-fn shadowed_repositories_passwords_and_scratch_are_refused() {
-    let lab = Scratch::new(&env::temp_dir()).unwrap();
-    let target = lab.0.join("mount");
-    fs::create_dir(&target).unwrap();
-    let alias = lab.0.join("alias");
-    symlink(&target, &alias).unwrap();
-    let mut cli = Cli {
-        program: lab.0.join("restic"),
-        location: lab.0.join("repository").into_os_string(),
-        password: PasswordSource::File(lab.0.join("password")),
-        workdir: lab.0.clone(),
-        cache: None,
-        mount: Mount::default(),
-    };
-    assert!(cli.check_shadowed(&lab.0, &target).is_ok());
-    for location in [
-        target.join("repository").into_os_string(),
-        alias.join("missing").join("repository").into_os_string(),
-        format!("local:{}/repository", target.display()).into(),
-    ] {
-        let previous = std::mem::replace(&mut cli.location, location);
-        assert!(matches!(
-            cli.check_shadowed(&lab.0, &target),
-            Err(Error::Shadowed(ShadowedPath::Repository))
-        ));
-        cli.location = previous;
-    }
-    for password in [
-        PasswordSource::File(target.join("password")),
-        PasswordSource::Command(format!("cat '{}/password'", alias.display()).into()),
-    ] {
-        let previous = std::mem::replace(&mut cli.password, password);
-        assert!(matches!(
-            cli.check_shadowed(&lab.0, &target),
-            Err(Error::Shadowed(ShadowedPath::Password))
-        ));
-        cli.password = previous;
-    }
-    assert!(matches!(
-        cli.check_shadowed(&alias.join("scratch"), &target),
-        Err(Error::Shadowed(ShadowedPath::Scratch))
-    ));
-    cli.cache = Some(alias.join("cache"));
-    assert!(matches!(
-        cli.check_shadowed(&lab.0, &target),
-        Err(Error::Shadowed(ShadowedPath::Cache))
-    ));
-    for target in ["/etc/passwd", "/etc/group"] {
-        cli.cache = Some(Path::new(target).join("cache"));
-        assert!(matches!(
-            cli.check_backup_paths(&lab.0),
-            Err(Error::Shadowed(ShadowedPath::Cache))
-        ));
-    }
-    assert!(namespace::check_mount(&target).is_ok());
-    fs::write(target.join("could-be-a-command-dependency"), []).unwrap();
-    assert!(matches!(
-        namespace::check_mount(&target),
-        Err(Error::Shadowed(ShadowedPath::MountContents))
-    ));
-}
-
-#[test]
-fn visible_path_is_an_explicit_opt_in() {
+fn namespace_tokens_accounts_and_mounts() {
     let root = Scratch::new(&env::temp_dir()).unwrap();
-    let make_repo = || {
-        Repository::new(
-            &root.0.join("restic"),
-            Location::Local(root.0.join("repository")),
-            PasswordSource::File(root.0.join("password")),
-            &root.0,
-        )
-        .unwrap()
-    };
-    assert!(
-        !make_repo()
-            .cli
-            .mount
-            .allows_fallback(&Error::NamespaceUnavailable)
+    let token = namespace::host_token().unwrap();
+    assert!(namespace::valid_host(&token));
+    assert_ne!(token, namespace::host_token().unwrap());
+    namespace::write_accounts(&root.0).unwrap();
+    assert_eq!(
+        fs::read_to_string(root.0.join("passwd")).unwrap(),
+        "dirt:x:0:0:dirt:/nonexistent:/bin/false\n"
     );
-    let opted_in = make_repo().allow_visible_backup_identity(true);
-    assert!(
-        opted_in
-            .cli
-            .mount
-            .allows_fallback(&Error::NamespaceUnavailable)
+    assert_eq!(
+        fs::read_to_string(root.0.join("group")).unwrap(),
+        "dirt:x:0:\n"
     );
+    let command = Mount::default()
+        .command(None, &root.0, &std::process::Command::new("restic"), &token)
+        .unwrap();
+    let args: Vec<_> = command.get_args().collect();
     assert!(
-        !opted_in
-            .cli
-            .mount
-            .allows_fallback(&Error::Shadowed(ShadowedPath::Scratch))
+        args.windows(4)
+            .any(|part| part == ["--mount", "--uts", "--propagation", "private"])
+    );
+    assert!(args.iter().any(|arg| *arg == token.as_str()));
+    assert!(
+        command
+            .get_envs()
+            .any(|(key, value)| key == "TZ" && value == Some(std::ffi::OsStr::new("UTC")))
     );
 }
 
-fn test_snapshot() -> SnapshotId {
+#[test]
+fn shadowed_paths_are_refused_even_via_symlinks() {
+    let root = Scratch::new(&env::temp_dir()).unwrap();
+    let real = root.0.join("real");
+    fs::create_dir(&real).unwrap();
+    let alias = root.0.join("alias");
+    symlink(&real, &alias).unwrap();
+    assert!(matches!(
+        namespace::check_path(&real, &alias.join("repo"), ShadowedPath::Repository),
+        Err(Error::Shadowed(ShadowedPath::Repository))
+    ));
+}
+
+pub(crate) fn test_snapshot() -> SnapshotId {
     SnapshotId::parse(&"a".repeat(64)).unwrap()
 }
 
@@ -472,136 +342,6 @@ fn install_restore_rejects_other_differences_and_unverified_fields() {
 }
 
 #[test]
-fn non_root_mapping_rejects_foreign_owner_or_group() {
-    let path = EntryPath::new(vec![b"fixture".to_vec()]).unwrap();
-    for owner in [
-        Ownership {
-            uid: 123,
-            gid: 1000,
-        },
-        Ownership {
-            uid: 1000,
-            gid: 123,
-        },
-    ] {
-        assert!(matches!(
-            check_mapped(
-                &path,
-                owner,
-                Identity {
-                    uid: 1000,
-                    gid: 1000
-                }
-            ),
-            Err(Error::UnmappedOwnership { .. })
-        ));
-        assert!(check_mapped(&path, owner, Identity { uid: 0, gid: 0 }).is_ok());
-    }
-}
-
-#[test]
-fn restic_json_ownership_matches_raw_collisions_by_inode() {
-    let root = Scratch::new(&env::temp_dir()).unwrap();
-    let mut builder = ManifestBuilder::default();
-    let mut records = Vec::new();
-    for name in [b"raw-\xff".as_slice(), "raw-�".as_bytes()] {
-        let item = entry(name, regular(b"fixture"), EntryMetadata::default());
-        fs::write(root.0.join(std::ffi::OsStr::from_bytes(name)), b"fixture").unwrap();
-        let (owner, inode) = owner(&root.0, &item.path).unwrap();
-        records.push((snapshot_name(&item.path), inode, owner));
-        builder.push(item);
-    }
-    let manifest = builder.build().unwrap();
-    assert_eq!(records[0].0, records[1].0);
-    assert!(
-        compare_snapshot_owners(&root.0, &manifest, records.clone())
-            .unwrap()
-            .is_match()
-    );
-    records[0].2.uid ^= 1;
-    let report = compare_snapshot_owners(&root.0, &manifest, records).unwrap();
-    assert_eq!(report.differences.len(), 1);
-    assert_eq!(
-        report.differences[0].path.components(),
-        &[b"raw-\xff".to_vec()]
-    );
-    assert!(matches!(
-        report.differences[0].field,
-        Field::Ownership { .. }
-    ));
-}
-
-#[test]
-fn generated_account_files_preserve_process_ids() {
-    let scratch = Scratch::new(&env::temp_dir()).unwrap();
-    for (identity, passwd, group) in [
-        (
-            Identity { uid: 0, gid: 0 },
-            "dirt:x:0:0:dirt:/nonexistent:/bin/false\n",
-            "dirt:x:0:\n",
-        ),
-        (
-            Identity {
-                uid: 1234,
-                gid: 4321,
-            },
-            "dirt:x:1234:4321:dirt:/nonexistent:/bin/false\n",
-            "dirt:x:4321:\n",
-        ),
-    ] {
-        identity.write_accounts(&scratch.0).unwrap();
-        assert_eq!(
-            fs::read_to_string(scratch.0.join("passwd")).unwrap(),
-            passwd
-        );
-        assert_eq!(fs::read_to_string(scratch.0.join("group")).unwrap(), group);
-    }
-}
-
-#[test]
-fn backup_metadata_refuses_unexpected_identity_or_offset() {
-    let make = |extra: &str, path: &str, user: &str, host: &str, times: &str| {
-        let json = format!(
-            r#"{{"id":"{}","paths":["{path}"],"username":"{user}","hostname":"{host}","time":"{times}","summary":{{"backup_start":"{times}","backup_end":"{times}"}}{extra}}}"#,
-            test_snapshot().as_str()
-        );
-        Snapshot::from_metadata(json::parse(json.as_bytes()).unwrap()).unwrap()
-    };
-    let target = Path::new("/srv");
-    let root = Identity { uid: 0, gid: 0 };
-    let utc = "2026-01-01T00:00:00Z";
-    make("", "/srv", "dirt", "dirt", utc)
-        .verify_backup_metadata(target, root, true)
-        .unwrap();
-    for snapshot in [
-        make("", "/srv", "fixture-user", "dirt", utc),
-        make("", "/srv", "dirt", "fixture-host", utc),
-        make("", "/srv", "dirt", "dirt", "2026-01-01T00:00:00-05:00"),
-        make(r#","uid":12"#, "/srv", "dirt", "dirt", utc),
-        make(r#","gid":12"#, "/srv", "dirt", "dirt", utc),
-        make(
-            r#","excludes":["fixture-pattern"]"#,
-            "/srv",
-            "dirt",
-            "dirt",
-            utc,
-        ),
-    ] {
-        assert!(matches!(
-            snapshot.verify_backup_metadata(target, root, true),
-            Err(Error::SnapshotMetadata(_))
-        ));
-    }
-    assert!(matches!(
-        make("", "/fixture", "dirt", "dirt", utc).verify_backup_metadata(target, root, true),
-        Err(Error::SnapshotPaths(_))
-    ));
-    make("", "/fixture", "fixture-user", "dirt", utc)
-        .verify_backup_metadata(Path::new("/fixture"), root, false)
-        .unwrap();
-}
-
-#[test]
 fn cache_resolution_prefers_absolute_explicit_then_xdg_then_home() {
     use std::ffi::OsStr;
 
@@ -634,4 +374,449 @@ fn cache_resolution_prefers_absolute_explicit_then_xdg_then_home() {
     );
     assert_eq!(resolve(None, None, None), None);
     assert_eq!(resolve(None, Some(""), Some("relative-home")), None);
+}
+
+#[test]
+fn snapshot_allowlist_fails_closed() {
+    let captured = time::parse("2026-01-02T03:04:05.123456789Z").unwrap();
+    let id = test_snapshot();
+    let host = "dirt-0123456789abcdef0123456789abcdef";
+    let tags = "dirt,dirt-layout=2,dirt-v1";
+    let snapshot = format!(
+        r#"{{
+        "time":"2026-01-02T03:04:05.123456789Z",
+        "paths":["/data","/meta"],"username":"dirt","hostname":"{host}",
+        "tags":["dirt","dirt-layout=2","dirt-v1"],"tree":"{}",
+        "program_version":"restic 0.20.0",
+        "summary":{{"backup_start":"2026-01-02T03:04:05.123456789Z",
+        "backup_end":"2026-01-02T03:04:06Z","files_new":1,"files_changed":0,
+        "files_unmodified":0,"dirs_new":2,"dirs_changed":0,"dirs_unmodified":0,
+        "data_blobs":1,"tree_blobs":3,"data_added":123,"data_added_packed":99,
+        "total_files_processed":1,"total_bytes_processed":3}}
+    }}"#,
+        id.as_str()
+    );
+    let verify = |json: &str| {
+        let value = json::parse(json.as_bytes()).unwrap();
+        allowlist::verify_header(
+            &id,
+            &value,
+            captured,
+            tags,
+            Some(&NativeWrite {
+                host,
+                parent: None,
+                original: None,
+            }),
+        )
+    };
+    assert_eq!(verify(&snapshot).unwrap(), id);
+    for (from, to, name) in [
+        (
+            r#""username":"dirt""#,
+            r#""username":"fixture""#,
+            "username",
+        ),
+        (host, "dirt-ffffffffffffffffffffffffffffffff", "hostname"),
+        ("03:04:05.123456789Z", "03:04:05.123456788Z", "time"),
+        (
+            r#""paths":["/data","/meta"]"#,
+            r#""paths":["/data","/extra"]"#,
+            "paths",
+        ),
+        (r#""dirt-v1"]"#, r#""dirt-v1","extra"]"#, "tags"),
+        (
+            r#""username":"dirt""#,
+            r#""username":"dirt","uid":0,"unknown":"value""#,
+            "snapshot",
+        ),
+        (
+            r#""files_new":1"#,
+            r#""files_new":"not-a-counter""#,
+            "files_new",
+        ),
+        ("03:04:06Z", "03:04:06+00:00", "backup_end"),
+        ("03:04:06Z", "03:04:01Z", "summary timing"),
+        ("02T03:04:06Z", "20T03:04:06Z", "summary timing"),
+    ] {
+        assert!(
+            matches!(verify(&snapshot.replacen(from, to, 1)),
+            Err(Error::Corruption { field, expected, actual, .. }) if
+                field == name && !expected.is_empty() && !actual.is_empty()),
+            "{name}"
+        );
+    }
+    assert!(matches!(
+        verify(&snapshot.replace("dirt-layout=2", "dirt-layout=1")),
+        Err(Error::UnsupportedLayout(_))
+    ));
+    assert!(json::parse(br#"{"uid":0,"uid":1}"#).is_err());
+}
+
+#[test]
+fn tree_allowlist_fails_closed() {
+    let id = test_snapshot();
+    let file = format!(
+        r#"{{"name":"README","type":"file","mode":256,
+        "mtime":"1970-01-01T00:00:00Z","atime":"1970-01-01T00:00:00Z",
+        "ctime":"2026-01-02T03:04:05.123456789Z","uid":0,"gid":0,"user":"dirt",
+        "group":"dirt","inode":123,"device_id":321,"size":3,"links":1,"content":["{}"]}}"#,
+        id.as_str()
+    );
+    let verify_node =
+        |json: &str| allowlist::node(&id, &json::parse(json.as_bytes()).unwrap(), false, Some(3));
+    assert!(verify_node(&file).unwrap().is_none());
+    for (from, to, name) in [
+        (r#""uid":0"#, r#""uid":42"#, "uid"),
+        (r#""size":3"#, r#""size":4"#, "size/links"),
+        (r#""links":1"#, r#""links":2"#, "size/links"),
+        (r#""mode":256"#, r#""mode":384"#, "mode"),
+        (r#""user":"dirt""#, r#""user":"fixture""#, "user"),
+        (
+            r#""inode":123"#,
+            r#""inode":123,"extended_attributes":[]"#,
+            "tree node",
+        ),
+    ] {
+        assert!(
+            matches!(verify_node(&file.replace(from, to)),
+            Err(Error::Corruption { field, .. }) if field == name),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn utc_timestamp_conversion_keeps_nanoseconds_and_checks_calendar() {
+    for (text, seconds, nanos) in [
+        ("1969-12-31T23:59:59.123456789Z", -1, 123_456_789),
+        ("1970-01-01T00:00:00.000000000Z", 0, 0),
+        ("2000-02-29T23:59:59.000000001Z", 951_868_799, 1),
+        ("2026-01-02T03:04:05.123456789Z", 1_767_323_045, 123_456_789),
+    ] {
+        let time = Timestamp {
+            seconds,
+            nanoseconds: nanos,
+        };
+        assert_eq!(time::parse(text), Some(time));
+        assert_eq!(time::format(time).as_deref(), Some(text));
+    }
+    for text in [
+        "1900-02-29T00:00:00Z",
+        "2026-01-02T03:04:05.Z",
+        "2026-01-02T03:04:05+00:00",
+        "2026-01-02T03:04:05.1234567890Z",
+        "2026-00-02T03:04:05Z",
+    ] {
+        assert!(time::parse(text).is_none(), "{text}");
+    }
+}
+
+#[test]
+fn index_atomic_replace_and_loss_reports_track_both_roles() {
+    let scratch = Scratch::new(&env::temp_dir()).unwrap();
+    let index_path = scratch.0.join("index");
+    let first: CaptureId = "00000000-0000-4000-8000-000000000001".parse().unwrap();
+    let second: CaptureId = "00000000-0000-4000-8000-000000000002".parse().unwrap();
+    let dataset: DatasetId = "00000000-0000-4000-8000-000000000003".parse().unwrap();
+    let _lock = index::lock(&index_path).unwrap();
+    index::write_ids(&index_path, &[first, second].into()).unwrap();
+    let snapshot = |capture, role| Snapshot {
+        id: test_snapshot(),
+        tags: tags(capture, dataset, role)
+            .split(',')
+            .map(str::to_owned)
+            .collect(),
+    };
+    let ids = index::read(&index_path).unwrap();
+    assert_eq!(ids, [first, second].into());
+    assert!(
+        matches!(check_published(&ids, &[snapshot(first, "complete"), snapshot(second, "record")]),
+        Err(Error::MissingPublished(losses)) if losses == [
+            MissingPair { capture: first, complete_missing: false, record_missing: true },
+            MissingPair { capture: second, complete_missing: true, record_missing: false }
+        ])
+    );
+    assert!(index::replace(&index_path, |_| Err(io::ErrorKind::WriteZero.into())).is_err());
+    assert_eq!(index::read(&index_path).unwrap(), ids);
+    index::write_ids(&index_path, &[second].into()).unwrap();
+    assert_eq!(index::read(&index_path).unwrap(), [second].into());
+}
+
+#[test]
+fn opaque_staging_materialization_and_offline_recovery() {
+    use std::process::Command;
+
+    let when = Timestamp {
+        seconds: -1,
+        nanoseconds: 123_456_789,
+    };
+    let lab = Scratch::new(&env::temp_dir()).unwrap();
+    let (source, manifest) = materialization_fixture(&lab.0);
+    let blobs = layout::blobs(&manifest).unwrap();
+    assert_eq!(blobs.len(), 1);
+    let store = lab.0.join("store");
+    fs::create_dir(&store).unwrap();
+    let data = store.join("data");
+    layout::stage(&source, &data, &blobs).unwrap();
+    layout::neutralize(&data).unwrap();
+    let hex = blobs.keys().next().unwrap();
+    let blob = layout::blob_path(&data, hex).unwrap();
+    assert_eq!(blob.parent().unwrap().file_name().unwrap(), &hex[..2]);
+    assert_eq!(fs::metadata(&blob).unwrap().mode() & 0o7777, 0o400);
+    assert_eq!(fs::metadata(&blob).unwrap().mtime(), 0);
+    assert_eq!(fs::metadata(&blob).unwrap().nlink(), 1);
+    assert!(
+        dirt_platform::read_xattrs(&blob)
+            .unwrap()
+            .attributes
+            .is_empty()
+    );
+    assert_eq!(
+        fs::metadata(blob.parent().unwrap()).unwrap().mode() & 0o7777,
+        0o500
+    );
+    assert!(layout::blob_path(&data, "not-a-digest").is_none());
+
+    let record = CaptureRecord::try_new(
+        "00000000-0000-4000-8000-000000000001".parse().unwrap(),
+        "00000000-0000-4000-8000-000000000002".parse().unwrap(),
+        when,
+        vec![],
+        dirt_core::state::full_state_digest(&manifest, HashAlgorithm::Sha256).unwrap(),
+    )
+    .unwrap();
+    let meta = store.join("meta");
+    write_record(&meta, &record, &encode_record(&record).unwrap()).unwrap();
+    fs::write(meta.join("manifest"), encode_manifest(&manifest).unwrap()).unwrap();
+    let rust_output = lab.0.join("rust");
+    let applications =
+        materialize::from_manifest(&manifest, |_| Some(blob.clone()), &rust_output).unwrap();
+    assert!(applications.is_empty());
+    assert!(
+        tree::verify(&rust_output, &manifest, &PlatformXattrs)
+            .unwrap()
+            .is_match()
+    );
+
+    let script = lab.0.join("recover.py");
+    let code = README
+        .split_once("--- BEGIN PYTHON ---\n")
+        .unwrap()
+        .1
+        .split_once("--- END PYTHON ---")
+        .unwrap()
+        .0;
+    fs::write(&script, code).unwrap();
+    let python_output = lab.0.join("python");
+    let output = Command::new("python3")
+        .arg(&script)
+        .arg("--restored")
+        .arg(&store)
+        .arg(&python_output)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success() && output.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        tree::verify(&python_output, &manifest, &PlatformXattrs)
+            .unwrap()
+            .is_match()
+    );
+
+    let invalid = lab.0.join("incorrect");
+    fs::write(source.join("duplicate"), b"bad payload!").unwrap();
+    assert!(matches!(
+        layout::stage(&source, &invalid, &blobs),
+        Err(Error::BlobDigest { .. })
+    ));
+}
+
+fn materialization_fixture(root: &Path) -> (PathBuf, Manifest) {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
+    let source = root.join("source");
+    fs::create_dir(&source).unwrap();
+    let folder = source.join("folder");
+    fs::create_dir(&folder).unwrap();
+    let raw = OsStr::from_bytes(b"raw-\xff");
+    let file = source.join(raw);
+    fs::write(&file, b"same payload").unwrap();
+    fs::hard_link(&file, folder.join("hardlink")).unwrap();
+    fs::write(source.join("duplicate"), b"same payload").unwrap();
+    fs::write(source.join("empty"), []).unwrap();
+    symlink(raw, source.join("symlink")).unwrap();
+    let owner = fs::metadata(&file).unwrap();
+    let when = Timestamp {
+        seconds: -1,
+        nanoseconds: 123_456_789,
+    };
+    let raw_xattr = b"user.raw=/\xff".to_vec();
+    let fields = EntryMetadata {
+        owner: Some(Ownership {
+            uid: owner.uid(),
+            gid: owner.gid(),
+        }),
+        mode: Some(0o400),
+        mtime: Some(when),
+        xattrs: Some([(raw_xattr.clone(), b"a/b=\0\xff".to_vec())].into()),
+        hardlink_group: Some(HardlinkGroup(b"same".to_vec())),
+    };
+    let mut builder = ManifestBuilder::default();
+    builder.push(entry(
+        b"folder",
+        EntryKind::Directory,
+        EntryMetadata {
+            mtime: Some(when),
+            mode: Some(0o500),
+            xattrs: Some([(b"user.directory".to_vec(), b"fixture".to_vec())].into()),
+            ..EntryMetadata::default()
+        },
+    ));
+    builder.push(Entry {
+        path: EntryPath::new(vec![b"folder".to_vec(), b"hardlink".to_vec()]).unwrap(),
+        kind: regular(b"same payload"),
+        metadata: EntryMetadata {
+            owner: fields.owner,
+            ..fields.clone()
+        },
+    });
+    builder.push(entry(raw.as_bytes(), regular(b"same payload"), fields));
+    builder.push(entry(
+        b"duplicate",
+        regular(b"same payload"),
+        EntryMetadata::default(),
+    ));
+    builder.push(entry(b"empty", regular(b""), EntryMetadata::default()));
+    builder.push(entry(
+        b"symlink",
+        EntryKind::Symlink {
+            target: raw.as_bytes().to_vec(),
+        },
+        EntryMetadata {
+            mtime: Some(when),
+            ..EntryMetadata::default()
+        },
+    ));
+    (source, builder.build().unwrap())
+}
+
+// Keep both dump streams blocked on pipes while observing their live locks.
+// Uses the production namespace wrapper on the same synthetic repository.
+#[test]
+#[ignore = "requires DIRT_TEST_RESTIC"]
+fn concurrent_namespaced_reads_keep_each_others_locks() {
+    use std::{
+        io::Read as _,
+        process::{Child, Command, Stdio},
+    };
+
+    struct Reading(Child);
+    impl Drop for Reading {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let lab = Scratch::new(&env::temp_dir()).unwrap();
+    let restic = PathBuf::from(env::var_os("DIRT_TEST_RESTIC").unwrap());
+    let repository = lab.0.join("repository");
+    let password = lab.0.join("password");
+    fs::write(&password, b"synthetic-lock-test\n").unwrap();
+    let cli = Cli {
+        program: restic,
+        location: repository.clone().into_os_string(),
+        password: PasswordSource::File(password.clone()),
+        scratch: lab.0.clone(),
+        workdir: lab.0.clone(),
+        cache: Some(lab.0.join("cache")),
+        mount: Mount::default(),
+    };
+    cli.run("init", ["--json"]).unwrap();
+    let size = 4 * 1024 * 1024;
+    fs::write(lab.0.join("buffer"), vec![42; size]).unwrap();
+    let backup = cli.run("backup", ["--json", "--", "buffer"]).unwrap();
+    let id = restic::message_id(&backup, "summary", "snapshot_id").unwrap();
+    let setup_a = Scratch::new(&lab.0).unwrap();
+    let setup_b = Scratch::new(&lab.0).unwrap();
+    let start = |setup: &Path| {
+        namespace::write_accounts(setup).unwrap();
+        let mut restic = Command::new(&cli.program);
+        restic
+            .args(["--no-cache", "--repo"])
+            .arg(&repository)
+            .arg("--password-file")
+            .arg(&password)
+            .args(["dump", id.as_str(), "/buffer"]);
+        let host = namespace::host_token().unwrap();
+        let mut reader = Reading(
+            cli.mount
+                .command(None, setup, &restic, &host)
+                .unwrap()
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let mut head = vec![0; namespace::READY.len() + 1];
+        reader
+            .0
+            .stdout
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut head)
+            .unwrap();
+        assert!(head.starts_with(namespace::READY) && head.last() == Some(&42));
+        (reader, host)
+    };
+    let (mut first, first_host) = start(&setup_a.0);
+    let (mut second, second_host) = start(&setup_b.0);
+    assert_ne!(first_host, second_host);
+    let locks = || {
+        fs::read_dir(repository.join("locks"))
+            .unwrap()
+            .map(|entry| SnapshotId::parse(entry.unwrap().file_name().to_str().unwrap()).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let active = locks();
+    assert_eq!(lock_hosts(&cli, &active), [first_host, second_host].into());
+    cli.run("unlock", std::iter::empty::<&str>()).unwrap();
+    assert_eq!(locks().len(), 2);
+    for (reader, expected_locks) in [(&mut first, 1), (&mut second, 0)] {
+        assert_eq!(
+            io::copy(reader.0.stdout.as_mut().unwrap(), &mut io::sink()).unwrap(),
+            u64::try_from(size - 1).unwrap()
+        );
+        assert!(reader.0.wait().unwrap().success());
+        assert_eq!(locks().len(), expected_locks);
+    }
+    eprintln!(
+        r#"read locks: {{"time":"<UTC run time>","exclusive":false,"hostname":"dirt-<per-run token>","username":"dirt","pid":"<process PID>"}}; two independent locks survived ordinary unlock and each cleared on completion"#
+    );
+}
+
+fn lock_hosts(cli: &Cli, active: &[SnapshotId]) -> BTreeSet<String> {
+    assert_eq!(active.len(), 2);
+    let mut hosts = BTreeSet::new();
+    for id in active {
+        let lock = cli.object("lock", id).unwrap();
+        let field = |name| lock.get(name).and_then(json::Value::text).unwrap();
+        assert_eq!(field("username"), "dirt");
+        assert!(time::parse(field("time")).is_some());
+        assert_eq!(
+            lock.get("exclusive").and_then(json::Value::boolean),
+            Some(false)
+        );
+        assert!(
+            lock.get("pid")
+                .and_then(json::Value::unsigned::<u64>)
+                .unwrap()
+                > 0
+        );
+        hosts.insert(field("hostname").to_owned());
+    }
+    hosts
 }
