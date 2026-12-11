@@ -89,6 +89,17 @@ class ClassificationTests(unittest.TestCase):
         self.assertEqual(os_probe.boundary(0, 513, lambda size: size <= 255), 255)
         self.assertEqual(os_probe.boundary(0, 513, lambda _: True), 512)
 
+    def test_boundary_retains_the_rejection_without_repeating_the_call(self):
+        checked = {8}
+        failure = os_probe.finding(os_probe.PATH_API, winerror=123)
+
+        def rejection(size):
+            self.assertNotIn(size, checked)
+            checked.add(size)
+            return failure if size > 5 else None
+
+        self.assertEqual(os_probe.length_boundary(8, rejection, failure), (5, failure))
+
     def test_probe_uses_only_disposable_directories(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -221,6 +232,19 @@ class WindowsPathTests(unittest.TestCase):
         self.assertFalse(result["plain_delete"]["removed"])
         self.assertTrue(result["extended_delete"]["removed"])
         self.assertNotIn("synthetic file identity", json.dumps(result))
+
+    def test_reserved_names_use_neutral_parent_components(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            with patch.object(os_probe.os, "name", "nt"), patch.object(
+                os_probe, "windows_reserved_case", return_value=os_probe.finding(os_probe.OBSERVED),
+            ) as probe_case:
+                result = os_probe.reserved_names(root)
+            self.assertTrue(result["cases"]["slash"]["separator"])
+            self.assertTrue(result["cases"]["backslash"]["separator"])
+            probe_case.assert_any_call(root / "case-con", "CON")
+            probe_case.assert_any_call(root / "case-nul", "NUL.txt")
+            probe_case.assert_any_call(root / "case-aux", "AUX")
 
     def test_trailing_dot_and_space_record_sanitized_actual_spelling(self):
         real_mkdir, real_rmdir = os.mkdir, os.rmdir

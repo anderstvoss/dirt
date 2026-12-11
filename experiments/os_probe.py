@@ -246,7 +246,9 @@ def reserved_names(root):
         if label == "slash" or (label == "backslash" and os.name == "nt"):
             results[label] = finding(UNSUPPORTED, requested_spelling=name, separator=True)
             continue
-        directory = root / label
+        # Labels such as "con" and "nul" are themselves DOS device names.
+        # Keep those spellings out of the parent path under test.
+        directory = root / f"case-{label}"
         directory.mkdir()
         if os.name == "nt":
             results[label] = windows_reserved_case(directory, name)
@@ -328,16 +330,31 @@ def boundary(low, high, accepted):
     return low
 
 
+def length_boundary(high, rejection, upper_rejection=None):
+    rejected = {}
+    if upper_rejection is not None:
+        rejected[high] = upper_rejection
+
+    def accepted(size):
+        error = rejection(size)
+        if error is not None:
+            rejected[size] = error
+        return error is None
+
+    last = boundary(0, high, accepted)
+    return last, rejected.get(last + 1)
+
+
 def component_length(root, path_form=os.fspath):
     cap = 512
 
     def rejection(size):
         return directory_rejection(path_form(root / ("x" * size)))
 
-    length = boundary(0, cap + 1, lambda size: rejection(size) is None)
+    length, rejected = length_boundary(cap + 1, rejection)
     result = finding(OBSERVED, ascii_component=length, capped=length == cap)
-    if length < cap:
-        result["next_rejection"] = rejection(length + 1)
+    if rejected is not None:
+        result["next_rejection"] = rejected
     return result
 
 
@@ -356,10 +373,10 @@ def path_length(root, path_form=os.fspath):
             step = min(120, cap - length - 1)
             if step < 1:
                 break
-            if rejection(step) is not None:
-                last = boundary(0, step, lambda size: rejection(size) is None)
+            if (upper_rejection := rejection(step)) is not None:
+                last, rejected = length_boundary(step, rejection, upper_rejection)
                 return finding(OBSERVED, absolute_path_units=length + (last + 1 if last else 0),
-                               capped=False, next_rejection=rejection(last + 1))
+                               capped=False, next_rejection=rejected)
             root /= "p" * step
             path = path_form(root)
             os.mkdir(path)
