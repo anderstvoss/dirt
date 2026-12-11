@@ -20,8 +20,8 @@ fn observations() -> Observations {
     .unwrap()
 }
 
-fn record(manifest: &Manifest, observations: Option<&Observations>) -> CaptureRecord {
-    let record = CaptureRecord::try_new(
+fn record(manifest: &Manifest, filesystem: &Part) -> CaptureRecord {
+    CaptureRecord::try_new(
         CaptureId::from_bytes([1; 16]),
         DatasetId::from_bytes([2; 16]),
         Timestamp {
@@ -30,14 +30,17 @@ fn record(manifest: &Manifest, observations: Option<&Observations>) -> CaptureRe
         },
         vec![],
         full_state_digest(manifest, ALGORITHM).unwrap(),
+        filesystem.digest(ALGORITHM),
     )
-    .unwrap();
-    match observations {
-        Some(observations) => {
-            record.with_observations(observations_digest(observations, ALGORITHM).unwrap())
-        }
-        None => record,
-    }
+    .unwrap()
+}
+
+fn validate_observation_fixture(
+    manifest: &Manifest,
+    observations: Option<&Observations>,
+) -> Result<CaptureMetadata, CaptureError> {
+    let filesystem = Part::filesystem(manifest, observations).unwrap();
+    validate_capture(&record(manifest, &filesystem), &filesystem, None)
 }
 
 #[test]
@@ -49,10 +52,9 @@ fn accepts_partial_tables_and_observations_with_unsupported_sections() {
     )
     .unwrap();
     for observations in [None, Some(&partial), Some(&unsupported)] {
-        assert_eq!(
-            validate_capture(&record(&manifest, observations), &manifest, observations),
-            Ok(())
-        );
+        let verified = validate_observation_fixture(&manifest, observations).unwrap();
+        assert_eq!(verified.manifest, manifest);
+        assert_eq!(verified.observations.as_ref(), observations);
     }
     let error = decode_observations(
         "dirt-observations 1\nusers unsupported\ngroups unsupported\nbirth-times unsupported\nbirth a/b 0.000000000\n",
@@ -65,10 +67,11 @@ fn accepts_partial_tables_and_observations_with_unsupported_sections() {
 #[test]
 fn rejects_a_different_manifest_digest() {
     let manifest = manifest();
-    let record = record(&manifest, None);
     let changed = decode_manifest("dirt-manifest 1\na d\n").unwrap();
+    let filesystem = Part::filesystem(&changed, None).unwrap();
+    let record = record(&manifest, &filesystem);
     assert_eq!(
-        validate_capture(&record, &changed, None),
+        validate_capture(&record, &filesystem, None),
         Err(CaptureError::StateDigestMismatch {
             expected: record.state().clone(),
             actual: full_state_digest(&changed, ALGORITHM).unwrap(),
@@ -77,36 +80,66 @@ fn rejects_a_different_manifest_digest() {
 }
 
 #[test]
-fn requires_the_record_and_observations_object_to_agree_on_presence() {
+fn requires_the_record_and_capture_part_to_agree_on_presence() {
     let manifest = manifest();
-    let observations = observations();
-    let with = record(&manifest, Some(&observations));
-    let without = record(&manifest, None);
+    let filesystem = Part::filesystem(&manifest, None).unwrap();
+    let part = Part::from_sections(PartKind::Capture, [("future", "future 1\n")]).unwrap();
+    let without = record(&manifest, &filesystem);
+    let with = without.clone().with_capture(part.digest(ALGORITHM));
     assert_eq!(
-        validate_capture(&with, &manifest, None),
-        Err(CaptureError::MissingObservations)
+        validate_capture(&with, &filesystem, None),
+        Err(CaptureError::MissingCapturePart)
     );
     assert_eq!(
-        validate_capture(&without, &manifest, Some(&observations)),
-        Err(CaptureError::UnexpectedObservations)
+        validate_capture(&without, &filesystem, Some(&part)),
+        Err(CaptureError::UnexpectedCapturePart)
+    );
+    assert!(validate_capture(&with, &filesystem, Some(&part)).is_ok());
+    let changed = Part::from_sections(PartKind::Capture, [("future", "future 2\n")]).unwrap();
+    assert_eq!(
+        validate_capture(&with, &filesystem, Some(&changed)),
+        Err(CaptureError::PartDigestMismatch {
+            kind: PartKind::Capture,
+            expected: part.digest(ALGORITHM),
+            actual: changed.digest(ALGORITHM),
+        })
     );
 }
 
 #[test]
-fn rejects_a_different_observations_digest() {
+fn rejects_a_different_filesystem_part_digest() {
     let manifest = manifest();
     let original = observations();
     let changed = Observations {
         users: ObservationTable::Unsupported,
         ..original.clone()
     };
-    let record = record(&manifest, Some(&original));
+    let expected = Part::filesystem(&manifest, Some(&original)).unwrap();
+    let actual = Part::filesystem(&manifest, Some(&changed)).unwrap();
+    let record = record(&manifest, &expected);
     assert_eq!(
-        validate_capture(&record, &manifest, Some(&changed)),
-        Err(CaptureError::ObservationsDigestMismatch {
-            expected: observations_digest(&original, ALGORITHM).unwrap(),
-            actual: observations_digest(&changed, ALGORITHM).unwrap(),
+        validate_capture(&record, &actual, None),
+        Err(CaptureError::PartDigestMismatch {
+            kind: PartKind::Filesystem,
+            expected: expected.digest(ALGORITHM),
+            actual: actual.digest(ALGORITHM),
         })
+    );
+}
+
+#[test]
+fn rejects_excluded_directory_and_any_captured_descendants() {
+    let manifest = manifest();
+    let filesystem = Part::filesystem(&manifest, None).unwrap();
+    let mut provenance =
+        decode_provenance(include_str!("../../../../docs/spec/vectors/provenance.txt")).unwrap();
+    let excluded = manifest.entries()[0].path.clone();
+    provenance.exclusions = [excluded.clone()].into();
+    let part = Part::capture(&provenance).unwrap();
+    let record = record(&manifest, &filesystem).with_capture(part.digest(ALGORITHM));
+    assert_eq!(
+        validate_capture(&record, &filesystem, Some(&part)),
+        Err(CaptureError::ExcludedEntry(excluded))
     );
 }
 
@@ -128,11 +161,7 @@ fn rejects_a_birth_time_for_an_absent_entry() {
         ..observations()
     };
     assert_eq!(
-        validate_capture(
-            &record(&manifest, Some(&observations)),
-            &manifest,
-            Some(&observations)
-        ),
+        validate_observation_fixture(&manifest, Some(&observations)),
         Err(CaptureError::UnknownBirthTimePath(path))
     );
 }
@@ -155,11 +184,7 @@ fn rejects_user_and_group_rows_when_the_id_is_used_only_in_the_other_role() {
         (groups, CaptureError::UnusedGroupId(1000)),
     ] {
         assert_eq!(
-            validate_capture(
-                &record(&manifest, Some(&observations)),
-                &manifest,
-                Some(&observations)
-            ),
+            validate_observation_fixture(&manifest, Some(&observations)),
             Err(expected)
         );
     }

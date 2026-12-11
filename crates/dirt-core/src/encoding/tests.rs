@@ -1,7 +1,7 @@
 use std::{collections::BTreeSet, fs, path::Path, str};
 
 use crate::{
-    digest::{ContentDigest, FullStateDigest},
+    digest::{ContentDigest, FullStateDigest, PartDigest},
     graph::{CaptureRecord, Catalog},
     identity::{CaptureId, DatasetId},
     manifest::{
@@ -9,11 +9,50 @@ use crate::{
         ModificationTime, Ownership, Timestamp,
     },
     observations::ObservationTable,
+    part::{PartForm, PartKind, StoredPart},
 };
 
 use super::*;
 
 const INDEX: &str = include_str!("../../../../docs/spec/vectors/README.md");
+
+pub(crate) fn unhex(file: &str) -> Vec<u8> {
+    let (pairs, remainder) = file.strip_suffix('\n').unwrap().as_bytes().as_chunks::<2>();
+    assert!(remainder.is_empty(), "odd number of hex digits");
+    pairs
+        .iter()
+        .map(|pair| u8::from_str_radix(str::from_utf8(pair).unwrap(), 16).unwrap())
+        .collect()
+}
+
+fn assert_canonical_vector(name: &str, file: &str, extension: Option<&str>) {
+    if extension == Some("hex") {
+        let bytes = unhex(file);
+        let decoded = StoredPart::Bundle(bytes.clone())
+            .decode(PartKind::Filesystem)
+            .unwrap();
+        assert_eq!(
+            decoded.store(PartForm::Bundle),
+            StoredPart::Bundle(bytes),
+            "{name}"
+        );
+        return;
+    }
+    let canonical = if file.starts_with("dirt-manifest ") {
+        encode_manifest(&decode_manifest(file).unwrap_or_else(|error| panic!("{name}: {error}")))
+    } else if file.starts_with("dirt-observations ") {
+        encode_observations(
+            &decode_observations(file).unwrap_or_else(|error| panic!("{name}: {error}")),
+        )
+    } else if file.starts_with("dirt-provenance ") {
+        encode_provenance(
+            &decode_provenance(file).unwrap_or_else(|error| panic!("{name}: {error}")),
+        )
+    } else {
+        encode_record(&decode_record(file).unwrap_or_else(|error| panic!("{name}: {error}")))
+    };
+    assert_eq!(canonical.unwrap(), file, "{name}");
+}
 
 #[test]
 fn all_indexed_vectors_match() {
@@ -29,23 +68,7 @@ fn all_indexed_vectors_match() {
         assert!(files.insert(root.join(name)), "{name} indexed twice");
         let file = fs::read_to_string(root.join(name)).unwrap();
         if let [_, _] = columns.as_slice() {
-            let canonical = if file.starts_with("dirt-manifest ") {
-                encode_manifest(
-                    &decode_manifest(&file).unwrap_or_else(|error| panic!("{name}: {error}")),
-                )
-                .unwrap()
-            } else if file.starts_with("dirt-observations ") {
-                encode_observations(
-                    &decode_observations(&file).unwrap_or_else(|error| panic!("{name}: {error}")),
-                )
-                .unwrap()
-            } else {
-                encode_record(
-                    &decode_record(&file).unwrap_or_else(|error| panic!("{name}: {error}")),
-                )
-                .unwrap()
-            };
-            assert_eq!(canonical, file, "{name}");
+            assert_canonical_vector(name, &file, extension);
             continue;
         }
 
@@ -53,12 +76,7 @@ fn all_indexed_vectors_match() {
             panic!("{name}: bad index row")
         };
         let bytes = if extension == Some("hex") {
-            let hex = file.strip_suffix('\n').unwrap().as_bytes().as_chunks::<2>();
-            assert!(hex.1.is_empty(), "{name}: odd number of hex digits");
-            hex.0
-                .iter()
-                .map(|pair| u8::from_str_radix(str::from_utf8(pair).unwrap(), 16).unwrap())
-                .collect()
+            unhex(&file)
         } else {
             file.into_bytes()
         };
@@ -75,6 +93,7 @@ fn all_indexed_vectors_match() {
         let error = match *object {
             "manifest" => decode_manifest(text).expect_err(name),
             "record" => decode_record(text).expect_err(name),
+            "provenance" => decode_provenance(text).expect_err(name),
             "observations" => decode_observations(text).expect_err(name),
             _ => panic!("{name}: unknown object in index"),
         };
@@ -306,6 +325,7 @@ fn generated_records_round_trip() {
             captured,
             parents,
             FullStateDigest(generate.digest()),
+            PartDigest(generate.digest()),
         )
         .unwrap();
         assert_eq!(
@@ -324,11 +344,10 @@ fn record_vectors_rebuild_history_without_manifest_data() {
     let merge = read("record-merge.txt");
     let without = read("record-without-observations.txt");
     let with = read("record-with-observations.txt");
-    let observations =
-        decode_observations(&fs::read_to_string(root.join("observations.txt")).unwrap()).unwrap();
-    let digest = crate::state::observations_digest(&observations, HashAlgorithm::Sha256).unwrap();
-    assert!(without.observations().is_none());
-    assert_eq!(with, without.with_observations(digest));
+    assert!(without.capture().is_none());
+    assert!(with.capture().is_some());
+    assert_ne!(with.filesystem(), without.filesystem());
+    assert_eq!(with.state(), without.state());
     let catalog = Catalog::rebuild(
         merge.dataset(),
         [merge.clone(), linear.clone(), root_record.clone()],
@@ -361,6 +380,7 @@ fn encoder_rejects_other_digest_schema_versions() {
         },
         vec![],
         FullStateDigest(state),
+        PartDigest(Generate(1).digest()),
     )
     .unwrap();
     assert_eq!(
@@ -420,6 +440,7 @@ fn encoder_rejects_non_normalized_capture_time() {
         },
         Vec::new(),
         FullStateDigest(Generate(1).digest()),
+        PartDigest(Generate(2).digest()),
     )
     .unwrap();
     assert_eq!(

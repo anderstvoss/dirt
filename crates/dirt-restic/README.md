@@ -10,15 +10,22 @@ namespace setup failure returns `NamespaceUnavailable`.
 A complete snapshot holds `/data` and `/meta`. File payloads live under
 `/data/<first two hex digits>/<lowercase SHA-256>`, once per distinct
 nonempty payload. Directories, empty files, symlinks, hardlink groups and all
-captured filesystem metadata are represented by the manifest. `/meta` holds
-the record, its digest sidecar, the manifest, optional observations, and a
-README with a Python 3 standard-library recovery script. A publication
+captured filesystem metadata are represented by the `entries` section.
+`/meta` holds `record`, `record.digest`, the `filesystem` bundle, the optional
+`capture` bundle, and a README with a Python 3 standard-library recovery
+script. The script verifies the part and state digests, skips unknown
+ancillary sections and rejects unknown critical sections. A publication
 marker has the same two roots, with empty `/data` and the record and digest in
-`/meta`. Level-1 snapshots return a typed unsupported-layout error.
+`/meta`. Level-1 snapshots return a typed unsupported-layout error. Earlier synthetic
+level-2 fixtures with standalone manifests use the superseded unfrozen
+record grammar.
 
 Publish takes the [capture scanner's private spool](../dirt-capture/README.md)
-and the corresponding manifest, record and optional observations. The
-adapter stages blobs by reflink or extent copy and verifies their digests.
+and the corresponding record and metadata parts. The adapter stages blobs
+by reflink or extent copy and verifies their digests. Restic receives the
+complete blob set of every capture and may deduplicate at the chunk layer.
+`read_metadata` returns the verified record and original metadata parts,
+including any unknown ancillary sections.
 It reads back and verifies the complete snapshot before
 writing a pending record. Successful pending readback precedes the tag
 operation that publishes the marker. Exit 3 can leave an orphan snapshot
@@ -32,8 +39,8 @@ xattrs and nanosecond mtimes. A successful report can contain ownership and
 xattr application differences that callers must surface. Content differences,
 unverified required fields, or other metadata differences prevent
 installation. Source xattrs are never written into native Restic nodes.
-The manifest also determines which xattrs are required. Observations remain
-a separate object and may contain observed account names and birth times.
+The manifest also determines which xattrs are required. The `observations`
+section may contain observed account names and birth times.
 
 Restic restore requests `--sparse`, which can turn long zero runs into
 holes. The Linux materializer keeps the resulting extents on its copy
@@ -89,7 +96,8 @@ copies again when reading. Unexpected fields fail closed.
 | `time` | The record's UTC capture time at nanosecond precision in Restic 0.20.0. |
 | `tags` | `dirt`, `dirt-layout=2`, `dirt-v1`, capture ID, dataset ID and role. |
 | `uid`, `gid`, `excludes` | Absent. |
-| `tree`, `parent`, `original` | Native IDs. A locally available verified first parent is passed explicitly. Retag records the pending snapshot's ID. Listing adds `id` and `short_id`. |
+| `tree`, `original` | Native IDs. Retag records the pending snapshot's ID. Listing adds `id` and `short_id`. |
+| `parent` | Absent. Logical ancestry is in the capture record. |
 | `program_version` | Restic version. |
 | `summary.backup_start`, `summary.backup_end` | Actual UTC backup window. Both must fall on or after capture, in order, within seven days. The backup window and duration are a residual accepted in decision 19 and visible to password holders. |
 | Other `summary` fields | Unsigned Restic counters for files, directories, blobs, and added and processed bytes. |

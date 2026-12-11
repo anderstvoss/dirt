@@ -22,16 +22,14 @@ use std::{
 };
 
 use dirt_core::{
-    capture::{CaptureError, validate_capture},
+    capture::{CaptureError, CaptureMetadata, validate_capture},
     encoding::{
-        DecodeError, EncodeError, decode_digest, decode_manifest, decode_observations,
-        decode_record, digest_parts, encode_manifest, encode_observations, encode_record,
+        DecodeError, EncodeError, decode_digest, decode_record, digest_parts, encode_record,
     },
     graph::{CaptureRecord, Catalog, CatalogError},
     hash::HashAlgorithm,
     identity::{CaptureId, DatasetId},
-    manifest::Manifest,
-    observations::Observations,
+    part::{Part, PartForm, PartKind, StoredPart},
     state::record_digest,
 };
 
@@ -50,8 +48,8 @@ use tree::{UnsupportedXattrs, Xattrs};
 const README: &str = include_str!("../RECOVERY.txt");
 const RECORD: &str = "/meta/record";
 const RECORD_DIGEST: &str = "/meta/record.digest";
-const MANIFEST: &str = "/meta/manifest";
-const OBSERVATIONS: &str = "/meta/observations";
+const FILESYSTEM: &str = "/meta/filesystem";
+const CAPTURE: &str = "/meta/capture";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SnapshotId(String);
@@ -400,20 +398,20 @@ impl Repository {
         &self,
         spool: &PayloadSpool,
         record: &CaptureRecord,
-        manifest: &Manifest,
-        observations: Option<&Observations>,
+        filesystem: &Part,
+        capture: Option<&Part>,
     ) -> ResultOf<Locators> {
-        self.operation(|| self.publish(spool, record, manifest, observations))
+        self.operation(|| self.publish(spool, record, filesystem, capture))
     }
 
     fn publish(
         &self,
         spool: &PayloadSpool,
         record: &CaptureRecord,
-        manifest: &Manifest,
-        observations: Option<&Observations>,
+        filesystem: &Part,
+        capture: Option<&Part>,
     ) -> Result<Locators, Error> {
-        validate_capture(record, manifest, observations)?;
+        let metadata = validate_capture(record, filesystem, capture)?;
         for path in [&self.cli.scratch, &self.cli.workdir, &self.cli.program] {
             for target in ["/data", "/meta"] {
                 namespace::check_path(Path::new(target), path, ShadowedPath::WorkingDirectory)?;
@@ -432,26 +430,17 @@ impl Repository {
                 return Err(Error::ConflictingRecord(record.id()));
             }
         }
-        let parent = if let Some(base) = record.parents().first() {
-            self.parent_for(*base, record.dataset(), &inventory)?
-        } else {
-            None
-        };
-
         let scratch = Scratch::new(&self.cli.scratch)?;
-        let blobs = layout::blobs(manifest)?;
+        let blobs = layout::blobs(&metadata.manifest)?;
         let data = scratch.0.join("data");
         layout::stage(spool, &data, &blobs)?;
 
         let meta = scratch.0.join("meta");
         write_record(&meta, record, &bytes)?;
-        fs::write(meta.join("manifest"), encode_manifest(manifest)?)?;
+        write_bundle(&meta, filesystem)?;
         fs::write(meta.join("README"), README)?;
-        if let Some(observations) = observations {
-            fs::write(
-                meta.join("observations"),
-                encode_observations(observations)?,
-            )?;
+        if let Some(capture) = capture {
+            write_bundle(&meta, capture)?;
         }
         layout::neutralize(&data)?;
         layout::neutralize(&meta)?;
@@ -460,7 +449,6 @@ impl Repository {
             &scratch.0,
             &tags(record.id(), record.dataset(), "complete"),
             record.captured(),
-            parent.as_ref(),
         )?;
         let copy = RecordCopy {
             record: record.clone(),
@@ -468,12 +456,14 @@ impl Repository {
         };
         let expected = NativeWrite {
             host: &host,
-            parent: parent.as_ref(),
             original: None,
         };
-        self.check_complete(&complete, &copy, Some(&expected))?;
+        let checked = self.check_complete(&complete, &copy, Some(&expected))?;
+        if &checked.filesystem != filesystem || checked.capture.as_ref() != capture {
+            return Err(metadata_mismatch(&complete));
+        }
         let readback = Scratch::new(&self.cli.scratch)?;
-        let report = self.materialize(&complete, &copy, manifest, &readback.0)?;
+        let report = self.materialize(&complete, &copy, &checked, &readback.0)?;
         require_exact(report, "restored data", Some(&complete))?;
         if fs::read(readback.0.join("native/meta/README"))? != README.as_bytes() {
             return Err(Error::Protocol("recovery README readback"));
@@ -503,11 +493,9 @@ impl Repository {
             &pending_root.0,
             &tags(record.id(), record.dataset(), "pending-record"),
             record.captured(),
-            None,
         )?;
         let expected = NativeWrite {
             host: &host,
-            parent: None,
             original: None,
         };
         self.check_marker(&pending, copy, "pending-record", Some(&expected))?;
@@ -520,24 +508,6 @@ impl Repository {
         };
         self.check_marker(&marker, copy, "record", Some(&expected))?;
         Ok(marker)
-    }
-
-    fn parent_for(
-        &self,
-        id: CaptureId,
-        dataset: DatasetId,
-        inventory: &[Snapshot],
-    ) -> Result<Option<SnapshotId>, Error> {
-        let (complete, markers) = snapshots_by_role(inventory, id);
-        let (Some(complete), Some(marker)) = (complete.first(), markers.first()) else {
-            return Ok(None);
-        };
-        let copy = self.checked_record(marker)?;
-        if copy.record.dataset() != dataset {
-            return Ok(None);
-        }
-        self.check_complete(&complete.id, &copy, None)?;
-        Ok(Some(complete.id.clone()))
     }
 
     fn check_native(
@@ -556,7 +526,7 @@ impl Repository {
             &tags(record.id(), record.dataset(), role),
             native_write,
         )?;
-        let names = layout::expected_meta(record.observations().is_some(), role == "complete");
+        let names = layout::expected_meta(record.capture().is_some(), role == "complete");
         layout::verify_tree(&self.cli, id, &tree, blobs, &names)
     }
 
@@ -597,35 +567,35 @@ impl Repository {
         id: &SnapshotId,
         copy: &RecordCopy,
         write: Option<&NativeWrite<'_>>,
-    ) -> Result<Manifest, Error> {
+    ) -> Result<CheckedParts, Error> {
         let stored = decode_record_copy(
             id,
             self.cli.dump(id, RECORD)?,
             &self.cli.dump(id, RECORD_DIGEST)?,
         )?;
         compare_record(id, copy, &stored)?;
-        let manifest = decode_manifest(text(&self.cli.dump(id, MANIFEST)?)?)?;
-        let observations = copy
+        let filesystem = self.cli.dump(id, FILESYSTEM)?;
+        let capture = copy
             .record
-            .observations()
-            .map(|_| self.cli.dump(id, OBSERVATIONS))
+            .capture()
+            .map(|_| self.cli.dump(id, CAPTURE))
             .transpose()?;
-        validate_objects(id, &copy.record, &manifest, observations.as_deref())?;
+        let checked = validate_objects(id, &copy.record, filesystem, capture)?;
         self.check_native(
             id,
             &copy.record,
             "complete",
             write,
-            &layout::blobs(&manifest)?,
+            &layout::blobs(&checked.metadata.manifest)?,
         )?;
-        Ok(manifest)
+        Ok(checked)
     }
 
     fn materialize(
         &self,
         id: &SnapshotId,
         expected: &RecordCopy,
-        manifest: &Manifest,
+        checked: &CheckedParts,
         root: &Path,
     ) -> Result<Report, Error> {
         let native = root.join("native");
@@ -637,22 +607,18 @@ impl Repository {
             &fs::read(meta.join("record.digest"))?,
         )?;
         compare_record(id, expected, &record)?;
-        let read = decode_manifest(text(&fs::read(meta.join("manifest"))?)?)?;
-        let observations = record
+        let filesystem = fs::read(meta.join("filesystem"))?;
+        let capture = record
             .record
-            .observations()
-            .map(|_| fs::read(meta.join("observations")))
+            .capture()
+            .map(|_| fs::read(meta.join("capture")))
             .transpose()?;
-        validate_objects(id, &record.record, &read, observations.as_deref())?;
-        if read != *manifest {
-            return Err(allowlist::bad(
-                id,
-                "manifest",
-                "verified manifest",
-                "different restore manifest",
-            ));
+        let restored = validate_objects(id, &record.record, filesystem, capture)?;
+        if restored.filesystem != checked.filesystem || restored.capture != checked.capture {
+            return Err(metadata_mismatch(id));
         }
 
+        let manifest = &checked.metadata.manifest;
         let data = native.join("data");
         layout::verify_payloads(&data, &layout::blobs(manifest)?)?;
         let output = root.join("data");
@@ -824,6 +790,27 @@ impl Repository {
         check_destination(destination)?;
         let destination = env::current_dir()?.join(destination);
         let parent = destination.parent().ok_or(Error::DestinationOccupied)?;
+        let (snapshot, copy, parts) = self.checked_capture(id)?;
+        let scratch = Scratch::new(parent)?;
+        let report = self.materialize(&snapshot, &copy, &parts, &scratch.0)?;
+        install_restore(&scratch.0, &destination, &snapshot, report)
+    }
+
+    /// Reads the verified record and exact parts, including unknown ancillary sections.
+    ///
+    /// # Errors
+    /// Returns an error for missing or inconsistent capture objects.
+    pub fn read_metadata(&self, id: CaptureId) -> ResultOf<(CaptureRecord, Part, Option<Part>)> {
+        self.operation(|| {
+            let (_, copy, parts) = self.checked_capture(id)?;
+            Ok((copy.record, parts.filesystem, parts.capture))
+        })
+    }
+
+    fn checked_capture(
+        &self,
+        id: CaptureId,
+    ) -> Result<(SnapshotId, RecordCopy, CheckedParts), Error> {
         let inventory = self.inventory()?;
         let (complete, markers) = snapshots_by_role(&inventory, id);
         let first = markers.first().ok_or(Error::MissingCapture(id))?;
@@ -832,13 +819,14 @@ impl Repository {
             compare_record(&marker.id, &copy, &self.checked_record(marker)?)?;
         }
         let snapshot = complete.first().ok_or(Error::MissingCapture(id))?;
-        let manifest = self.check_complete(&snapshot.id, &copy, None)?;
+        let parts = self.check_complete(&snapshot.id, &copy, None)?;
         for alternate in complete.iter().skip(1) {
-            self.check_complete(&alternate.id, &copy, None)?;
+            let other = self.check_complete(&alternate.id, &copy, None)?;
+            if other.filesystem != parts.filesystem || other.capture != parts.capture {
+                return Err(metadata_mismatch(&alternate.id));
+            }
         }
-        let scratch = Scratch::new(parent)?;
-        let report = self.materialize(&snapshot.id, &copy, &manifest, &scratch.0)?;
-        install_restore(&scratch.0, &destination, &snapshot.id, report)
+        Ok((snapshot.id.clone(), copy, parts))
     }
 
     /// Forgets one exact, unpublished complete snapshot. Pruning is separate.
@@ -911,22 +899,55 @@ fn compare_record(
     Ok(())
 }
 
+struct CheckedParts {
+    filesystem: Part,
+    capture: Option<Part>,
+    metadata: CaptureMetadata,
+}
+
+fn write_bundle(meta: &Path, part: &Part) -> Result<(), Error> {
+    let StoredPart::Bundle(bytes) = part.store(PartForm::Bundle) else {
+        return Err(Error::Protocol("bundle storage form"));
+    };
+    Ok(fs::write(meta.join(part.kind().name()), bytes)?)
+}
+
+fn metadata_mismatch(id: &SnapshotId) -> Error {
+    allowlist::bad(
+        id,
+        "metadata",
+        "verified metadata parts",
+        "different metadata parts",
+    )
+}
+
 fn validate_objects(
     id: &SnapshotId,
     record: &CaptureRecord,
-    manifest: &Manifest,
-    observations: Option<&[u8]>,
-) -> Result<(), Error> {
-    let observations = observations
-        .map(|bytes| decode_observations(text(bytes)?).map_err(Error::from))
+    filesystem: Vec<u8>,
+    capture: Option<Vec<u8>>,
+) -> Result<CheckedParts, Error> {
+    let read = |bytes, kind: PartKind| {
+        StoredPart::Bundle(bytes).decode(kind).map_err(|error| {
+            allowlist::bad(id, kind.name(), "valid metadata bundle", &error.to_string())
+        })
+    };
+    let filesystem = read(filesystem, PartKind::Filesystem)?;
+    let capture = capture
+        .map(|bytes| read(bytes, PartKind::Capture))
         .transpose()?;
-    validate_capture(record, manifest, observations.as_ref()).map_err(|error| {
+    let metadata = validate_capture(record, &filesystem, capture.as_ref()).map_err(|error| {
         allowlist::bad(
             id,
             "capture objects",
-            "digests and observations matching the record",
-            &format!("{error:?}"),
+            "metadata matching the record",
+            &error.to_string(),
         )
+    })?;
+    Ok(CheckedParts {
+        filesystem,
+        capture,
+        metadata,
     })
 }
 

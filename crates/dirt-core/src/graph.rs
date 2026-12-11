@@ -6,13 +6,12 @@ use std::{
 };
 
 use crate::{
-    digest::{FullStateDigest, ObservationsDigest},
+    digest::{FullStateDigest, PartDigest},
     identity::{CaptureId, DatasetId, WorkspaceId},
     manifest::Timestamp,
 };
 
-/// Immutable history for one capture. It refers to state and optional
-/// observations by digest. Capture data, placement and labels live separately.
+/// Immutable history for one capture. It refers to state and metadata parts by digest. Capture data, placement and labels live separately.
 ///
 /// Parent order is significant. The first parent is the capture's base, the
 /// capture this one was taken from. Additional parents are extra sources, such
@@ -25,7 +24,8 @@ pub struct CaptureRecord {
     captured: Timestamp,
     parents: Vec<CaptureId>,
     state: FullStateDigest,
-    observations: Option<ObservationsDigest>,
+    filesystem: PartDigest,
+    capture: Option<PartDigest>,
 }
 
 impl CaptureRecord {
@@ -40,6 +40,7 @@ impl CaptureRecord {
         captured: Timestamp,
         parents: Vec<CaptureId>,
         state: FullStateDigest,
+        filesystem: PartDigest,
     ) -> Result<Self, CatalogError> {
         Self::check_parents(id, &parents)?;
         Ok(Self {
@@ -48,7 +49,8 @@ impl CaptureRecord {
             captured,
             parents,
             state,
-            observations: None,
+            filesystem,
+            capture: None,
         })
     }
 
@@ -91,16 +93,21 @@ impl CaptureRecord {
         &self.state
     }
 
-    /// Attaches the digest of a separate capture observations object.
     #[must_use]
-    pub fn with_observations(mut self, digest: ObservationsDigest) -> Self {
-        self.observations = Some(digest);
+    pub fn filesystem(&self) -> &PartDigest {
+        &self.filesystem
+    }
+
+    /// Attaches the digest of a separate capture metadata part.
+    #[must_use]
+    pub fn with_capture(mut self, digest: PartDigest) -> Self {
+        self.capture = Some(digest);
         self
     }
 
     #[must_use]
-    pub fn observations(&self) -> Option<&ObservationsDigest> {
-        self.observations.as_ref()
+    pub fn capture(&self) -> Option<&PartDigest> {
+        self.capture.as_ref()
     }
 }
 

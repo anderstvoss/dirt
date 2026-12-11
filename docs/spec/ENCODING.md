@@ -102,17 +102,24 @@ a/link%20name l target=missing/file=sample
 
 ## Capture record
 
-Start with `dirt-record 1`. Write `id UUID`, `dataset UUID`,
-`captured TIMESTAMP`, `parents` followed by one space and UUID for each
-parent, and `state DIGEST`, each on its own line and in that order.
-An optional `observations DIGEST` line follows `state` and references the
-capture's separate observations object. Omit the line when there is no
-observations object. Zero parents uses the line
-`parents` alone. Parent order is significant, the first parent is the
-capture's base, and repeated IDs are invalid. The catalog checks relationships
-once the referenced records are available. The state field is the full-state
-digest. The record grammar contains no manifest, observation values, payload,
-placement or provenance.
+Start with `dirt-record 1` and write the following lines in order.
+
+```text
+dirt-record 1
+id UUID
+dataset UUID
+captured TIMESTAMP
+parents [UUID ...]
+filesystem PART-DIGEST
+capture PART-DIGEST
+state FULL-STATE-DIGEST
+```
+
+Omit the `capture` line when there is no capture metadata part. Zero parents
+uses the line `parents` alone. Parent order is significant, the first parent
+is the capture's base, and repeated IDs are invalid. The catalog checks
+relationships once the referenced records are available. The state field is
+the verification digest of `entries`.
 
 The `captured` field is the logical source of capture time. It records when
 source acquisition starts at the full precision available from the clock.
@@ -126,6 +133,7 @@ id 00000000-0000-4000-8000-000000000001
 dataset 00000000-0000-4000-8000-000000000001
 captured -1.123456789
 parents
+filesystem sha256:0000000000000000000000000000000000000000000000000000000000000000
 state sha256:0000000000000000000000000000000000000000000000000000000000000000
 ```
 
@@ -167,36 +175,101 @@ birth empty -1.500000000
 These values are captured for inspection. Restore verification and ownership
 mapping do not use them. The object contains no ctime, inode numbers or atime.
 
+## Capture provenance
+
+Start with `dirt-provenance 1`, followed by these five required lines.
+
+```text
+provider PROVIDER
+consistency CONSISTENCY
+attempts COUNT
+started TIMESTAMP
+finished TIMESTAMP
+```
+
+The provider is `linux-live`. Consistency is `live-mutation-detected` or
+`filesystem-snapshot`. The attempt count includes the successful attempt and
+is a positive canonical decimal u16. Both timestamps refer to the successful
+attempt and use the same UTC syntax as `captured` in the record.
+
+Write zero or more `exclude PATH` lines next, in strictly increasing
+manifest path order. Write zero or more of the following `limit` rows after
+the exclusions. Sort by table order, then by detail order. Reject duplicates
+and unknown fields, row types or detail tokens.
+
+| Row | Detail order |
+| --- | --- |
+| `limit birth-times-unavailable` | |
+| `limit change-notification-unavailable REASON` | `enospc`, `emfile`, `enomem` |
+| `limit live-detection-gaps` | |
+| `limit owner-names-unavailable` | |
+| `limit sparse-extent-layout` | |
+| `limit trusted-xattrs-may-be-hidden` | |
+| `limit unsaved-application-state` | |
+| `limit xattrs-unsupported PATH` | Manifest path order |
+
+Paths use the manifest's capture-relative encoding and escapes. Absolute
+paths, host and account names, and local staging paths have no fields in
+this section.
+
+## Metadata parts and storage forms
+
+A capture comprises file data, filesystem metadata, and capture metadata.
+The `filesystem` part contains required `entries` (the canonical manifest)
+and optional `observations`. The capture record is stored separately so
+history can be rebuilt from records alone. The optional `capture` part
+contains `provenance` when available. Omit the part when it has no sections.
+
+A section name matches `[a-z][a-z0-9-]{0,63}`. The reserved name `entries`
+and names beginning with `critical-` are critical. All other names are
+ancillary. Readers reject unknown critical sections and known sections in
+the wrong part. Readers preserve unknown ancillary sections byte for byte,
+include them in part digests and need no knowledge of their grammar.
+
+The piecewise form stores one named object per section. The bundle form
+starts with the ASCII header `dirt-bundle 1` followed by LF, then one frame
+per section in strictly increasing raw byte order of names.
+
+```text
+section NAME LENGTH\nBODY\n
+```
+
+Here `\n` means a single LF. `LENGTH` is the canonical unsigned decimal
+byte length of `BODY`, including the section's own final LF. There is a
+separate LF after each body. The header and framing lines are ASCII.
+Section bodies are canonical UTF-8 text in both forms. Reject invalid
+UTF-8, an initial byte-order mark, and Unicode control characters other
+than LF. Reject wrong lengths, duplicates, out-of-order names and trailing
+bytes in a bundle. Known bodies also follow their own strict grammars.
+Encrypted sections are exempt from the text requirement and are reserved
+for future design.
+
 ## Capture consistency
 
-For a complete capture, validate these rules across its record, manifest
-and optional observations object.
-
-- The record's `state` equals the manifest's full-state digest using the
-  algorithm named by that field.
-- An `observations` reference is present exactly when the object is supplied.
-  Its digest uses the algorithm named by the reference and matches the object.
-- Every birth-time path names an entry in the manifest.
-- Every user or group ID in an observations row appears in the corresponding
-  UID or GID field of at least one manifest entry's `owner`. An ownership ID
-  with no corresponding row is valid.
-- Unsupported sections have no rows, as required by the observations grammar.
-
-Catalog rebuild uses record objects alone for capture history. A complete
-capture read also needs the referenced objects and verifies their consistency.
+Verify each referenced part against the record using the algorithm named in
+its reference. An optional capture part and reference must be present
+together. Verify `state` against the full-state digest of `entries` using
+the algorithm named in that field. Each observed birth-time path must exist
+in `entries`. Every observed user or group ID must appear in the respective
+ownership field of an entry. A recorded ownership ID may have no matching
+observation. Excluded paths and the descendants of excluded directories
+must be absent from `entries`.
 
 ## Digest inputs
 
-File content digests hash the exact file bytes with no prefix. Structured
-digests hash the ASCII domain prefix, one LF byte (0A), then the canonical
-object bytes including their final LF. The prefix with its separator is
-`dirt/content-tree/v1\n`, `dirt/full-state/v1\n`, `dirt/record/v1\n` or
-`dirt/observations/v1\n`, respectively. Here `\n` denotes the single LF
-byte. The full-state input is the complete canonical manifest. The
-observations input is the canonical observations object. The record input
-is the canonical record, including its capture time and, when present, its
-observations digest.
-Observations contribute to neither the content-tree nor full-state digest.
+File content digests hash the exact file bytes with no prefix. Content-tree,
+full-state and record digests hash an ASCII domain prefix and LF, followed
+by the canonical object bytes including their final LF. Their prefixes
+including the separator are `dirt/content-tree/v1\n`, `dirt/full-state/v1\n`
+and `dirt/record/v1\n`. The full-state input is the canonical manifest.
+The record digest covers the full record including its part references.
+
+A section digest uses `dirt/section/NAME/v1\n` followed by the exact
+section body. A part digest uses `dirt/part/KIND/v1\n` followed by one
+`NAME ALGORITHM:HEX\n` line per section, in raw byte order of names.
+Compute all section digests with the part digest's algorithm. The bundle
+framing is outside both digest inputs. Observations now use the section
+domain. Content-tree and full-state inputs and digests are unchanged.
 
 The hashing interface selects the algorithm independently of the object
 grammar and domain prefixes. SHA-256 is the current default. Adding an

@@ -31,6 +31,7 @@ fn record(n: u8, parents: &[u8]) -> CaptureRecord {
             schema_version: 1,
             bytes: vec![7],
         }),
+        PartDigest(HashAlgorithm::Sha256.hasher(1).finalize()),
     )
     .unwrap()
 }
@@ -270,7 +271,8 @@ fn checked_constructor_rejects_repeated_parents() {
             dataset(),
             CAPTURED,
             vec![id(1), id(1)],
-            root.state().clone()
+            root.state().clone(),
+            root.filesystem().clone(),
         ),
         Err(CatalogError::RepeatedParent {
             capture: id(2),
@@ -283,7 +285,8 @@ fn checked_constructor_rejects_repeated_parents() {
             dataset(),
             CAPTURED,
             vec![id(1)],
-            root.state().clone()
+            root.state().clone(),
+            root.filesystem().clone(),
         ),
         Ok(record(2, &[1])),
     );

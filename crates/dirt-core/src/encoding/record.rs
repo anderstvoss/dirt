@@ -1,7 +1,7 @@
 use std::{fmt::Write as _, str::FromStr};
 
 use crate::{
-    digest::{FullStateDigest, ObservationsDigest},
+    digest::{FullStateDigest, PartDigest},
     graph::CaptureRecord,
 };
 
@@ -31,14 +31,17 @@ pub fn encode_record(record: &CaptureRecord) -> Result<String, EncodeError> {
     for parent in record.parents() {
         let _ = write!(out, " {parent}");
     }
-    out.push_str("\nstate ");
-    write_digest(&mut out, &record.state().0)?;
+    out.push_str("\nfilesystem ");
+    write_digest(&mut out, &record.filesystem().0)?;
     out.push('\n');
-    if let Some(observations) = record.observations() {
-        out.push_str("observations ");
-        write_digest(&mut out, &observations.0)?;
+    if let Some(capture) = record.capture() {
+        out.push_str("capture ");
+        write_digest(&mut out, &capture.0)?;
         out.push('\n');
     }
+    out.push_str("state ");
+    write_digest(&mut out, &record.state().0)?;
+    out.push('\n');
     Ok(out)
 }
 
@@ -53,21 +56,34 @@ pub fn decode_record(text: &str) -> Result<CaptureRecord, DecodeError> {
     let dataset = at_line(3, field(lines.next(), "dataset ").and_then(uuid))?;
     let captured = at_line(4, field(lines.next(), "captured ").and_then(parse_time))?;
     let parents = at_line(5, parse_parents(lines.next()))?;
-    let state = at_line(6, field(lines.next(), "state ").and_then(digest))?;
-    let observations = lines
-        .next()
-        .map(|line| at_line(7, field(Some(line), "observations ").and_then(digest)))
-        .transpose()?;
-    if let Some(line) = lines.next() {
-        return at_line(8, checked_line(Some(line)).and(Err(Kind::Field)));
+    let filesystem = at_line(6, field(lines.next(), "filesystem ").and_then(digest))?;
+    let mut next = lines.next();
+    let capture = if let Some(token) = next.and_then(|line| line.strip_prefix("capture ")) {
+        let value = at_line(7, field(next, "capture ").and_then(|_| digest(token)))?;
+        next = lines.next();
+        Some(PartDigest(value))
+    } else {
+        None
+    };
+    let line = 7 + usize::from(capture.is_some());
+    let state = at_line(line, field(next, "state ").and_then(digest))?;
+    if let Some(extra) = lines.next() {
+        return at_line(line + 1, checked_line(Some(extra)).and(Err(Kind::Field)));
     }
     let record = at_line(
         5,
-        CaptureRecord::try_new(id, dataset, captured, parents, FullStateDigest(state))
-            .map_err(|_| Kind::RepeatedParent),
+        CaptureRecord::try_new(
+            id,
+            dataset,
+            captured,
+            parents,
+            FullStateDigest(state),
+            PartDigest(filesystem),
+        )
+        .map_err(|_| Kind::RepeatedParent),
     )?;
-    Ok(match observations {
-        Some(digest) => record.with_observations(ObservationsDigest(digest)),
+    Ok(match capture {
+        Some(digest) => record.with_capture(digest),
         None => record,
     })
 }

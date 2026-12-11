@@ -13,7 +13,7 @@ Expose composable capabilities, not fixed lifecycle types: dataset create/import
 - A dataset is a stable namespace for an immutable revision DAG; multiple roots and parent vectors are representable from inception. Ordinary capture records the checked-out base as parent; capturing an earlier base creates a branch. Missing parents remain unresolved IDs, never fabricated roots or rewritten ancestry.
 - A capture is an immutable historical event with an ID, ancestry, source context, filesystem state identity and provenance. The provisional identity model uses [random UUIDv4 for capture IDs](https://github.com/anderstvoss/dirt/issues/51#decisions-owner-2026-12-10), generated dataset UUIDs, versioned independent content and state digests, and persistent instance/repository/workspace IDs (#14). Identical states may have distinct capture IDs. Native Git OIDs and Restic snapshot IDs are locators, not identity.
 - The filesystem state is the actual organization of entries, exact opaque binary file bytes and supported filesystem metadata, not a synthetic directory or archive. The manifest is a candidate canonical description; its serialization, hashing and metadata coverage are to be tested. Do not embed changing provenance in file bytes. Distinguish content digest, content-tree digest, full state digest and capture identity. Replication/encoding changes do not mutate state or historical records.
-- Complete capture is the minimum durable placement/replication unit: capture record, manifest and file data (including required supplemental attributes) recoverable together. Physical objects may be shared or separately encoded. File listing and selective read/extraction are separate access operations. History catalog records may survive without any copy of a complete capture. A catalog-only instance does not claim to store a complete capture.
+- A complete capture is the minimum durable placement and replication unit. It includes file data, the `filesystem` part with `entries` and optional `observations`, and capture metadata consisting of the record and optional `capture` part with `provenance`. Backends reconstruct each canonical UTF-8 section from a bundle or from individual section objects. Every capture publishes its own complete set of logical objects. Physical deduplication belongs to the backend. The separate record supports history catalog rebuild and tree-only sync. See the [canonical encoding specification](docs/spec/ENCODING.md).
 - A workspace is an optional materialized directory with a base capture. Multiple workspaces may diverge; backup-only instances need no workspace. Release/unmaterialize safely, with explicit dirty-state capture/discard and lease protection. The pending (+) node is a workspace's prospective capture, not a historical event. Full ephemeral/persistent checkouts first; future virtual mounts/lazy writable views deferred.
 
 ## Repositories and placement
@@ -26,8 +26,10 @@ Backend compatibility planning encodes/decodes the abstract state losslessly wit
 
 The Linux Restic adapter implements the level-2 paired layout approved in
 #51. Complete snapshots use digest-sharded opaque blobs under `/data` and
-the authoritative manifest, capture record and optional observations under
-`/meta`. A verified record snapshot marks publication. Both use independent
+store the record, its sidecar, the `filesystem` bundle, the optional
+`capture` bundle, and the recovery README under `/meta`. A verified record
+snapshot marks publication. The local metadata store writes the same logical
+parts and record under each capture ID. Both use independent
 native host tokens and mirror the record's capture time. Reads cross-check
 the native representation against the logical objects, and a caller-owned
 local index detects deleted publications. Restore materializes a verified
@@ -44,8 +46,9 @@ provider contract and a Linux live read. It checks pinned entry metadata,
 directory membership, mount IDs and local change events. A retry uses a
 fresh view and private spool under the original capture ID and time. The
 scanner hashes and spools from one read. Restic verifies that spool against
-the manifest and publishes from it. The in-memory report provides the
-acquisition interval, attempts, exclusions, limits and errors.
+the manifest and publishes from it. The scanner records the successful
+attempt's times, number of attempts, declared exclusions and limits in
+`provenance`. The in-memory report also holds failed attempts and diagnostics.
 
 A capture record stores the UTC time at which source acquisition starts.
 The manifest describes the acquired state at or after that time.

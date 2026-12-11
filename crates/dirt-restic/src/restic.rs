@@ -157,21 +157,15 @@ impl Cli {
         root: &Path,
         tags: &str,
         captured: Timestamp,
-        parent: Option<&SnapshotId>,
     ) -> Result<(SnapshotId, String), Error> {
         let mut timestamp = time::format(captured).ok_or(Error::UnrepresentableTime)?;
         timestamp.pop();
         timestamp.replace_range(10..11, " ");
         let host = namespace::host_token()?;
-        let mut args = vec![
-            "--json", "--host", &host, "--tag", tags, "--time", &timestamp,
+        let args = [
+            "--json", "--host", &host, "--tag", tags, "--time", &timestamp, "--force", "--",
+            "/data", "/meta",
         ];
-        if let Some(parent) = parent {
-            args.extend(["--parent", parent.as_str()]);
-        } else {
-            args.push("--force");
-        }
-        args.extend(["--", "/data", "/meta"]);
         let stdout = self.invoke("backup", args, &self.password, Some(root))?;
         let id = message_id(&stdout, "summary", "snapshot_id")
             .ok_or(Error::Protocol("backup summary"))?;

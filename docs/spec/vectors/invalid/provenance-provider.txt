@@ -1,0 +1,18 @@
+dirt-provenance 1
+provider unknown
+consistency live-mutation-detected
+attempts 2
+started 1.234567891
+finished 1.234567899
+exclude a/b%20c
+exclude a-b
+limit birth-times-unavailable
+limit change-notification-unavailable enospc
+limit change-notification-unavailable emfile
+limit change-notification-unavailable enomem
+limit live-detection-gaps
+limit owner-names-unavailable
+limit sparse-extent-layout
+limit trusted-xattrs-may-be-hidden
+limit unsaved-application-state
+limit xattrs-unsupported café/file

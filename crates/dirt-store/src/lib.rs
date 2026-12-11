@@ -1,60 +1,28 @@
-//! Local storage for canonical v1 records, manifests and observations.
+//! Local storage for canonical v1 capture objects.
 //!
-//! The provisional layout under a caller-provided root is:
-//!
-//! ```text
-//! ROOT/
-//!   records/<capture-uuid>
-//!   record-digests/<capture-uuid>
-//!   manifests/<algorithm>/<hex>
-//!   observations/<algorithm>/<hex>
-//! ```
-//!
-//! Capture UUIDs and digest hex use the lowercase forms from the encoding.
-//! A record refers to a manifest by its full-state digest and may reference
-//! observations by their own digest. Catalog rebuild requires only the records
-//! and their digest sidecars.
-//! Use [`Store::put_capture`] to validate and publish a complete set of these
-//! objects. File payload storage is outside this API. A write interrupted
-//! before record publication may leave unreferenced objects.
-//!
-//! The sidecar contains the tagged canonical v1 record digest and a trailing
-//! LF. The record file is the publication point. Readers ignore an orphan
-//! sidecar. A put can resume publication with the same digest. A different
-//! digest conflicts and leaves the sidecar in place for crash recovery (#15).
-//! Digest verification detects corruption and accidental edits. Authenticity
-//! requires a separate mechanism because a party that can rewrite a record can
-//! also rewrite its sidecar.
-//!
-//! The store assumes a caller-controlled root and a single writer for
-//! multi-step operations. Atomic hard-link publication preserves existing
-//! objects. When hard links are unsupported or denied, publication falls
-//! back to rename and requires a single writer. Files prefixed `.dirt-tmp-`
-//! are reserved for in-progress writes and ignored by readers. Files are synced
-//! before publication, and directories are synced on Unix.
+//! Each capture has its own directory under `captures/<uuid>`. The record
+//! digest sidecar reserves the capture ID, and the record is published last.
+//! A matching sidecar permits retry. A conflicting sidecar is left for #15.
+//! Catalog rebuild reads only published records and their sidecars.
 
 mod files;
 
 use std::{
     error::Error,
-    fmt, io,
+    fmt, fs, io,
     path::{Path, PathBuf},
     str::{self, Utf8Error},
 };
 
 use dirt_core::{
-    capture::{CaptureError, validate_capture},
-    digest::{DigestValue, FullStateDigest, ObservationsDigest, RecordDigest},
-    encoding::{
-        DecodeError, EncodeError, decode_digest, decode_manifest, decode_observations,
-        decode_record, digest_parts, encode_manifest, encode_observations, encode_record,
-    },
+    capture::{CaptureError, CaptureMetadata, validate_capture},
+    digest::RecordDigest,
+    encoding::{DecodeError, EncodeError, decode_digest, decode_record, encode_record},
     graph::{CaptureRecord, Catalog, CatalogError},
     hash::HashAlgorithm,
     identity::{CaptureId, DatasetId},
-    manifest::Manifest,
-    observations::Observations,
-    state::{full_state_digest, observations_digest, record_digest},
+    part::{Part, PartError, PartForm, PartKind, StoredPart},
+    state::record_digest,
 };
 
 /// An error reading or writing the local store.
@@ -83,22 +51,18 @@ pub enum StoreError {
         expected: RecordDigest,
         actual: RecordDigest,
     },
-    ManifestDigestMismatch {
-        expected: FullStateDigest,
-        actual: FullStateDigest,
-    },
-    ObservationsDigestMismatch {
-        expected: ObservationsDigest,
-        actual: ObservationsDigest,
+    Part {
+        path: PathBuf,
+        source: PartError,
     },
     MissingCaptureRecord(CaptureId),
-    MissingCaptureManifest {
+    MissingPart {
         id: CaptureId,
-        digest: FullStateDigest,
+        kind: PartKind,
     },
-    MissingCaptureObservations {
+    UnexpectedPart {
         id: CaptureId,
-        digest: ObservationsDigest,
+        kind: PartKind,
     },
     InconsistentCapture {
         id: CaptureId,
@@ -136,24 +100,13 @@ impl fmt::Display for StoreError {
                     "record {id} digest mismatch: expected {expected}, got {actual}"
                 )
             }
-            Self::ManifestDigestMismatch { expected, actual } => {
-                write!(
-                    out,
-                    "manifest digest mismatch: expected {expected}, got {actual}"
-                )
-            }
-            Self::ObservationsDigestMismatch { expected, actual } => {
-                write!(
-                    out,
-                    "observations digest mismatch: expected {expected}, got {actual}"
-                )
-            }
+            Self::Part { path, source } => write!(out, "{}: {source}", path.display()),
             Self::MissingCaptureRecord(id) => write!(out, "missing record for capture {id}"),
-            Self::MissingCaptureManifest { id, digest } => {
-                write!(out, "missing manifest {digest} for capture {id}")
+            Self::MissingPart { id, kind } => {
+                write!(out, "missing {} part for capture {id}", kind.name())
             }
-            Self::MissingCaptureObservations { id, digest } => {
-                write!(out, "missing observations {digest} for capture {id}")
+            Self::UnexpectedPart { id, kind } => {
+                write!(out, "unexpected {} part for capture {id}", kind.name())
             }
             Self::InconsistentCapture { id, source } => write!(out, "capture {id}: {source}"),
             Self::Conflict(path) => {
@@ -171,6 +124,7 @@ impl Error for StoreError {
             Self::Encode(error) => Some(error),
             Self::InvalidUtf8 { source, .. } => Some(source),
             Self::Decode { source, .. } => Some(source),
+            Self::Part { source, .. } => Some(source),
             Self::InconsistentCapture { source, .. } => Some(source),
             Self::Catalog(error) => Some(error),
             _ => None,
@@ -190,12 +144,13 @@ impl From<EncodeError> for StoreError {
     }
 }
 
-/// The record, manifest and optional observations returned by a complete read.
+/// A complete, verified capture, including opaque ancillary sections.
 #[derive(Debug, Eq, PartialEq)]
 pub struct Capture {
     pub record: CaptureRecord,
-    pub manifest: Manifest,
-    pub observations: Option<Observations>,
+    pub filesystem: Part,
+    pub capture: Option<Part>,
+    pub metadata: CaptureMetadata,
 }
 
 /// A local store whose directories are created on the first write.
@@ -203,101 +158,111 @@ pub struct Capture {
 pub struct Store {
     root: PathBuf,
     algorithm: HashAlgorithm,
+    form: PartForm,
 }
 
 impl Store {
-    /// Uses the supplied algorithm for new manifest keys, observations keys and record digests.
+    /// Uses the supplied algorithm for the record digest sidecar.
     #[must_use]
     pub fn new(root: impl Into<PathBuf>, algorithm: HashAlgorithm) -> Self {
         Self {
             root: root.into(),
             algorithm,
+            form: PartForm::Bundle,
         }
     }
 
-    /// Writes the digest sidecar and publishes the canonical record at its capture ID.
-    ///
-    /// This operation supports record-only history. Use [`Self::put_capture`]
-    /// to guarantee that the referenced objects exist and agree.
+    /// Selects the form used when publishing new parts. Reads accept either form.
+    #[must_use]
+    pub fn with_part_form(mut self, form: PartForm) -> Self {
+        self.form = form;
+        self
+    }
+
+    /// Publishes a canonical record for record-only history.
     ///
     /// # Errors
-    ///
     /// Returns an encoding, I/O, file type, verification or conflict error.
     pub fn put_record(&self, record: &CaptureRecord) -> Result<(), StoreError> {
         let text = encode_record(record)?;
-        let id = record.id();
-        let name = id.to_string();
-        let digest = record_digest(record, self.algorithm)?;
-        let (algorithm, hex) = digest_parts(&digest.0)?;
-        let sidecar = format!("{algorithm}:{hex}\n");
-        let records = self.records();
-        let digests = self.record_digests();
-        files::ensure_dir(&records)?;
-        match files::check_file(&records.join(&name)) {
-            Ok(()) => {
-                // A published record with no sidecar is damaged, so do not
-                // create a sidecar from the caller's proposed bytes.
-                match files::check_dir(&digests).and_then(|()| {
-                    files::matches_existing(&digests.join(&name), sidecar.as_bytes())
-                }) {
-                    Ok(true) => {}
-                    Ok(false) => return Err(StoreError::MissingRecordDigest(id)),
-                    Err(StoreError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
-                        return Err(StoreError::MissingRecordDigest(id));
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-            Err(StoreError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
-                files::ensure_dir(&digests)?;
-                files::put(&digests, &name, sidecar.as_bytes())?;
-                // Another writer may have created the sidecar directory.
-                files::sync_dir(&self.root)?;
-            }
-            Err(error) => return Err(error),
-        }
-        files::put(&records, &name, text.as_bytes())
+        let dir = self.reserve_record(record, text.as_bytes())?;
+        files::put(&dir, "record", text.as_bytes())
     }
 
-    /// Validates the capture and writes its objects before publishing the record.
-    ///
-    /// Object keys use the algorithms named by the record. The record digest
-    /// sidecar uses this store's configured algorithm.
+    /// Validates and writes the metadata parts, then publishes the record.
     ///
     /// # Errors
-    ///
     /// Returns a consistency, encoding, I/O, file type or publication error.
     pub fn put_capture(
         &self,
         record: &CaptureRecord,
-        manifest: &Manifest,
-        observations: Option<&Observations>,
+        filesystem: &Part,
+        capture: Option<&Part>,
     ) -> Result<(), StoreError> {
-        validate_capture(record, manifest, observations).map_err(|source| {
-            StoreError::InconsistentCapture {
-                id: record.id(),
-                source,
-            }
-        })?;
-        self.put_addressed("manifests", &record.state().0, &encode_manifest(manifest)?)?;
-        if let (Some(digest), Some(observations)) = (record.observations(), observations) {
-            self.put_addressed(
-                "observations",
-                &digest.0,
-                &encode_observations(observations)?,
-            )?;
+        let id = record.id();
+        validate_capture(record, filesystem, capture)
+            .map_err(|source| StoreError::InconsistentCapture { id, source })?;
+        let text = encode_record(record)?;
+        let dir = self.reserve_record(record, text.as_bytes())?;
+        if let Some(capture) = capture {
+            self.put_part(&dir, capture)?;
+        } else if files::metadata(&dir.join(PartKind::Capture.name()))?.is_some() {
+            return Err(StoreError::UnexpectedPart {
+                id,
+                kind: PartKind::Capture,
+            });
         }
-        // Persist the object directories before the record can point to them.
-        files::sync_dir(&self.root)?;
-        self.put_record(record)
+        self.put_part(&dir, filesystem)?;
+        files::put(&dir, "record", text.as_bytes())
     }
 
-    /// Reads and verifies a capture's record and the objects referenced by it.
+    fn reserve_record(&self, record: &CaptureRecord, bytes: &[u8]) -> Result<PathBuf, StoreError> {
+        let id = record.id();
+        let dir = self.captures().join(id.to_string());
+        let digest = record_digest(record, self.algorithm)?;
+        let sidecar = format!("{digest}\n");
+        files::ensure_dir(&dir)?;
+        if files::metadata(&dir.join("record"))?.is_some() {
+            files::check_file(&dir.join("record"))?;
+            if !files::matches_existing(&dir.join("record.digest"), sidecar.as_bytes())? {
+                return Err(StoreError::MissingRecordDigest(id));
+            }
+            files::matches_existing(&dir.join("record"), bytes)?;
+        }
+        files::put(&dir, "record.digest", sidecar.as_bytes())?;
+        files::sync_dir(&self.captures())?;
+        files::sync_dir(&self.root)?;
+        Ok(dir)
+    }
+
+    fn put_part(&self, dir: &Path, part: &Part) -> Result<(), StoreError> {
+        let name = part.kind().name();
+        let path = dir.join(name);
+        if let Some(existing) = read_part(&path, part.kind())? {
+            if existing == *part {
+                return Ok(files::sync_dir(dir)?);
+            }
+            return Err(StoreError::Conflict(path));
+        }
+        match part.store(self.form) {
+            StoredPart::Bundle(bytes) => files::put(dir, name, &bytes),
+            StoredPart::Piecewise(sections) => files::put_directory(dir, name, &sections),
+        }
+        .or_else(|error| {
+            // A writer publishing the same reserved record may have chosen
+            // the other form. Accept only the exact same logical part.
+            if read_part(&path, part.kind())?.as_ref() == Some(part) {
+                Ok(files::sync_dir(dir)?)
+            } else {
+                Err(error)
+            }
+        })
+    }
+
+    /// Reads and verifies a capture's record and referenced parts.
     ///
     /// # Errors
-    ///
-    /// Returns a typed error for missing referenced objects or inconsistency.
-    /// Other errors from reading or verifying individual objects are preserved.
+    /// Returns a typed error for missing objects or an inconsistent capture.
     pub fn get_capture(&self, id: CaptureId) -> Result<Capture, StoreError> {
         let record = match self.get_record(id) {
             Err(StoreError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
@@ -305,168 +270,56 @@ impl Store {
             }
             result => result?,
         };
-        let state = record.state();
-        let manifest = match self.get_manifest(state) {
-            Err(StoreError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
-                return Err(StoreError::MissingCaptureManifest {
-                    id,
-                    digest: state.clone(),
-                });
-            }
-            result => result?,
-        };
-        let observations = match record.observations() {
-            Some(digest) => match self.get_observations(digest) {
-                Ok(observations) => Some(observations),
-                Err(StoreError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
-                    return Err(StoreError::MissingCaptureObservations {
-                        id,
-                        digest: digest.clone(),
-                    });
-                }
-                Err(error) => return Err(error),
+        let dir = self.captures().join(id.to_string());
+        let filesystem = read_part(&dir.join("filesystem"), PartKind::Filesystem)?.ok_or(
+            StoreError::MissingPart {
+                id,
+                kind: PartKind::Filesystem,
             },
-            None => None,
-        };
-        validate_capture(&record, &manifest, observations.as_ref())
+        )?;
+        let capture = read_part(&dir.join("capture"), PartKind::Capture)?;
+        if record.capture().is_some() && capture.is_none() {
+            return Err(StoreError::MissingPart {
+                id,
+                kind: PartKind::Capture,
+            });
+        }
+        let metadata = validate_capture(&record, &filesystem, capture.as_ref())
             .map_err(|source| StoreError::InconsistentCapture { id, source })?;
         Ok(Capture {
             record,
-            manifest,
-            observations,
+            filesystem,
+            capture,
+            metadata,
         })
-    }
-
-    /// Writes a canonical manifest and returns its full-state digest.
-    ///
-    /// # Errors
-    ///
-    /// Returns an encoding, I/O, file type, name or conflict error.
-    pub fn put_manifest(&self, manifest: &Manifest) -> Result<FullStateDigest, StoreError> {
-        let text = encode_manifest(manifest)?;
-        let digest = full_state_digest(manifest, self.algorithm)?;
-        self.put_addressed("manifests", &digest.0, &text)?;
-        Ok(digest)
-    }
-
-    /// Writes canonical observations and returns their digest.
-    ///
-    /// # Errors
-    ///
-    /// Returns an encoding, I/O, file type, name or conflict error.
-    pub fn put_observations(
-        &self,
-        observations: &Observations,
-    ) -> Result<ObservationsDigest, StoreError> {
-        let text = encode_observations(observations)?;
-        let digest = observations_digest(observations, self.algorithm)?;
-        self.put_addressed("observations", &digest.0, &text)?;
-        Ok(digest)
-    }
-
-    fn put_addressed(
-        &self,
-        kind: &str,
-        digest: &DigestValue,
-        text: &str,
-    ) -> Result<(), StoreError> {
-        let (algorithm, hex) = digest_parts(digest)?;
-        let objects = self.root.join(kind);
-        let dir = objects.join(algorithm);
-        files::ensure_dir(&objects)?;
-        files::ensure_dir(&dir)?;
-        files::put(&dir, &hex, text.as_bytes())?;
-        // A prior attempt may have created the algorithm directory but
-        // stopped before syncing its entry in the parent.
-        Ok(files::sync_dir(&objects)?)
     }
 
     /// Reads a canonical record and verifies its capture ID and digest.
     ///
     /// # Errors
-    ///
     /// Returns an I/O, file type, decoding or record verification error.
     pub fn get_record(&self, id: CaptureId) -> Result<CaptureRecord, StoreError> {
-        let dir = self.records();
+        files::check_dir(&self.captures())?;
+        let dir = self.captures().join(id.to_string());
         files::check_dir(&dir)?;
-        self.read_record(&dir, id)
+        Self::read_record(&dir, id)
     }
 
-    /// Reads a canonical manifest and verifies its full-state digest.
+    /// Lists published capture IDs in ascending order.
     ///
     /// # Errors
-    ///
-    /// Returns an error for an invalid v1 key, a read or decoding failure,
-    /// or a digest mismatch.
-    pub fn get_manifest(&self, digest: &FullStateDigest) -> Result<Manifest, StoreError> {
-        let path = self.addressed_path("manifests", &digest.0)?;
-        let manifest = read_object(&path, decode_manifest)?;
-        let actual = full_state_digest(&manifest, digest.0.algorithm)?;
-        if &actual != digest {
-            return Err(StoreError::ManifestDigestMismatch {
-                expected: digest.clone(),
-                actual,
-            });
-        }
-        Ok(manifest)
-    }
-
-    /// Reads canonical observations and verifies their digest.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error for an invalid v1 key, a read or decoding failure,
-    /// or a digest mismatch.
-    pub fn get_observations(
-        &self,
-        digest: &ObservationsDigest,
-    ) -> Result<Observations, StoreError> {
-        let path = self.addressed_path("observations", &digest.0)?;
-        let observations = read_object(&path, decode_observations)?;
-        let actual = observations_digest(&observations, digest.0.algorithm)?;
-        if &actual != digest {
-            return Err(StoreError::ObservationsDigestMismatch {
-                expected: digest.clone(),
-                actual,
-            });
-        }
-        Ok(observations)
-    }
-
-    fn addressed_path(&self, kind: &str, digest: &DigestValue) -> Result<PathBuf, StoreError> {
-        let (algorithm, hex) = digest_parts(digest)?;
-        let objects = self.root.join(kind);
-        files::check_dir(&objects)?;
-        let dir = objects.join(algorithm);
-        files::check_dir(&dir)?;
-        Ok(dir.join(hex))
-    }
-
-    /// Lists capture IDs by filename in ascending order. An absent records
-    /// directory is empty. Use a record read to verify its contents.
-    ///
-    /// # Errors
-    ///
     /// Returns an I/O, name or file type error.
     pub fn record_ids(&self) -> Result<Vec<CaptureId>, StoreError> {
         let mut ids = Vec::new();
-        let dir = self.records();
-        let entries = match files::read_dir(&dir) {
-            Ok(entries) => entries,
+        let entries = match files::read_dir(&self.captures()) {
             Err(StoreError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
                 return Ok(ids);
             }
-            Err(error) => return Err(error),
+            result => result?,
         };
         for entry in entries {
             let entry = entry?;
             let name = entry.file_name();
-            if name
-                .as_encoded_bytes()
-                .starts_with(files::TEMP_PREFIX.as_bytes())
-            {
-                continue;
-            }
             let id: CaptureId = name
                 .to_str()
                 .and_then(|name| {
@@ -475,10 +328,15 @@ impl Store {
                         .filter(|id: &CaptureId| id.to_string() == name)
                 })
                 .ok_or_else(|| StoreError::InvalidName(entry.path()))?;
-            if !entry.file_type()?.is_file() {
-                return Err(StoreError::UnexpectedFileType(entry.path()));
+            let path = entry.path();
+            if !entry.file_type()?.is_dir() {
+                return Err(StoreError::UnexpectedFileType(path));
             }
-            ids.push(id);
+            let record = path.join("record");
+            if files::metadata(&record)?.is_some() {
+                files::check_file(&record)?;
+                ids.push(id);
+            }
         }
         ids.sort_unstable();
         Ok(ids)
@@ -487,14 +345,11 @@ impl Store {
     /// Rebuilds the catalog from records and their digest sidecars alone.
     ///
     /// # Errors
-    ///
-    /// Returns listing and record verification errors, or catalog errors for
-    /// the requested dataset.
+    /// Returns listing and record verification errors, or catalog errors.
     pub fn rebuild_catalog(&self, dataset: DatasetId) -> Result<Catalog, StoreError> {
         let mut catalog = Catalog::new(dataset);
-        let dir = self.records();
         for id in self.record_ids()? {
-            let record = self.read_record(&dir, id)?;
+            let record = self.get_record(id)?;
             if record.dataset() == dataset {
                 catalog.insert(record).map_err(StoreError::Catalog)?;
             }
@@ -502,33 +357,22 @@ impl Store {
         Ok(catalog)
     }
 
-    fn records(&self) -> PathBuf {
-        self.root.join("records")
+    fn captures(&self) -> PathBuf {
+        self.root.join("captures")
     }
 
-    fn record_digests(&self) -> PathBuf {
-        self.root.join("record-digests")
-    }
-
-    fn read_record(&self, records: &Path, id: CaptureId) -> Result<CaptureRecord, StoreError> {
-        let name = id.to_string();
-        let record = read_object(&records.join(&name), decode_record)?;
+    fn read_record(dir: &Path, id: CaptureId) -> Result<CaptureRecord, StoreError> {
+        let record = read_object(&dir.join("record"), decode_record)?;
         if record.id() != id {
             return Err(StoreError::RecordIdMismatch {
                 expected: id,
                 actual: record.id(),
             });
         }
-        self.verify_record_digest(&record, &name)?;
-        Ok(record)
-    }
-
-    fn verify_record_digest(&self, record: &CaptureRecord, name: &str) -> Result<(), StoreError> {
-        let dir = self.record_digests();
-        let path = dir.join(name);
-        let bytes = match files::check_dir(&dir).and_then(|()| files::read_file(&path)) {
+        let path = dir.join("record.digest");
+        let bytes = match files::read_file(&path) {
             Err(StoreError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
-                return Err(StoreError::MissingRecordDigest(record.id()));
+                return Err(StoreError::MissingRecordDigest(id));
             }
             result => result?,
         };
@@ -538,16 +382,45 @@ impl Store {
             .and_then(|token| decode_digest(token).ok())
             .map(RecordDigest)
             .ok_or(StoreError::InvalidRecordDigest(path))?;
-        let actual = record_digest(record, expected.0.algorithm)?;
+        let actual = record_digest(&record, expected.0.algorithm)?;
         if actual != expected {
             return Err(StoreError::RecordDigestMismatch {
-                id: record.id(),
+                id,
                 expected,
                 actual,
             });
         }
-        Ok(())
+        Ok(record)
     }
+}
+
+fn read_part(path: &Path, kind: PartKind) -> Result<Option<Part>, StoreError> {
+    let Some(metadata) = files::metadata(path)? else {
+        return Ok(None);
+    };
+    let object = if metadata.is_file() {
+        StoredPart::Bundle(files::read_file(path)?)
+    } else if metadata.is_dir() {
+        let mut sections = Vec::new();
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| StoreError::InvalidName(entry.path()))?;
+            sections.push((name, files::read_file(&entry.path())?));
+        }
+        StoredPart::Piecewise(sections)
+    } else {
+        return Err(StoreError::UnexpectedFileType(path.into()));
+    };
+    object
+        .decode(kind)
+        .map(Some)
+        .map_err(|source| StoreError::Part {
+            path: path.into(),
+            source,
+        })
 }
 
 fn read_object<T>(

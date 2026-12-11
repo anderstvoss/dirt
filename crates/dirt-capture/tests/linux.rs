@@ -243,7 +243,7 @@ fn assert_observations(
             capture
                 .report
                 .limits
-                .contains(&DeclaredLimit::Platform(Limit::TrustedXattrsMayBeHidden))
+                .contains(&DeclaredLimit::TrustedXattrsMayBeHidden)
         );
     }
     assert_eq!(
@@ -679,7 +679,9 @@ fn exhausted_notification_resources_are_a_declared_limit() {
         capture
             .report
             .limits
-            .contains(&DeclaredLimit::ChangeNotificationUnavailable(reason))
+            .contains(&DeclaredLimit::ChangeNotificationUnavailable(
+                dirt_core::provenance::NotificationLimit::NoSpace
+            ))
     );
 }
 
@@ -706,9 +708,9 @@ fn unsupported_fields_and_observations_are_declared() {
         capture
             .report
             .limits
-            .contains(&DeclaredLimit::Platform(Limit::XattrsUnsupported {
-                path: PathBuf::from("injected"),
-            }))
+            .contains(&DeclaredLimit::XattrsUnsupported(
+                capture.manifest.entries()[0].path.clone()
+            ))
     );
 }
 
@@ -865,6 +867,15 @@ fn retries_multi_file_generation_with_the_original_capture_start() {
     assert_eq!(capture.start.captured(), capture.report.started);
     assert_eq!(capture.report.attempts[0].started.nanoseconds, 0);
     assert_eq!(capture.report.attempts[1].started.nanoseconds, 2);
+    assert_eq!(capture.provenance.attempts.get(), 2);
+    assert_eq!(
+        capture.provenance.started,
+        capture.report.attempts[1].started
+    );
+    assert_eq!(
+        capture.provenance.finished,
+        capture.report.attempts[1].finished
+    );
     assert_eq!(capture.report.finished.nanoseconds, 3);
     let record = capture
         .record(DatasetId::from_random_bytes([2; 16]), vec![])

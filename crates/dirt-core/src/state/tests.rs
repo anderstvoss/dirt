@@ -1,11 +1,12 @@
 use std::{collections::BTreeMap, fmt::Write as _, fs, path::Path};
 
 use crate::{
-    encoding::{decode_manifest, decode_observations, decode_record},
+    encoding::{decode_manifest, decode_observations, decode_provenance, decode_record},
     manifest::{
         Entry, EntryKind, EntryPath, HardlinkGroup, ManifestBuilder, ModificationTime, Timestamp,
     },
     observations::ObservationTable,
+    part::{Part, PartKind, StoredPart},
 };
 
 use super::*;
@@ -23,7 +24,10 @@ fn every_accepted_vector_matches_its_expected_digests() {
     let mut count = 0;
     for entry in fs::read_dir(&root).unwrap() {
         let path = entry.unwrap().path();
-        if path.extension().is_none_or(|ext| ext != "txt") {
+        if path
+            .extension()
+            .is_none_or(|ext| ext != "txt" && ext != "hex")
+        {
             continue;
         }
         let text = fs::read_to_string(&path).unwrap();
@@ -44,11 +48,33 @@ fn every_accepted_vector_matches_its_expected_digests() {
             }
         } else if text.starts_with("dirt-observations ") {
             let observations = decode_observations(&text).unwrap();
+            let empty = decode_manifest("dirt-manifest 1\n").unwrap();
+            let part = Part::filesystem(&empty, Some(&observations)).unwrap();
             write_vector_line(
                 &mut actual,
-                "observations",
-                &observations_digest(&observations, ALGORITHM).unwrap().0,
+                "section-observations",
+                &part.section_digest("observations", ALGORITHM).unwrap().0,
             );
+        } else if text.starts_with("dirt-provenance ") {
+            let part = Part::capture(&decode_provenance(&text).unwrap()).unwrap();
+            write_vector_line(
+                &mut actual,
+                "section-provenance",
+                &part.section_digest("provenance", ALGORITHM).unwrap().0,
+            );
+            write_vector_line(&mut actual, "part-capture", &part.digest(ALGORITHM).0);
+        } else if path.extension().is_some_and(|ext| ext == "hex") {
+            let part = StoredPart::Bundle(crate::encoding::tests::unhex(&text))
+                .decode(PartKind::Filesystem)
+                .unwrap();
+            for name in ["entries", "evidence"] {
+                write_vector_line(
+                    &mut actual,
+                    &format!("section-{name}"),
+                    &part.section_digest(name, ALGORITHM).unwrap().0,
+                );
+            }
+            write_vector_line(&mut actual, "part-filesystem", &part.digest(ALGORITHM).0);
         } else {
             let record = decode_record(&text).unwrap();
             write_vector_line(
@@ -58,7 +84,7 @@ fn every_accepted_vector_matches_its_expected_digests() {
             );
         }
 
-        let expected = expected_dir.join(path.file_name().unwrap());
+        let expected = expected_dir.join(path.with_extension("txt").file_name().unwrap());
         assert_eq!(actual, fs::read_to_string(expected).unwrap(), "{path:?}");
         count += 1;
     }
@@ -112,18 +138,10 @@ fn changing_ownership_keeps_the_content_tree_and_changes_full_state() {
 }
 
 #[test]
-fn observations_change_only_the_observations_and_record_digests() {
+fn observations_change_only_the_section_part_and_record_digests() {
     let manifest = decode_manifest(WORKED_FULL).unwrap();
     let (content, full) = digests(&manifest);
     let root = decode_record(ROOT_RECORD).unwrap();
-    let record = CaptureRecord::try_new(
-        root.id(),
-        root.dataset(),
-        root.captured(),
-        vec![],
-        full.clone(),
-    )
-    .unwrap();
     let first = decode_observations(
         "dirt-observations 1\nusers unsupported\ngroups unsupported\nbirth-times supported\nbirth empty 0.000000000\n",
     )
@@ -140,11 +158,28 @@ fn observations_change_only_the_observations_and_record_digests() {
         },
     );
 
-    let first_key = observations_digest(&first, ALGORITHM).unwrap();
-    let second_key = observations_digest(&second, ALGORITHM).unwrap();
-    assert_ne!(first_key, second_key);
-    let first_record = record.clone().with_observations(first_key);
-    let second_record = record.clone().with_observations(second_key);
+    let make_part = |observations| Part::filesystem(&manifest, observations).unwrap();
+    let make_record = |part: &Part| {
+        CaptureRecord::try_new(
+            root.id(),
+            root.dataset(),
+            root.captured(),
+            vec![],
+            full.clone(),
+            part.digest(ALGORITHM),
+        )
+        .unwrap()
+    };
+    let first_part = make_part(Some(&first));
+    let second_part = make_part(Some(&second));
+    assert_ne!(
+        first_part.section_digest("observations", ALGORITHM),
+        second_part.section_digest("observations", ALGORITHM)
+    );
+    assert_ne!(first_part.digest(ALGORITHM), second_part.digest(ALGORITHM));
+    let record = make_record(&make_part(None));
+    let first_record = make_record(&first_part);
+    let second_record = make_record(&second_part);
     assert_eq!(first_record.state(), second_record.state());
     assert_eq!(first_record.state(), &full);
     assert_eq!(digests(&manifest), (content, full));
@@ -282,6 +317,7 @@ fn unrepresentable_objects_return_the_canonical_encoding_error() {
         record.captured(),
         vec![],
         state,
+        record.filesystem().clone(),
     )
     .unwrap();
     let error = encode_record(&invalid).unwrap_err();
