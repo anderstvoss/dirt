@@ -19,6 +19,7 @@ const MAX_BUFFER: usize = 65_536;
 pub(super) enum Target<'a> {
     Descriptor(BorrowedFd<'a>),
     NoFollow(&'a Path),
+    Pinned(&'a Path),
 }
 
 fn initialized_read(
@@ -47,6 +48,10 @@ impl Target<'_> {
             Self::Descriptor(fd) => {
                 initialized_read(|list| fs::flistxattr(fd, list), || fs::flistxattr_query(fd))
             }
+            Self::Pinned(path) => initialized_read(
+                |list| fs::listxattr(path, list),
+                || fs::listxattr_query(path),
+            ),
             Self::NoFollow(path) => initialized_read(
                 |list| fs::llistxattr(path, list),
                 || fs::llistxattr_query(path),
@@ -61,6 +66,10 @@ impl Target<'_> {
                 |value| fs::fgetxattr(fd, name, value),
                 || fs::fgetxattr_query(fd, name),
             ),
+            Self::Pinned(path) => initialized_read(
+                |value| fs::getxattr(path, name, value),
+                || fs::getxattr_query(path, name),
+            ),
             Self::NoFollow(path) => initialized_read(
                 |value| fs::lgetxattr(path, name, value),
                 || fs::lgetxattr_query(path, name),
@@ -72,6 +81,7 @@ impl Target<'_> {
         let arg = OsStr::from_bytes(name);
         match self {
             Self::Descriptor(fd) => fs::fsetxattr(fd, arg, value, XattrFlags::empty()),
+            Self::Pinned(path) => fs::setxattr(path, arg, value, XattrFlags::empty()),
             Self::NoFollow(path) => fs::lsetxattr(path, arg, value, XattrFlags::empty()),
         }
         .map_err(|error| filesystem_error("set", path, Field::Xattr(name.to_vec()), error))
@@ -81,6 +91,7 @@ impl Target<'_> {
         let arg = OsStr::from_bytes(name);
         match self {
             Self::Descriptor(fd) => fs::fremovexattr(fd, arg),
+            Self::Pinned(path) => fs::removexattr(path, arg),
             Self::NoFollow(path) => fs::lremovexattr(path, arg),
         }
         .or_else(|error| {
@@ -108,6 +119,20 @@ pub(super) fn read(
     path: &Path,
     trusted_visible: bool,
 ) -> Result<XattrRead, PlatformError> {
+    read_all(target, path, trusted_visible).map_err(|mut errors| {
+        if errors.is_empty() {
+            filesystem_error("read", path, Field::Xattrs, Errno::IO)
+        } else {
+            errors.remove(0)
+        }
+    })
+}
+
+pub(super) fn read_all(
+    target: Target<'_>,
+    path: &Path,
+    trusted_visible: bool,
+) -> Result<XattrRead, Vec<PlatformError>> {
     let mut limits = Vec::new();
     if !trusted_visible {
         limits.push(Limit::TrustedXattrsMayBeHidden);
@@ -126,10 +151,11 @@ pub(super) fn read(
                 });
             }
             Err(Errno::RANGE | Errno::INTR) => continue,
-            Err(error) => return Err(filesystem_error("list", path, Field::Xattrs, error)),
+            Err(error) => return Err(vec![filesystem_error("list", path, Field::Xattrs, error)]),
         };
         let names_before = names(&first);
         let mut attributes = Attributes::new();
+        let mut failures = Vec::new();
         for name in &names_before {
             match target.get(name) {
                 Ok(value) => {
@@ -140,7 +166,7 @@ pub(super) fn read(
                     continue 'snapshot;
                 }
                 Err(error) => {
-                    return Err(filesystem_error(
+                    failures.push(filesystem_error(
                         "read",
                         path,
                         Field::Xattr(name.to_vec()),
@@ -151,16 +177,20 @@ pub(super) fn read(
         }
         match target.list() {
             Ok(second) if names_before == names(&second) => {
-                return Ok(XattrRead { attributes, limits });
+                return if failures.is_empty() {
+                    Ok(XattrRead { attributes, limits })
+                } else {
+                    Err(failures)
+                };
             }
             Ok(_) | Err(Errno::RANGE | Errno::INTR) => attribute = None,
-            Err(error) => return Err(filesystem_error("list", path, Field::Xattrs, error)),
+            Err(error) => return Err(vec![filesystem_error("list", path, Field::Xattrs, error)]),
         }
     }
-    Err(PlatformError::UnstableXattrs {
+    Err(vec![PlatformError::UnstableXattrs {
         path: path.to_owned(),
         attribute,
-    })
+    }])
 }
 
 pub(in crate::linux) fn reconcile(

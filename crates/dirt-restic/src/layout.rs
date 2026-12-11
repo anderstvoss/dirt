@@ -4,12 +4,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use dirt_capture::PayloadSpool;
 use dirt_core::{
     digest::ContentDigest,
     encoding::digest_parts,
-    manifest::{EntryKind, EntryPath, Manifest, Timestamp},
+    manifest::{EntryKind, Manifest, Timestamp},
 };
-use dirt_platform::materialize;
 
 use crate::{Error, SnapshotId, allowlist, json::Value, restic::Cli, tree};
 
@@ -21,7 +21,6 @@ pub(crate) const EPOCH: Timestamp = Timestamp {
 pub(crate) struct Blob<'a> {
     digest: &'a ContentDigest,
     size: u64,
-    source: &'a EntryPath,
 }
 
 pub(crate) type Blobs<'a> = BTreeMap<String, Blob<'a>>;
@@ -37,7 +36,6 @@ pub(crate) fn blobs(manifest: &Manifest) -> Result<Blobs<'_>, Error> {
             let blob = result.entry(hex.clone()).or_insert(Blob {
                 digest,
                 size: *size,
-                source: &entry.path,
             });
             if blob.size != *size {
                 return Err(Error::BlobSize {
@@ -67,7 +65,7 @@ pub(crate) fn expected_meta(observations: bool, complete: bool) -> BTreeSet<Stri
     names
 }
 
-pub(crate) fn stage(source: &Path, data: &Path, blobs: &Blobs<'_>) -> Result<(), Error> {
+pub(crate) fn stage(spool: &PayloadSpool, data: &Path, blobs: &Blobs<'_>) -> Result<(), Error> {
     let mut current_shard = None;
     fs::create_dir(data)?;
     for (hex, blob) in blobs {
@@ -77,7 +75,15 @@ pub(crate) fn stage(source: &Path, data: &Path, blobs: &Blobs<'_>) -> Result<(),
             fs::create_dir(shard)?;
             current_shard = Some(shard.to_path_buf());
         }
-        dirt_platform::copy_payload(&materialize::path_in(source, blob.source), &path)?;
+        let missing = || Error::MissingSpoolBlob(blob.digest.to_string());
+        let source = spool.blob_path(blob.digest).ok_or_else(missing)?;
+        match fs::symlink_metadata(&source) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(missing()),
+            result => {
+                result?;
+            }
+        }
+        dirt_platform::copy_payload(&source, &path)?;
         verify_blob(&path, blob)?;
     }
     Ok(())
@@ -92,7 +98,7 @@ pub(crate) fn neutralize(path: &Path) -> Result<(), Error> {
     }
     let failures = dirt_platform::apply_xattrs(path, &BTreeMap::new())?;
     if !failures.is_empty() {
-        return Err(Error::AcquisitionMetadata(failures));
+        return Err(Error::StagingMetadata(failures));
     }
     dirt_platform::set_mode(path, if directory { 0o500 } else { 0o400 })?;
     dirt_platform::set_mtime(path, EPOCH)?;

@@ -2,7 +2,6 @@
 #![forbid(unsafe_code)]
 #![cfg(target_os = "linux")]
 
-mod acquire;
 mod allowlist;
 mod index;
 mod json;
@@ -10,6 +9,7 @@ mod keys;
 mod layout;
 mod namespace;
 mod restic;
+mod scratch;
 mod time;
 pub mod tree;
 
@@ -35,14 +35,14 @@ use dirt_core::{
     state::record_digest,
 };
 
-use dirt_platform::{Limit, PlatformError, materialize};
+use dirt_capture::PayloadSpool;
+use dirt_platform::{PlatformError, materialize};
 
-use acquire::Scratch;
-pub use acquire::{Acquisition, LinuxCopy};
 use allowlist::{NativeWrite, Snapshot};
 pub use keys::KeyReport;
 use namespace::Mount;
 use restic::Cli;
+use scratch::Scratch;
 use tree::{Field, PlatformXattrs, Report};
 #[cfg(test)]
 use tree::{UnsupportedXattrs, Xattrs};
@@ -77,7 +77,6 @@ impl SnapshotId {
 pub struct Locators {
     pub complete: SnapshotId,
     pub record: SnapshotId,
-    pub limits: BTreeSet<Limit>,
 }
 
 /// Explicit credential source. The adapter does not read or generate passwords.
@@ -120,7 +119,7 @@ impl Exit {
 pub enum Error {
     Io(io::Error),
     Platform(PlatformError),
-    AcquisitionMetadata(Vec<PlatformError>),
+    StagingMetadata(Vec<PlatformError>),
     Capture(Box<CaptureError>),
     Encode(EncodeError),
     Decode(DecodeError),
@@ -161,7 +160,7 @@ pub enum Error {
     ConflictingRecord(CaptureId),
     MissingCapture(CaptureId),
     DestinationOccupied,
-    CacheInsideSource,
+    MissingSpoolBlob(String),
     CleanupRefused(SnapshotId),
 }
 
@@ -173,7 +172,6 @@ pub enum ShadowedPath {
     Scratch,
     Program,
     WorkingDirectory,
-    PublishedIndex,
 }
 
 impl fmt::Display for Error {
@@ -400,29 +398,22 @@ impl Repository {
     /// fidelity failure, or Restic failure.
     pub fn publish_capture(
         &self,
-        source: &Path,
+        spool: &PayloadSpool,
         record: &CaptureRecord,
         manifest: &Manifest,
         observations: Option<&Observations>,
     ) -> ResultOf<Locators> {
-        self.operation(|| self.publish(source, record, manifest, observations))
+        self.operation(|| self.publish(spool, record, manifest, observations))
     }
 
     fn publish(
         &self,
-        source: &Path,
+        spool: &PayloadSpool,
         record: &CaptureRecord,
         manifest: &Manifest,
         observations: Option<&Observations>,
     ) -> Result<Locators, Error> {
         validate_capture(record, manifest, observations)?;
-        let source = source.canonicalize()?;
-        namespace::check_path(&source, &self.cli.scratch, ShadowedPath::Scratch)?;
-        namespace::check_path(&source, &self.published_index, ShadowedPath::PublishedIndex)?;
-        if let Some(cache) = &self.cli.cache {
-            namespace::check_path(&source, cache, ShadowedPath::Cache)
-                .map_err(|_| Error::CacheInsideSource)?;
-        }
         for path in [&self.cli.scratch, &self.cli.workdir, &self.cli.program] {
             for target in ["/data", "/meta"] {
                 namespace::check_path(Path::new(target), path, ShadowedPath::WorkingDirectory)?;
@@ -447,13 +438,10 @@ impl Repository {
             None
         };
 
-        let staged = tree::verify(&source, manifest, &PlatformXattrs)?;
-        let limits = staged.limits.clone();
-        require_exact(staged, "source view", None)?;
         let scratch = Scratch::new(&self.cli.scratch)?;
         let blobs = layout::blobs(manifest)?;
         let data = scratch.0.join("data");
-        layout::stage(&source, &data, &blobs)?;
+        layout::stage(spool, &data, &blobs)?;
 
         let meta = scratch.0.join("meta");
         write_record(&meta, record, &bytes)?;
@@ -497,7 +485,6 @@ impl Repository {
         Ok(Locators {
             complete,
             record: marker,
-            limits,
         })
     }
 

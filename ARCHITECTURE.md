@@ -39,6 +39,14 @@ residual metadata. See the [adapter documentation](crates/dirt-restic/README.md)
 
 Use a backend-neutral acquisition layer with interchangeable validated live reads, linked/staged views, native filesystem snapshots and cooperative application preparation. Distinguish source consistency from binary fidelity: live-read checks cannot prove atomicity, a filesystem snapshot is not automatically application-consistent, and unsaved process memory is outside scope. Capture exact bytes, reject detected inconsistent or unreadable required files, do not publish incomplete native snapshots. All selected backends consume the same acquired state or verified equivalent staged data. Acquire metadata from original source view, not staging filesystem. Stream and hash where practical; no mandatory full copy or unbounded RAM. Provide stable path access for path-oriented engines as needed. Backend staging and source preparation are separate concerns.
 
+The [capture scanner](crates/dirt-capture/README.md) implements a candidate
+provider contract and a Linux live read. It checks pinned entry metadata,
+directory membership, mount IDs and local change events. A retry uses a
+fresh view and private spool under the original capture ID and time. The
+scanner hashes and spools from one read. Restic verifies that spool against
+the manifest and publishes from it. The in-memory report provides the
+acquisition interval, attempts, exclusions, limits and errors.
+
 A capture record stores the UTC time at which source acquisition starts.
 The manifest describes the acquired state at or after that time.
 

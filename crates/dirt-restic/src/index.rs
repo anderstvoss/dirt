@@ -8,7 +8,7 @@ use std::{
 
 use dirt_core::identity::CaptureId;
 
-use crate::{Error, acquire::Scratch};
+use crate::{Error, scratch::Scratch};
 
 pub(crate) fn lock(path: &Path) -> Result<File, Error> {
     let name = path

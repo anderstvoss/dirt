@@ -31,3 +31,15 @@ Linux mode updates pin an entry without following the final component and
 apply permissions through its procfs descriptor. Mode updates require procfs
 and reject symlinks with a typed error.
 Trailing separators on no-follow operations still name the final entry.
+
+
+## Live source handles
+
+The Linux source API opens directories and entry handles through
+descriptor-relative no-follow operations. Linux procfs magic links allow
+the code to stream a pinned regular inode and read xattrs on a pinned entry
+after its directory binding changes. The symlink target comes from
+`readlinkat` with the symlink descriptor. The scanner checks the bindings
+and rejects detected changes. Required metadata includes the `statx`
+mount ID to detect same-device mount boundaries. Inotify on directories and
+multiply linked entries supplements ctime for local writes.

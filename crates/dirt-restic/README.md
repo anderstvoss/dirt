@@ -16,9 +16,10 @@ README with a Python 3 standard-library recovery script. A publication
 marker has the same two roots, with empty `/data` and the record and digest in
 `/meta`. Level-1 snapshots return a typed unsupported-layout error.
 
-A publish requires a quiescent source matching the supplied manifest. The
-adapter verifies the view, stages blobs by reflink or extent copy, and hashes
-each staged payload. It reads back and verifies the complete snapshot before
+Publish takes the [capture scanner's private spool](../dirt-capture/README.md)
+and the corresponding manifest, record and optional observations. The
+adapter stages blobs by reflink or extent copy and verifies their digests.
+It reads back and verifies the complete snapshot before
 writing a pending record. Successful pending readback precedes the tag
 operation that publishes the marker. Exit 3 can leave an orphan snapshot
 and never publishes a marker. The verification compares native fields and
@@ -61,7 +62,7 @@ The cache resolves before the namespace changes `HOME`. The precedence is
 `Repository::with_cache_dir`, absolute `RESTIC_CACHE_DIR`, absolute
 `$XDG_CACHE_HOME/restic`, then absolute `$HOME/.cache/restic`. With no cache
 directory the commands run uncached. Keep the cache and the local index
-outside the source tree.
+outside captured trees to avoid capturing backend state in future scans.
 
 A dedicated store is preferred. Call `Repository::init` with the new
 installation password file and local key-ID output path. Restic 0.20.0
