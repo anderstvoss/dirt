@@ -1,7 +1,19 @@
 {
   "findings": {
     "birth_time": {
-      "classification": "unsupported source"
+      "classification": "observed",
+      "getattrlist": {
+        "max_observed_fraction_digits": 9,
+        "samples": 32
+      },
+      "max_observed_fraction_digits": 9,
+      "samples": 32,
+      "stat_float": {
+        "max_float_ulp_ns": 239,
+        "max_observed_fraction_digits": 6,
+        "rounded_to_us": true,
+        "samples": 32
+      }
     },
     "case_pair": {
       "classification": "observed",
@@ -11,39 +23,62 @@
     "component_length": {
       "ascii_component": 255,
       "capped": false,
-      "classification": "observed"
+      "classification": "observed",
+      "next_rejection": {
+        "classification": "observed",
+        "during_removal": false,
+        "errno": 63
+      }
     },
     "git_names": {
       "cases": {
         "attributes": {
           "classification": "observed",
           "distinct": false,
-          "first_spelling": true
+          "entry_exists": false,
+          "first_spelling": true,
+          "requested_spelling": ".GITATTRIBUTES",
+          "resolved_spelling": ".gitattributes"
         },
         "case": {
           "classification": "observed",
           "distinct": false,
-          "first_spelling": true
+          "entry_exists": false,
+          "first_spelling": true,
+          "requested_spelling": ".GIT",
+          "resolved_spelling": ".git"
         },
         "ignore": {
           "classification": "observed",
           "distinct": false,
-          "first_spelling": true
+          "entry_exists": false,
+          "first_spelling": true,
+          "requested_spelling": ".GITIGNORE",
+          "resolved_spelling": ".gitignore"
         },
         "modules": {
           "classification": "observed",
           "distinct": false,
-          "first_spelling": true
+          "entry_exists": false,
+          "first_spelling": true,
+          "requested_spelling": ".GITMODULES",
+          "resolved_spelling": ".gitmodules"
         },
         "short_alias": {
           "classification": "exact",
           "distinct": true,
-          "exact_spellings": true
+          "entry_exists": true,
+          "entry_spelling": "git~1",
+          "exact_spellings": true,
+          "requested_spelling": "git~1"
         },
         "trailing_dot": {
           "classification": "exact",
           "distinct": true,
-          "exact_spellings": true
+          "entry_exists": true,
+          "entry_spelling": ".git.",
+          "exact_spellings": true,
+          "requested_spelling": ".git."
         }
       },
       "classification": "observed"
@@ -68,8 +103,9 @@
     },
     "mtime": {
       "classification": "exact",
-      "exact_samples": 13,
-      "samples": 13,
+      "exact_samples": 46,
+      "max_observed_fraction_digits": 9,
+      "samples": 46,
       "smallest_observed_step_ns": 1
     },
     "normalization_pair": {
@@ -80,85 +116,127 @@
     "path_length": {
       "absolute_path_units": 1023,
       "capped": false,
-      "classification": "observed"
+      "classification": "observed",
+      "next_rejection": {
+        "classification": "observed",
+        "during_removal": false,
+        "errno": 63
+      }
     },
     "reserved_names": {
       "cases": {
         "asterisk": {
           "classification": "exact",
-          "exact_spelling": true
+          "entry_spelling": "a*b",
+          "exact_spelling": true,
+          "requested_spelling": "a*b"
         },
         "aux": {
           "classification": "exact",
-          "exact_spelling": true
+          "entry_spelling": "AUX",
+          "exact_spelling": true,
+          "requested_spelling": "AUX"
         },
         "backslash": {
           "classification": "exact",
-          "exact_spelling": true
+          "entry_spelling": "a\\b",
+          "exact_spelling": true,
+          "requested_spelling": "a\\b"
         },
         "colon": {
           "classification": "exact",
-          "exact_spelling": true
+          "entry_spelling": "a:b",
+          "exact_spelling": true,
+          "requested_spelling": "a:b"
         },
         "con": {
           "classification": "exact",
-          "exact_spelling": true
+          "entry_spelling": "CON",
+          "exact_spelling": true,
+          "requested_spelling": "CON"
         },
         "control": {
           "classification": "exact",
-          "exact_spelling": true
+          "entry_spelling": "a\u0001b",
+          "exact_spelling": true,
+          "requested_spelling": "a\u0001b"
         },
         "greater_than": {
           "classification": "exact",
-          "exact_spelling": true
+          "entry_spelling": "a>b",
+          "exact_spelling": true,
+          "requested_spelling": "a>b"
         },
         "less_than": {
           "classification": "exact",
-          "exact_spelling": true
+          "entry_spelling": "a<b",
+          "exact_spelling": true,
+          "requested_spelling": "a<b"
         },
         "nul": {
           "classification": "exact",
-          "exact_spelling": true
+          "entry_spelling": "NUL.txt",
+          "exact_spelling": true,
+          "requested_spelling": "NUL.txt"
         },
         "pipe": {
           "classification": "exact",
-          "exact_spelling": true
+          "entry_spelling": "a|b",
+          "exact_spelling": true,
+          "requested_spelling": "a|b"
         },
         "printer": {
           "classification": "exact",
-          "exact_spelling": true
+          "entry_spelling": "LPT1",
+          "exact_spelling": true,
+          "requested_spelling": "LPT1"
         },
         "printer_console": {
           "classification": "exact",
-          "exact_spelling": true
+          "entry_spelling": "PRN",
+          "exact_spelling": true,
+          "requested_spelling": "PRN"
         },
         "question": {
           "classification": "exact",
-          "exact_spelling": true
+          "entry_spelling": "a?b",
+          "exact_spelling": true,
+          "requested_spelling": "a?b"
         },
         "quote": {
           "classification": "exact",
-          "exact_spelling": true
+          "entry_spelling": "a\"b",
+          "exact_spelling": true,
+          "requested_spelling": "a\"b"
         },
         "serial": {
           "classification": "exact",
-          "exact_spelling": true
+          "entry_spelling": "COM1",
+          "exact_spelling": true,
+          "requested_spelling": "COM1"
         },
         "slash": {
           "classification": "unsupported source",
+          "requested_spelling": "/",
           "separator": true
         },
         "superscript_device": {
           "classification": "exact",
-          "exact_spelling": true
+          "entry_spelling": "COM\u00b9",
+          "exact_spelling": true,
+          "requested_spelling": "COM\u00b9"
         },
         "trailing_dot": {
           "classification": "exact",
-          "exact_spelling": true
+          "entry_spelling": "trail.",
+          "exact_spelling": true,
+          "requested_spelling": "trail."
         },
         "trailing_space": {
           "classification": "exact",
-          "exact_spelling": true
+          "entry_spelling": "trail ",
+          "exact_spelling": true,
+          "requested_spelling": "trail "
         }
       },
       "classification": "observed"
@@ -184,7 +262,7 @@
   "os_version": [
     15,
     8,
-    2
+    3
   ],
   "profile": "apfs-insensitive",
   "python": [
@@ -192,5 +270,5 @@
     13,
     17
   ],
-  "schema": 1
+  "schema": 2
 }

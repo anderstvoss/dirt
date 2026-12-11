@@ -67,89 +67,103 @@ Filesystem name probes test source representation. The backends did not
 round-trip those E12 names as a set. The mounted Linux run did not test
 foreign ownership, root metadata, alternate streams, ZFS, NTFS or native APFS.
 
-## First hosted APFS and NTFS run
+## Hosted APFS and NTFS evidence
 
-The [Dec 10 hosted run](https://github.com/anderstvoss/dirt/actions/runs/48669856124)
-ran on `main` at `107a0094ee6395e000852c44d0ba8c4226b74704`. All three jobs
-passed. Each profile used one set of fresh synthetic fixtures with Python
-3.13.17. The JSON preserves the hosted probe's schema v1, classifications and
-measurements. The artifact review found no runner identifiers or absolute
-paths.
+The [first hosted run (48669856124)](https://github.com/anderstvoss/dirt/actions/runs/48669856124)
+ran on `main` at `107a0094ee6395e000852c44d0ba8c4226b74704`. It
+reported APFS birth time as unsupported, missed all NTFS component
+boundaries and both Server 2025 absolute path boundaries, and checked DOS
+device spellings by creation and enumeration alone.
+
+The [Dec 10 rerun (48707731346)](https://github.com/anderstvoss/dirt/actions/runs/48707731346)
+ran on `fe-3/hosted-results` at `c992e5317b012339ae35f7db01e367c168693cec`.
+All three jobs passed with Python 3.13.17 and fresh synthetic fixtures.
+The linked JSON uses hosted probe schema v2. It contains measurements, fixed
+fixture spellings and platform versions. The artifact review found no runner
+identifiers or absolute paths.
 
 These are **source-filesystem observations only**. The run performed no
-Git or Restic capture and restore. A proposed next increment is to test
-same-profile capture and restore with both backends, verifying names, payload
-bytes, metadata and sparse allocation separately and recording explicit
-rejections and any silent loss (#13, #16).
+Git or Restic capture and restore. The proposed next increment is
+same-profile capture and restore with both backends, verifying names,
+payload bytes, metadata and sparse allocation separately.
 
-| Profile and evidence | Runner and reported OS version | Volume | Case and NFC/NFD pairs | Path probe (ASCII component / absolute path) |
-| --- | --- | --- | --- | --- |
-| [APFS case-sensitive](results/fs-matrix/apfs-cs.json) | `macos-15`, macOS 15.8.2 arm64 | 512 MiB image | Case pair coexisted. NFC/NFD collided. | 255 / 1,023 bytes |
-| [APFS case-insensitive](results/fs-matrix/apfs-ci.json) | `macos-15`, macOS 15.8.2 arm64 | 512 MiB image | Both collided. | 255 / 1,023 bytes |
-| [NTFS system](results/fs-matrix/ntfs-windows-2025-system.json) | `windows-2025`, Windows 10.0.26100 x86_64 | Existing system volume | Case collided. NFC/NFD coexisted. | Both probes ended with WinError 123. |
-| [NTFS VHDX](results/fs-matrix/ntfs-windows-2025.json) | `windows-2025`, Windows 10.0.26100 x86_64 | 512 MiB dynamic VHDX | Case collided. NFC/NFD coexisted. | Both probes ended with WinError 123. |
-| [NTFS system](results/fs-matrix/ntfs-windows-11-arm-system.json) | `windows-11-arm`, Windows 10.0.26200 arm64 | Existing system volume | Case collided. NFC/NFD coexisted. | WinError 123 / 32,762 UTF-16 code units |
-| [NTFS VHDX](results/fs-matrix/ntfs-windows-11-arm.json) | `windows-11-arm`, Windows 10.0.26200 arm64 | 512 MiB dynamic VHDX | Case collided. NFC/NFD coexisted. | WinError 123 / 32,762 UTF-16 code units |
+| Profile and evidence | Runner and reported OS version | Volume | Case and NFC/NFD pairs | Plain component / path | Extended component / path |
+| --- | --- | --- | --- | --- | --- |
+| [APFS case-sensitive](results/fs-matrix/apfs-cs.json) | `macos-15`, macOS 15.8.3 arm64 | 512 MiB image | Case coexisted. NFC/NFD collided. | 255 / 1,023 bytes | Windows API only |
+| [APFS case-insensitive](results/fs-matrix/apfs-ci.json) | `macos-15`, macOS 15.8.3 arm64 | 512 MiB image | Both collided. | 255 / 1,023 bytes | Windows API only |
+| [NTFS system](results/fs-matrix/ntfs-windows-2025-system.json) | `windows-2025`, Windows 10.0.26100 x86_64 | Existing system volume | Case collided. NFC/NFD coexisted. | 255 / 32,744 | 255 / 32,744 |
+| [NTFS VHDX](results/fs-matrix/ntfs-windows-2025.json) | `windows-2025`, Windows 10.0.26100 x86_64 | 512 MiB dynamic VHDX | Case collided. NFC/NFD coexisted. | 255 / 32,744 | 255 / 32,744 |
+| [NTFS system](results/fs-matrix/ntfs-windows-11-arm-system.json) | `windows-11-arm`, Windows 10.0.26200 arm64 | Existing system volume | Case collided. NFC/NFD coexisted. | 255 / 32,762 | 255 / 32,762 |
+| [NTFS VHDX](results/fs-matrix/ntfs-windows-11-arm.json) | `windows-11-arm`, Windows 10.0.26200 arm64 | 512 MiB dynamic VHDX | Case collided. NFC/NFD coexisted. | 255 / 32,762 | 255 / 32,762 |
 
-The path values are observed directory create/remove boundaries for ASCII
-names under the probe roots. The probe handled WinError 3 and 206 as length
-rejections and exited without a boundary on WinError 123. The Server 2025
-errors therefore establish no path limit, and the arm64 path measurement
-applies to the tested API and root. [Windows path length documentation](https://learn.microsoft.com/en-us/windows/win32/fileio/maximum-file-path-limitation)
+The path probes found the longest ASCII name or nested path they could
+create and remove from the chosen scratch roots. Windows counts are UTF-16
+code units and omit the extended prefix in reported lengths. CPython counts
+that prefix toward its 32,767-unit argument limit. `LongPathsEnabled` was
+enabled on both runner images. The first rejected component returned WinError
+123 on all four NTFS profiles and both path forms. The first rejected
+absolute path returned WinError 123 on Server 2025 and WinError 3 on arm64.
+The probe records these as path API rejections. The reason for the
+18-unit difference between the two images is unresolved. [Windows path
+length documentation](https://learn.microsoft.com/en-us/windows/win32/fileio/maximum-file-path-limitation)
 
 ### Names and Git escaping
 
 - **APFS** rejected the raw invalid UTF-8 name with errno 92. Both images
-  preserved all other tested reserved-name spellings verbatim, including DOS
-  device names, control characters, backslash, and trailing dots and spaces.
-  Slash was classified as a separator without a creation attempt.
-- **NTFS** preserved and enumerated the test name containing a lone
-  UTF-16 surrogate. Slash and backslash were skipped as separators. The tests
-  rejected `*`, `?`, `"`, `<`, `>`, `|` and the control character with
-  WinError 123, and rejected the colon directory with WinError 267. Creating
-  the trailing-dot and trailing-space directories returned success, but
-  neither requested spelling appeared in the listing.
-- **NTFS DOS device names** returned a surprising `exact` for `CON`, `AUX`,
-  `PRN`, `COM1`, `COM¹` and `LPT1` across all four profiles. The
-  directory-only probe passed an absolute path to `os.mkdir` and then
-  checked for the literal spelling in enumeration. `NUL.txt` failed with
-  WinError 3. Keep the recorded results and treat those successes as
-  specific to this creation and enumeration path. The portable Windows
-  naming rules reserve those spellings. [Microsoft naming rules](https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file)
-- **Git spellings** compared literal `.git` with `.GIT`, `.git.` and
-  `git~1`, and compared case variants of `.gitattributes`, `.gitignore`
-  and `.gitmodules`. Every pair coexisted on APFS case-sensitive. On APFS
-  case-insensitive the four case pairs collided, while `.git.` and
-  `git~1` coexisted with `.git`. On NTFS the four case pairs and
-  `.git.` collided. `git~1` collided on both system volumes and
-  coexisted on both fresh VHDX volumes. The probe did not query 8.3 alias
-  assignments or Git's handling of these names. These source observations
-  inform the existing Git escaping rule (#16).
+  preserved the tested DOS device names, control characters, backslash and
+  trailing dots and spaces. Slash is a path separator.
+- **NTFS** preserved and enumerated the test name containing a lone UTF-16
+  surrogate. Both path forms rejected directory creation for `*`, `?`,
+  `"`, `<`, `>`, `|` and the control character with WinError 123, and
+  rejected the colon with WinError 267. Slash and backslash are path
+  separators. Deletion checks require an enumerated fixture entry.
+- **NTFS DOS device spellings** `CON`, `NUL.txt`, `AUX`, `PRN`, `COM1`,
+  `COM¹` and `LPT1` were all literal entries on all four profiles.
+  `os.scandir` showed the exact spelling. Plain and extended metadata-only
+  `CreateFileW` opens both reached the same entry, and both path forms
+  deleted it in separate disposable fixtures. The first run had rejected
+  `NUL.txt` with WinError 3. The rerun used neutral parent components so
+  reserved test labels could only occur at the final path component. Keep
+  these findings scoped to the tested runner APIs and directory operations.
+  [Microsoft naming rules](https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file),
+  [Microsoft directory handle API](https://learn.microsoft.com/en-us/windows/win32/fileio/obtaining-a-handle-to-a-directory)
+
+| Requested spelling | APFS case-sensitive and case-insensitive | NTFS system volumes | NTFS VHDX volumes |
+| --- | --- | --- | --- |
+| `trail.` or `trail ` (trailing space) | Exact spelling in either case. | Both requests created `trail`. Plain open and deletion reached it. Extended calls using the requested spellings failed with WinError 2. | Same as system volumes. |
+| `.git.` alongside `.git` | Both spellings coexisted. | Plain path resolved to `.git`. Extended open of `.git.` failed with WinError 2. | Same as system volumes. |
+| `git~1` alongside `.git` | Both spellings coexisted. | No distinct `git~1` entry. Both path forms opened the enumerated `.git` entry. | Both spellings coexisted. |
+
+The case pairs for `.git`, `.gitattributes`, `.gitignore` and
+`.gitmodules` all coexisted on case-sensitive APFS and collided on
+case-insensitive APFS and all NTFS profiles. The trailing-spelling losses
+and system-volume alias demonstrate why a different input spelling may
+reach the same entry. The escaping rule covers these filesystem behaviors.
+[Git escaping rule (#16)](https://github.com/anderstvoss/dirt/issues/16) ·
+[Collision checks (#20)](https://github.com/anderstvoss/dirt/issues/20)
 
 ### Metadata
 
 | Property | Both APFS profiles | All four NTFS profiles |
 | --- | --- | --- |
 | Hardlinks | Both paths referred to the same file and reflected an overwrite. | Same identity and shared overwrite in the hosted administrator context. |
-| Symlinks | A dangling relative target round-tripped without effective root. | A dangling relative target round-tripped with an administrator token, Developer Mode enabled and `SeCreateSymbolicLinkPrivilege` listed. The run did not isolate which setting was sufficient. |
-| Modification time | 13/13 requested values matched. The smallest observed step was 1 ns. | 8/13 values matched. The smallest observed step was 100 ns. |
-| Birth time | The probe reported `unsupported source`. Its CPython 3.13.17 read path requires `st_birthtime_ns`, which that build exposes on Windows only. APFS birth-time precision remains unmeasured. | The greatest number of non-trailing-zero fractional digits among four newly created files was seven on both system volumes and the arm64 VHDX, and six on the Server 2025 VHDX. The probe did not set birth times or measure their resolution. |
+| Symlinks | A dangling relative target round-tripped without effective root. | A dangling relative target round-tripped with an administrator token, Developer Mode enabled and `SeCreateSymbolicLinkPrivilege` listed. |
+| Modification time | 46/46 requests matched. Smallest observed step 1 ns, with up to nine fractional digits. | 9/46 requests matched. Smallest observed step 100 ns, with up to seven fractional digits. |
+| Birth time, 32 newly created files per profile | Native `getattrlist(ATTR_CMN_CRTIME)` through `ctypes` returned up to nine fractional digits. Python `st_birthtime` had float spacing of about 239 ns at the sampled epoch and was rounded to microseconds for an auxiliary readout of up to six digits. | Integer `st_birthtime_ns` returned up to seven fractional digits on all four profiles. The first run sampled four files per profile and saw six on the Server 2025 VHDX and seven on the other three. |
 | Mode bits | Readback matched `0400` and `0700`. | Readback gave `0444` and `0666` after requests for `0400` and `0700`, respectively. |
-| xattrs and alternate data streams | A synthetic xattr round-tripped through `xattr`. The Windows ADS probe was skipped. | A named ADS round-tripped independently of the primary data. The macOS xattr probe was skipped. |
+| xattrs and alternate data streams | A synthetic xattr round-tripped through `xattr`. The ADS test uses the Windows API. | A named ADS round-tripped independently of the primary data. The xattr test uses macOS `xattr`. |
 | Sparse allocation | 4,096 bytes allocated for 1,048,598 logical bytes. | 65,536 bytes allocated for 1,048,598 logical bytes after setting the sparse flag. |
 
-The two sparse probes read back a zero-filled prefix and measured allocation
-via `st_blocks` on APFS and `GetCompressedFileSizeW` on NTFS. They did
-not enumerate hole boundaries. Timestamp steps are observed differences
-between write/read samples. For APFS birth-time follow-up, use a native
-nanosecond readout. For Windows symlinks, test with a standard token and
-controlled Developer Mode and privilege settings. [CPython 3.13.17 stat source](https://github.com/python/cpython/blob/v3.13.17/Modules/posixmodule.c#L2158-L2163),
+The mtime probe writes controlled values and reads them back. Birth-time
+fractional digits describe the returned creation timestamps. Both sparse
+probes read a zero-filled prefix and measured storage allocation via
+`st_blocks` or `GetCompressedFileSizeW`. Hole layout requires a separate
+range query. [Darwin creation-time API](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/getattrlist.2.html) ·
 [Windows symlink API](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-createsymboliclinkw)
 
 ReFS Dev Drive was skipped deliberately on
 [`windows-2025`](results/fs-matrix/refs-windows-2025.json) and
-[`windows-11-arm`](results/fs-matrix/refs-windows-11-arm.json). The
-workflow emits the skip records because the Dev Drive size requirement
-exceeds the disposable image budget. Remaining coverage gaps include
-non-admin Windows links, APFS birth-time precision, ACLs and foreign
-ownership. No probe reported a timeout or a permission-restricted outcome.
+[`windows-11-arm`](results/fs-matrix/refs-windows-11-arm.json). The 50 GB
+Dev Drive minimum exceeds the disposable image budget. No probe reported
+a timeout or a permission-restricted outcome. [Microsoft Dev Drive
+requirements](https://learn.microsoft.com/en-us/windows/dev-drive/)

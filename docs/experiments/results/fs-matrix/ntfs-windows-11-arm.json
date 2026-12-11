@@ -3,7 +3,11 @@
     "birth_time": {
       "classification": "observed",
       "max_observed_fraction_digits": 7,
-      "samples": 4
+      "samples": 32,
+      "stat_ns": {
+        "max_observed_fraction_digits": 7,
+        "samples": 32
+      }
     },
     "case_pair": {
       "classification": "observed",
@@ -11,41 +15,149 @@
       "first_spelling": true
     },
     "component_length": {
-      "classification": "unsupported source",
-      "errno": 22,
-      "winerror": 123
+      "classification": "observed",
+      "extended": {
+        "ascii_component": 255,
+        "capped": false,
+        "classification": "observed",
+        "next_rejection": {
+          "classification": "path API rejection",
+          "during_removal": false,
+          "errno": 22,
+          "winerror": 123
+        }
+      },
+      "plain": {
+        "ascii_component": 255,
+        "capped": false,
+        "classification": "observed",
+        "next_rejection": {
+          "classification": "path API rejection",
+          "during_removal": false,
+          "errno": 22,
+          "winerror": 123
+        }
+      }
     },
     "git_names": {
       "cases": {
         "attributes": {
           "classification": "observed",
           "distinct": false,
-          "first_spelling": true
+          "entry_exists": false,
+          "extended_open": {
+            "classification": "observed",
+            "device": false,
+            "file_type": 1,
+            "opened": true,
+            "reaches_entry": true
+          },
+          "first_spelling": true,
+          "plain_open": {
+            "classification": "observed",
+            "device": false,
+            "file_type": 1,
+            "opened": true,
+            "reaches_entry": true
+          },
+          "requested_spelling": ".GITATTRIBUTES",
+          "resolved_spelling": ".gitattributes"
         },
         "case": {
           "classification": "observed",
           "distinct": false,
-          "first_spelling": true
+          "entry_exists": false,
+          "extended_open": {
+            "classification": "observed",
+            "device": false,
+            "file_type": 1,
+            "opened": true,
+            "reaches_entry": true
+          },
+          "first_spelling": true,
+          "plain_open": {
+            "classification": "observed",
+            "device": false,
+            "file_type": 1,
+            "opened": true,
+            "reaches_entry": true
+          },
+          "requested_spelling": ".GIT",
+          "resolved_spelling": ".git"
         },
         "ignore": {
           "classification": "observed",
           "distinct": false,
-          "first_spelling": true
+          "entry_exists": false,
+          "extended_open": {
+            "classification": "observed",
+            "device": false,
+            "file_type": 1,
+            "opened": true,
+            "reaches_entry": true
+          },
+          "first_spelling": true,
+          "plain_open": {
+            "classification": "observed",
+            "device": false,
+            "file_type": 1,
+            "opened": true,
+            "reaches_entry": true
+          },
+          "requested_spelling": ".GITIGNORE",
+          "resolved_spelling": ".gitignore"
         },
         "modules": {
           "classification": "observed",
           "distinct": false,
-          "first_spelling": true
+          "entry_exists": false,
+          "extended_open": {
+            "classification": "observed",
+            "device": false,
+            "file_type": 1,
+            "opened": true,
+            "reaches_entry": true
+          },
+          "first_spelling": true,
+          "plain_open": {
+            "classification": "observed",
+            "device": false,
+            "file_type": 1,
+            "opened": true,
+            "reaches_entry": true
+          },
+          "requested_spelling": ".GITMODULES",
+          "resolved_spelling": ".gitmodules"
         },
         "short_alias": {
           "classification": "exact",
           "distinct": true,
-          "exact_spellings": true
+          "entry_exists": true,
+          "entry_spelling": "git~1",
+          "exact_spellings": true,
+          "requested_spelling": "git~1"
         },
         "trailing_dot": {
           "classification": "observed",
           "distinct": false,
-          "first_spelling": true
+          "entry_exists": false,
+          "extended_open": {
+            "classification": "observed",
+            "errno": 2,
+            "opened": false,
+            "reaches_entry": false,
+            "winerror": 2
+          },
+          "first_spelling": true,
+          "plain_open": {
+            "classification": "observed",
+            "device": false,
+            "file_type": 1,
+            "opened": true,
+            "reaches_entry": true
+          },
+          "requested_spelling": ".git.",
+          "resolved_spelling": ".git"
         }
       },
       "classification": "observed"
@@ -59,6 +171,11 @@
       "classification": "exact",
       "round_trips": true
     },
+    "long_paths": {
+      "classification": "observed",
+      "enabled": true,
+      "value_missing": false
+    },
     "mac_xattrs": {
       "classification": "unsupported source"
     },
@@ -69,8 +186,9 @@
     },
     "mtime": {
       "classification": "observed",
-      "exact_samples": 8,
-      "samples": 13,
+      "exact_samples": 9,
+      "max_observed_fraction_digits": 7,
+      "samples": 46,
       "smallest_observed_step_ns": 100
     },
     "normalization_pair": {
@@ -79,96 +197,680 @@
       "exact_spellings": true
     },
     "path_length": {
-      "absolute_path_units": 32762,
-      "capped": false,
-      "classification": "observed"
+      "classification": "observed",
+      "extended": {
+        "absolute_path_units": 32762,
+        "capped": false,
+        "classification": "observed",
+        "next_rejection": {
+          "classification": "path API rejection",
+          "during_removal": false,
+          "errno": 2,
+          "winerror": 3
+        }
+      },
+      "plain": {
+        "absolute_path_units": 32762,
+        "capped": false,
+        "classification": "observed",
+        "next_rejection": {
+          "classification": "path API rejection",
+          "during_removal": false,
+          "errno": 2,
+          "winerror": 3
+        }
+      }
     },
     "reserved_names": {
       "cases": {
         "asterisk": {
-          "classification": "unsupported source",
-          "errno": 22,
-          "winerror": 123
+          "classification": "observed",
+          "entry_exists": false,
+          "exact_spelling": false,
+          "extended_create": {
+            "classification": "path API rejection",
+            "created": false,
+            "errno": 22,
+            "winerror": 123
+          },
+          "extended_delete": {
+            "attempted": false,
+            "classification": "observed"
+          },
+          "extended_open": {
+            "classification": "path API rejection",
+            "errno": 22,
+            "opened": false,
+            "reaches_entry": false,
+            "winerror": 123
+          },
+          "plain_create": {
+            "classification": "path API rejection",
+            "created": false,
+            "errno": 22,
+            "winerror": 123
+          },
+          "plain_delete": {
+            "attempted": false,
+            "classification": "observed"
+          },
+          "plain_open": {
+            "classification": "path API rejection",
+            "errno": 22,
+            "opened": false,
+            "reaches_entry": false,
+            "winerror": 123
+          },
+          "requested_spelling": "a*b"
         },
         "aux": {
           "classification": "exact",
-          "exact_spelling": true
+          "entry_exists": true,
+          "entry_spelling": "AUX",
+          "exact_spelling": true,
+          "extended_delete": {
+            "attempted": true,
+            "classification": "observed",
+            "removed": true
+          },
+          "extended_open": {
+            "classification": "observed",
+            "device": false,
+            "file_type": 1,
+            "opened": true,
+            "reaches_entry": true
+          },
+          "plain_create": {
+            "classification": "observed",
+            "created": true
+          },
+          "plain_delete": {
+            "attempted": true,
+            "classification": "observed",
+            "removed": true
+          },
+          "plain_open": {
+            "classification": "observed",
+            "device": false,
+            "file_type": 1,
+            "opened": true,
+            "reaches_entry": true
+          },
+          "requested_spelling": "AUX"
         },
         "backslash": {
           "classification": "unsupported source",
+          "requested_spelling": "a\\b",
           "separator": true
         },
         "colon": {
           "classification": "observed",
-          "errno": 20,
-          "winerror": 267
+          "entry_exists": false,
+          "exact_spelling": false,
+          "extended_create": {
+            "classification": "observed",
+            "created": false,
+            "errno": 20,
+            "winerror": 267
+          },
+          "extended_delete": {
+            "attempted": false,
+            "classification": "observed"
+          },
+          "extended_open": {
+            "classification": "observed",
+            "errno": 2,
+            "opened": false,
+            "reaches_entry": false,
+            "winerror": 2
+          },
+          "plain_create": {
+            "classification": "observed",
+            "created": false,
+            "errno": 20,
+            "winerror": 267
+          },
+          "plain_delete": {
+            "attempted": false,
+            "classification": "observed"
+          },
+          "plain_open": {
+            "classification": "observed",
+            "errno": 2,
+            "opened": false,
+            "reaches_entry": false,
+            "winerror": 2
+          },
+          "requested_spelling": "a:b"
         },
         "con": {
           "classification": "exact",
-          "exact_spelling": true
+          "entry_exists": true,
+          "entry_spelling": "CON",
+          "exact_spelling": true,
+          "extended_delete": {
+            "attempted": true,
+            "classification": "observed",
+            "removed": true
+          },
+          "extended_open": {
+            "classification": "observed",
+            "device": false,
+            "file_type": 1,
+            "opened": true,
+            "reaches_entry": true
+          },
+          "plain_create": {
+            "classification": "observed",
+            "created": true
+          },
+          "plain_delete": {
+            "attempted": true,
+            "classification": "observed",
+            "removed": true
+          },
+          "plain_open": {
+            "classification": "observed",
+            "device": false,
+            "file_type": 1,
+            "opened": true,
+            "reaches_entry": true
+          },
+          "requested_spelling": "CON"
         },
         "control": {
-          "classification": "unsupported source",
-          "errno": 22,
-          "winerror": 123
+          "classification": "observed",
+          "entry_exists": false,
+          "exact_spelling": false,
+          "extended_create": {
+            "classification": "path API rejection",
+            "created": false,
+            "errno": 22,
+            "winerror": 123
+          },
+          "extended_delete": {
+            "attempted": false,
+            "classification": "observed"
+          },
+          "extended_open": {
+            "classification": "path API rejection",
+            "errno": 22,
+            "opened": false,
+            "reaches_entry": false,
+            "winerror": 123
+          },
+          "plain_create": {
+            "classification": "path API rejection",
+            "created": false,
+            "errno": 22,
+            "winerror": 123
+          },
+          "plain_delete": {
+            "attempted": false,
+            "classification": "observed"
+          },
+          "plain_open": {
+            "classification": "path API rejection",
+            "errno": 22,
+            "opened": false,
+            "reaches_entry": false,
+            "winerror": 123
+          },
+          "requested_spelling": "a\u0001b"
         },
         "greater_than": {
-          "classification": "unsupported source",
-          "errno": 22,
-          "winerror": 123
+          "classification": "observed",
+          "entry_exists": false,
+          "exact_spelling": false,
+          "extended_create": {
+            "classification": "path API rejection",
+            "created": false,
+            "errno": 22,
+            "winerror": 123
+          },
+          "extended_delete": {
+            "attempted": false,
+            "classification": "observed"
+          },
+          "extended_open": {
+            "classification": "path API rejection",
+            "errno": 22,
+            "opened": false,
+            "reaches_entry": false,
+            "winerror": 123
+          },
+          "plain_create": {
+            "classification": "path API rejection",
+            "created": false,
+            "errno": 22,
+            "winerror": 123
+          },
+          "plain_delete": {
+            "attempted": false,
+            "classification": "observed"
+          },
+          "plain_open": {
+            "classification": "path API rejection",
+            "errno": 22,
+            "opened": false,
+            "reaches_entry": false,
+            "winerror": 123
+          },
+          "requested_spelling": "a>b"
         },
         "less_than": {
-          "classification": "unsupported source",
-          "errno": 22,
-          "winerror": 123
+          "classification": "observed",
+          "entry_exists": false,
+          "exact_spelling": false,
+          "extended_create": {
+            "classification": "path API rejection",
+            "created": false,
+            "errno": 22,
+            "winerror": 123
+          },
+          "extended_delete": {
+            "attempted": false,
+            "classification": "observed"
+          },
+          "extended_open": {
+            "classification": "path API rejection",
+            "errno": 22,
+            "opened": false,
+            "reaches_entry": false,
+            "winerror": 123
+          },
+          "plain_create": {
+            "classification": "path API rejection",
+            "created": false,
+            "errno": 22,
+            "winerror": 123
+          },
+          "plain_delete": {
+            "attempted": false,
+            "classification": "observed"
+          },
+          "plain_open": {
+            "classification": "path API rejection",
+            "errno": 22,
+            "opened": false,
+            "reaches_entry": false,
+            "winerror": 123
+          },
+          "requested_spelling": "a<b"
         },
         "nul": {
-          "classification": "observed",
-          "errno": 2,
-          "winerror": 3
+          "classification": "exact",
+          "entry_exists": true,
+          "entry_spelling": "NUL.txt",
+          "exact_spelling": true,
+          "extended_delete": {
+            "attempted": true,
+            "classification": "observed",
+            "removed": true
+          },
+          "extended_open": {
+            "classification": "observed",
+            "device": false,
+            "file_type": 1,
+            "opened": true,
+            "reaches_entry": true
+          },
+          "plain_create": {
+            "classification": "observed",
+            "created": true
+          },
+          "plain_delete": {
+            "attempted": true,
+            "classification": "observed",
+            "removed": true
+          },
+          "plain_open": {
+            "classification": "observed",
+            "device": false,
+            "file_type": 1,
+            "opened": true,
+            "reaches_entry": true
+          },
+          "requested_spelling": "NUL.txt"
         },
         "pipe": {
-          "classification": "unsupported source",
-          "errno": 22,
-          "winerror": 123
+          "classification": "observed",
+          "entry_exists": false,
+          "exact_spelling": false,
+          "extended_create": {
+            "classification": "path API rejection",
+            "created": false,
+            "errno": 22,
+            "winerror": 123
+          },
+          "extended_delete": {
+            "attempted": false,
+            "classification": "observed"
+          },
+          "extended_open": {
+            "classification": "path API rejection",
+            "errno": 22,
+            "opened": false,
+            "reaches_entry": false,
+            "winerror": 123
+          },
+          "plain_create": {
+            "classification": "path API rejection",
+            "created": false,
+            "errno": 22,
+            "winerror": 123
+          },
+          "plain_delete": {
+            "attempted": false,
+            "classification": "observed"
+          },
+          "plain_open": {
+            "classification": "path API rejection",
+            "errno": 22,
+            "opened": false,
+            "reaches_entry": false,
+            "winerror": 123
+          },
+          "requested_spelling": "a|b"
         },
         "printer": {
           "classification": "exact",
-          "exact_spelling": true
+          "entry_exists": true,
+          "entry_spelling": "LPT1",
+          "exact_spelling": true,
+          "extended_delete": {
+            "attempted": true,
+            "classification": "observed",
+            "removed": true
+          },
+          "extended_open": {
+            "classification": "observed",
+            "device": false,
+            "file_type": 1,
+            "opened": true,
+            "reaches_entry": true
+          },
+          "plain_create": {
+            "classification": "observed",
+            "created": true
+          },
+          "plain_delete": {
+            "attempted": true,
+            "classification": "observed",
+            "removed": true
+          },
+          "plain_open": {
+            "classification": "observed",
+            "device": false,
+            "file_type": 1,
+            "opened": true,
+            "reaches_entry": true
+          },
+          "requested_spelling": "LPT1"
         },
         "printer_console": {
           "classification": "exact",
-          "exact_spelling": true
+          "entry_exists": true,
+          "entry_spelling": "PRN",
+          "exact_spelling": true,
+          "extended_delete": {
+            "attempted": true,
+            "classification": "observed",
+            "removed": true
+          },
+          "extended_open": {
+            "classification": "observed",
+            "device": false,
+            "file_type": 1,
+            "opened": true,
+            "reaches_entry": true
+          },
+          "plain_create": {
+            "classification": "observed",
+            "created": true
+          },
+          "plain_delete": {
+            "attempted": true,
+            "classification": "observed",
+            "removed": true
+          },
+          "plain_open": {
+            "classification": "observed",
+            "device": false,
+            "file_type": 1,
+            "opened": true,
+            "reaches_entry": true
+          },
+          "requested_spelling": "PRN"
         },
         "question": {
-          "classification": "unsupported source",
-          "errno": 22,
-          "winerror": 123
+          "classification": "observed",
+          "entry_exists": false,
+          "exact_spelling": false,
+          "extended_create": {
+            "classification": "path API rejection",
+            "created": false,
+            "errno": 22,
+            "winerror": 123
+          },
+          "extended_delete": {
+            "attempted": false,
+            "classification": "observed"
+          },
+          "extended_open": {
+            "classification": "path API rejection",
+            "errno": 22,
+            "opened": false,
+            "reaches_entry": false,
+            "winerror": 123
+          },
+          "plain_create": {
+            "classification": "path API rejection",
+            "created": false,
+            "errno": 22,
+            "winerror": 123
+          },
+          "plain_delete": {
+            "attempted": false,
+            "classification": "observed"
+          },
+          "plain_open": {
+            "classification": "path API rejection",
+            "errno": 22,
+            "opened": false,
+            "reaches_entry": false,
+            "winerror": 123
+          },
+          "requested_spelling": "a?b"
         },
         "quote": {
-          "classification": "unsupported source",
-          "errno": 22,
-          "winerror": 123
+          "classification": "observed",
+          "entry_exists": false,
+          "exact_spelling": false,
+          "extended_create": {
+            "classification": "path API rejection",
+            "created": false,
+            "errno": 22,
+            "winerror": 123
+          },
+          "extended_delete": {
+            "attempted": false,
+            "classification": "observed"
+          },
+          "extended_open": {
+            "classification": "path API rejection",
+            "errno": 22,
+            "opened": false,
+            "reaches_entry": false,
+            "winerror": 123
+          },
+          "plain_create": {
+            "classification": "path API rejection",
+            "created": false,
+            "errno": 22,
+            "winerror": 123
+          },
+          "plain_delete": {
+            "attempted": false,
+            "classification": "observed"
+          },
+          "plain_open": {
+            "classification": "path API rejection",
+            "errno": 22,
+            "opened": false,
+            "reaches_entry": false,
+            "winerror": 123
+          },
+          "requested_spelling": "a\"b"
         },
         "serial": {
           "classification": "exact",
-          "exact_spelling": true
+          "entry_exists": true,
+          "entry_spelling": "COM1",
+          "exact_spelling": true,
+          "extended_delete": {
+            "attempted": true,
+            "classification": "observed",
+            "removed": true
+          },
+          "extended_open": {
+            "classification": "observed",
+            "device": false,
+            "file_type": 1,
+            "opened": true,
+            "reaches_entry": true
+          },
+          "plain_create": {
+            "classification": "observed",
+            "created": true
+          },
+          "plain_delete": {
+            "attempted": true,
+            "classification": "observed",
+            "removed": true
+          },
+          "plain_open": {
+            "classification": "observed",
+            "device": false,
+            "file_type": 1,
+            "opened": true,
+            "reaches_entry": true
+          },
+          "requested_spelling": "COM1"
         },
         "slash": {
           "classification": "unsupported source",
+          "requested_spelling": "/",
           "separator": true
         },
         "superscript_device": {
           "classification": "exact",
-          "exact_spelling": true
+          "entry_exists": true,
+          "entry_spelling": "COM\u00b9",
+          "exact_spelling": true,
+          "extended_delete": {
+            "attempted": true,
+            "classification": "observed",
+            "removed": true
+          },
+          "extended_open": {
+            "classification": "observed",
+            "device": false,
+            "file_type": 1,
+            "opened": true,
+            "reaches_entry": true
+          },
+          "plain_create": {
+            "classification": "observed",
+            "created": true
+          },
+          "plain_delete": {
+            "attempted": true,
+            "classification": "observed",
+            "removed": true
+          },
+          "plain_open": {
+            "classification": "observed",
+            "device": false,
+            "file_type": 1,
+            "opened": true,
+            "reaches_entry": true
+          },
+          "requested_spelling": "COM\u00b9"
         },
         "trailing_dot": {
           "classification": "observed",
-          "exact_spelling": false
+          "entry_exists": true,
+          "entry_spelling": "trail",
+          "exact_spelling": false,
+          "extended_delete": {
+            "attempted": true,
+            "classification": "observed",
+            "errno": 2,
+            "removed": false,
+            "winerror": 2
+          },
+          "extended_open": {
+            "classification": "observed",
+            "errno": 2,
+            "opened": false,
+            "reaches_entry": false,
+            "winerror": 2
+          },
+          "plain_create": {
+            "classification": "observed",
+            "created": true
+          },
+          "plain_delete": {
+            "attempted": true,
+            "classification": "observed",
+            "removed": true
+          },
+          "plain_open": {
+            "classification": "observed",
+            "device": false,
+            "file_type": 1,
+            "opened": true,
+            "reaches_entry": true
+          },
+          "requested_spelling": "trail."
         },
         "trailing_space": {
           "classification": "observed",
-          "exact_spelling": false
+          "entry_exists": true,
+          "entry_spelling": "trail",
+          "exact_spelling": false,
+          "extended_delete": {
+            "attempted": true,
+            "classification": "observed",
+            "errno": 2,
+            "removed": false,
+            "winerror": 2
+          },
+          "extended_open": {
+            "classification": "observed",
+            "errno": 2,
+            "opened": false,
+            "reaches_entry": false,
+            "winerror": 2
+          },
+          "plain_create": {
+            "classification": "observed",
+            "created": true
+          },
+          "plain_delete": {
+            "attempted": true,
+            "classification": "observed",
+            "removed": true
+          },
+          "plain_open": {
+            "classification": "observed",
+            "device": false,
+            "file_type": 1,
+            "opened": true,
+            "reaches_entry": true
+          },
+          "requested_spelling": "trail "
         }
       },
       "classification": "observed"
@@ -205,5 +907,5 @@
     13,
     17
   ],
-  "schema": 1
+  "schema": 2
 }

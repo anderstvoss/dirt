@@ -1,5 +1,10 @@
 {
   "findings": {
+    "long_paths": {
+      "classification": "observed",
+      "enabled": true,
+      "value_missing": false
+    },
     "volume": {
       "classification": "unsupported source"
     }
@@ -17,5 +22,5 @@
     13,
     17
   ],
-  "schema": 1
+  "schema": 2
 }
