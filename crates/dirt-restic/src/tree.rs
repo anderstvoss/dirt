@@ -55,6 +55,11 @@ pub enum Field {
         actual: Ownership,
     },
     Mtime,
+    MetadataApplication {
+        field: dirt_platform::Field,
+        operation: &'static str,
+        reason: io::ErrorKind,
+    },
     Hardlinks,
     Xattrs,
     Xattr {
@@ -167,7 +172,7 @@ fn entries(root: &Path) -> Result<Entries, PlatformError> {
     Ok(found)
 }
 
-fn file_digest(path: &Path, digest: &DigestValue) -> Result<DigestValue, PlatformError> {
+pub(crate) fn file_digest(path: &Path, digest: &DigestValue) -> Result<DigestValue, PlatformError> {
     let content_error = |error| read_error("read", path, dirt_platform::Field::Content, error);
     let mut hash = digest.algorithm.hasher(digest.schema_version);
     let mut file = File::open(path).map_err(content_error)?;

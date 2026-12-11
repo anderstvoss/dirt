@@ -1,30 +1,263 @@
-Recover a dirt v1 capture with Restic
+dirt Restic recovery, layout 2
 
-You need the repository location and your own Restic password, password
-file or password command. dirt never generates or keeps a recovery password.
+Use your own Restic password and repository locator. Find the complete snapshot
+with restic snapshots --tag dirt-role=complete,dirt-layout=2. The record
+snapshot is a publication marker and cannot reconstruct file contents.
 
-List snapshots with: restic snapshots --tag dirt-v1
-Locate the dirt-role=complete snapshot with the same dirt-capture and
-dirt-dataset tags as its dirt-role=record publication marker. Use the
-current native snapshot ID: a copy or retag can change it.
+The complete snapshot has these roots.
 
-Recover the payload with:
-  restic restore <id> --include /data --target <empty-directory>
+  /data/HH/SHA256      One content blob per distinct nonempty SHA-256.
+  /meta/record        The canonical capture record.
+  /meta/record.digest The SHA-256 of the domain-prefixed record.
+  /meta/manifest      The canonical filesystem manifest.
+  /meta/observations  Optional capture observations.
+  /meta/README        This note and recovery script.
 
-The complete snapshot has the original Linux names and file contents under
-/data, and a record, record.digest, manifest, optional observations and this
-README under /meta. /meta entries are separate from the original tree.
+Files have mode 0400, directories 0500, both have epoch mtime and atime
+and owner/group 0 (dirt). The manifest is authoritative for filesystem
+metadata and original paths. It describes directories, empty files, symlinks
+and hardlink groups. Restic stores no captured xattrs in its native tree.
 
-In plaintext metadata, %XX encodes a byte using uppercase hexadecimal.
-Percent signs, spaces, control bytes and invalid UTF-8 are escaped.
-Path components also escape slash and equals. Symlink targets can retain
-slash and equals. Restic stores native /data names and link targets directly;
-do not percent-decode the names output by native restore. Use a compatible
-filesystem and sufficient permissions to recover numeric ownership and modes.
+Manifest paths use '/' between components. A percent sign encodes a byte
+as %XX in uppercase hex. Invalid UTF-8 bytes, percent, ASCII space, and
+controls are escaped. Path components, xattr names and hardlink keys also
+escape slash and equals. Raw slash and equals in symlink targets and xattr
+values are literal. A symlink target is the full suffix after target=.
+An xattr uses x=NAME=VALUE, split at the first equals after x=.
+
+Save the following code as recover.py. Run python3 recover.py SNAPSHOT DEST
+with the full ID, a new destination, and the usual Restic environment
+variables. To work offline from previously restored roots, run
+python3 recover.py --restored TREE DEST. The script verifies the objects
+and blobs and reports metadata applications that the OS refuses.
+
+--- BEGIN PYTHON ---
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from urllib.parse import unquote_to_bytes
+
+HEX = re.compile(r"[0-9a-f]{64}")
+ESCAPE = re.compile(rb"%[0-9A-F]{2}")
+EMPTY = hashlib.sha256(b"").hexdigest()
 
 
-/meta/manifest is the authority for filesystem metadata. Restic's native
-snapshot includes a best-effort xattr copy. Its JSON encoding can replace
-invalid UTF-8 in xattr names. ACLs from non-root private backups can also
-contain remapped IDs. A dirt restore excludes native xattrs and applies
-the digest-verified manifest's xattrs outside the backup namespace.
+def check(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def decoded(token):
+    check(b"%" not in ESCAPE.sub(b"", token), "invalid escape")
+    return unquote_to_bytes(token)
+
+
+def component(token):
+    raw = decoded(token)
+    check(raw not in (b"", b".", b"..") and b"/" not in raw and b"\0" not in raw,
+          "invalid path component")
+    return raw
+
+
+def digest(token):
+    algorithm, separator, value = token.partition(b":")
+    text = value.decode("ascii")
+    check(algorithm == b"sha256" and separator and HEX.fullmatch(text), "invalid digest")
+    return text
+
+
+def object_digest(label, payload):
+    return hashlib.sha256(b"dirt/" + label + b"/v1\n" + payload).hexdigest()
+
+
+def verify_objects(tree):
+    meta = tree / "meta"
+    record = (meta / "record").read_bytes()
+    sidecar = (meta / "record.digest").read_bytes()
+    check(sidecar.endswith(b"\n") and object_digest(b"record", record) == digest(sidecar[:-1]),
+          "record digest mismatch")
+    lines = record.splitlines()
+    check(len(lines) in (6, 7) and lines[0] == b"dirt-record 1"
+          and lines[5].startswith(b"state "), "invalid record")
+    manifest = (meta / "manifest").read_bytes()
+    check(object_digest(b"full-state", manifest) == digest(lines[5][6:]),
+          "manifest digest mismatch")
+    if len(lines) == 7:
+        check(lines[6].startswith(b"observations "), "invalid observations reference")
+        observed = (meta / "observations").read_bytes()
+        check(object_digest(b"observations", observed) == digest(lines[6][13:]),
+              "observations digest mismatch")
+    else:
+        check(not (meta / "observations").exists(), "unexpected observations")
+    return manifest
+
+
+def entries(manifest):
+    check(manifest.startswith(b"dirt-manifest 1\n") and manifest.endswith(b"\n"),
+          "invalid manifest")
+    directories = {()}
+    previous = ()
+    for line in manifest.split(b"\n")[1:-1]:
+        name, kind, *tokens = line.split(b" ")
+        parts = tuple(component(part) for part in name.split(b"/"))
+        check(parts > previous and parts[:-1] in directories, "invalid path order or parent")
+        previous = parts
+        content = None
+        if kind == b"d":
+            directories.add(parts)
+        elif kind == b"l":
+            target, *tokens = tokens
+            check(target.startswith(b"target="), "invalid target")
+            content = decoded(target[7:])
+        else:
+            check(kind == b"f", "invalid entry kind")
+            size, token, *tokens = tokens
+            check(size.isdigit(), "invalid file size")
+            content = (int(size), digest(token))
+        fields = {}
+        for token in tokens:
+            key, _, value = token.partition(b"=")
+            if key == b"x":
+                xname, eq, xvalue = value.partition(b"=")
+                check(eq and b"xattrs" in fields, "invalid xattr")
+                attributes = fields[b"xattrs"]
+                xname = decoded(xname)
+                check(xname not in attributes, "duplicate xattr")
+                attributes[xname] = decoded(xvalue)
+            else:
+                check(key in (b"mode", b"owner", b"mtime", b"xattrs", b"hardlink")
+                      and key not in fields, "invalid metadata field")
+                fields[key] = {} if key == b"xattrs" else value
+        yield b"/".join(parts), kind, content, fields
+
+
+def verify_blobs(tree, items):
+    blobs = {}
+    for _, kind, content, _ in items:
+        if kind != b"f":
+            continue
+        size, token = content
+        if size == 0:
+            check(token == EMPTY, "empty payload digest mismatch")
+        else:
+            check(blobs.setdefault(token, size) == size, "inconsistent blob size")
+    data = tree / "data"
+    shards = {token[:2] for token in blobs}
+    check({path.name for path in data.iterdir()} == shards, "shard set mismatch")
+    for shard in data.iterdir():
+        check(stat.S_ISDIR(shard.lstat().st_mode), "invalid shard")
+        check({path.name for path in shard.iterdir()}
+              == {token for token in blobs if token.startswith(shard.name)}, "blob set mismatch")
+        for blob in shard.iterdir():
+            meta = blob.lstat()
+            check(stat.S_ISREG(meta.st_mode) and meta.st_size == blobs[blob.name], "invalid blob")
+            with blob.open("rb") as stream:
+                hasher = hashlib.sha256()
+                for chunk in iter(lambda: stream.read(65536), b""):
+                    hasher.update(chunk)
+                check(hasher.hexdigest() == blob.name, "blob digest mismatch")
+
+
+def apply(path, kind, fields):
+    def attempt(label, call):
+        try:
+            call()
+        except OSError as error:
+            print(f"{path!r} {label}: {error.strerror}", file=sys.stderr)
+
+    if b"mode" in fields and kind != b"l":
+        mode = int(fields[b"mode"], 8)
+        attempt("mode", lambda: os.chmod(path, mode))
+    if b"owner" in fields:
+        uid, gid = map(int, fields[b"owner"].split(b":"))
+        current = os.lstat(path)
+        if (uid, gid) != (current.st_uid, current.st_gid):
+            attempt("owner", lambda: os.chown(path, uid, gid, follow_symlinks=False))
+            if b"mode" in fields and kind != b"l":
+                attempt("mode after owner", lambda: os.chmod(path, mode))
+    if b"xattrs" in fields:
+        wanted = fields[b"xattrs"]
+        try:
+            actual = {os.fsencode(name) for name in os.listxattr(path, follow_symlinks=False)}
+        except OSError as error:
+            print(f"{path!r} listxattr: {error.strerror}", file=sys.stderr)
+            actual = set()
+        for name in actual - wanted.keys():
+            attempt(f"remove xattr {name!r}", lambda: os.removexattr(path, name, follow_symlinks=False))
+        for name, value in wanted.items():
+            attempt(f"set xattr {name!r}", lambda: os.setxattr(path, name, value, follow_symlinks=False))
+    if b"mtime" in fields:
+        seconds, fraction = fields[b"mtime"].split(b".")
+        mtime = int(seconds) * 1_000_000_000 + int(fraction)
+        attempt("mtime", lambda: os.utime(path, ns=(os.lstat(path).st_atime_ns, mtime),
+                                         follow_symlinks=False))
+
+
+def materialize(tree, output, items):
+    links = {}
+    for name, kind, content, fields in items:
+        path = os.path.join(os.fsencode(output), name)
+        if kind == b"d":
+            os.mkdir(path, mode=0o700)
+        elif kind == b"l":
+            os.symlink(content, path)
+        else:
+            key = fields.get(b"hardlink")
+            if key in links:
+                prior, original, union = links[key]
+                check(content == original, "hardlink content mismatch")
+                for field, value in fields.items():
+                    check(field not in union or union[field] == value, "hardlink metadata mismatch")
+                    union[field] = value
+                os.link(prior, path)
+                continue
+            size, token = content
+            with open(path, "xb") as target:
+                if size:
+                    with (tree / "data" / token[:2] / token).open("rb") as source:
+                        shutil.copyfileobj(source, target)
+            if key is not None:
+                links[key] = (path, content, fields.copy())
+
+    for name, kind, _, fields in reversed(items):
+        key = fields.get(b"hardlink")
+        if key in links:
+            path, _, union = links.pop(key)
+            apply(path, kind, union)
+        elif key is None:
+            apply(os.path.join(os.fsencode(output), name), kind, fields)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--restored", action="store_true")
+    parser.add_argument("source")
+    parser.add_argument("destination", type=Path)
+    args = parser.parse_args()
+    destination = args.destination.absolute()
+    check(not os.path.lexists(destination), "destination exists")
+    with tempfile.TemporaryDirectory(prefix=".dirt-recovery-", dir=destination.parent) as scratch:
+        tree = Path(args.source) if args.restored else Path(scratch) / "native"
+        if not args.restored:
+            check(HEX.fullmatch(args.source), "use a full lowercase snapshot ID")
+            subprocess.run(["restic", "restore", args.source, "--sparse", "--target", str(tree),
+                            "--exclude-xattr", "**"], check=True)
+        items = list(entries(verify_objects(tree)))
+        verify_blobs(tree, items)
+        output = Path(scratch) / "output"
+        output.mkdir(mode=0o700)
+        materialize(tree, output, items)
+        check(not os.path.lexists(destination), "destination appeared during recovery")
+        output.rename(destination)
+
+
+if __name__ == "__main__":
+    main()
+--- END PYTHON ---

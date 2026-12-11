@@ -16,6 +16,8 @@ use dirt_core::{
 mod clock;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+pub mod materialize;
 mod names;
 
 pub use clock::{CaptureStart, Clock, OsClock};
@@ -297,6 +299,16 @@ pub fn set_mtime(path: &Path, mtime: Timestamp) -> Result<(), PlatformError> {
 /// creation. The caller owns the private directory and cleans up incomplete copies.
 pub fn copy_tree(source: &Path, destination: &Path) -> Result<CopyReport, PlatformError> {
     dispatch!("stage tree", copy_tree(source, destination))
+}
+
+/// Clones or copies a regular file's data and sparse extents into a new file.
+/// The destination starts with private permissions and receives no source metadata.
+///
+/// # Errors
+/// Returns an error if the source changes, a required operation fails, or the
+/// source is a symlink or special file. The caller cleans up incomplete output.
+pub fn copy_payload(source: &Path, destination: &Path) -> Result<(), PlatformError> {
+    dispatch!("copy payload", copy_payload(source, destination))
 }
 
 /// Replaces the visible xattr set, retaining each rejection for the caller's report.

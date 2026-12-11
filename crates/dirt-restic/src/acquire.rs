@@ -42,7 +42,13 @@ impl Scratch {
             let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
             let path = parent.join(format!(".dirt-restic-{}-{sequence}", std::process::id()));
             match DirBuilder::new().mode(0o700).create(&path) {
-                Ok(()) => return Ok(Self(path)),
+                Ok(()) => {
+                    // Do not propagate the scratch parent's setgid bit to
+                    // files that must be owned by the mapped primary group.
+                    let scratch = Self(path);
+                    fs::set_permissions(&scratch.0, Permissions::from_mode(0o700))?;
+                    return Ok(scratch);
+                }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error),
             }
