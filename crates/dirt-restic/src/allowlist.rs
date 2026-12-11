@@ -12,7 +12,6 @@ pub(crate) struct Snapshot {
 /// only their format is checked because native IDs can change on copy or retag.
 pub(crate) struct NativeWrite<'a> {
     pub(crate) host: &'a str,
-    pub(crate) parent: Option<&'a SnapshotId>,
     pub(crate) original: Option<&'a SnapshotId>,
 }
 
@@ -109,7 +108,6 @@ pub(crate) fn verify_header(
         value,
         &[
             "time",
-            "parent",
             "tree",
             "paths",
             "hostname",
@@ -150,28 +148,25 @@ pub(crate) fn verify_header(
             field("program_version").unwrap_or("<absent>"),
         ));
     }
-    for key in ["parent", "original"] {
-        if let Some(value) = value.get(key)
-            && value.text().and_then(SnapshotId::parse).is_none()
-        {
-            return Err(bad(
-                id,
-                key,
-                "Restic object ID",
-                value.text().unwrap_or("<invalid>"),
-            ));
-        }
+    if let Some(value) = value.get("original")
+        && value.text().and_then(SnapshotId::parse).is_none()
+    {
+        return Err(bad(
+            id,
+            "original",
+            "Restic object ID",
+            value.text().unwrap_or("<invalid>"),
+        ));
     }
     if let Some(expected) = written {
-        for (key, expected) in [("parent", expected.parent), ("original", expected.original)] {
-            if field(key) != expected.map(SnapshotId::as_str) {
-                return Err(bad(
-                    id,
-                    key,
-                    expected.map_or("<absent>", SnapshotId::as_str),
-                    field(key).unwrap_or("<absent>"),
-                ));
-            }
+        let original = expected.original.map(SnapshotId::as_str);
+        if field("original") != original {
+            return Err(bad(
+                id,
+                "original",
+                original.unwrap_or("<absent>"),
+                field("original").unwrap_or("<absent>"),
+            ));
         }
     }
     verify_summary(id, value, captured)?;

@@ -1,6 +1,9 @@
 # Changelog
 
 ## Unreleased
+- Frame filesystem and capture metadata as canonical UTF-8 sections with per-section and per-part digests. Keep existing content-tree and full-state digests.
+- Record Linux acquisition provenance with the successful attempt's times, attempt count, exclusions and declared limits.
+- Publish independent per-capture metadata in the local store and Restic level 2. Keep record-only catalog rebuild and recover Restic trees from the new bundles.
 - Keep live scanning available when inotify resources run out and report the fallback to metadata checks.
 - Estimate staging size up front, enforce space per new blob, and reuse duplicates even when staging space is low.
 - Scan Linux trees through pinned descriptors, retry detected mutations under one capture ID, and report exclusions, limits and unreadable fields.

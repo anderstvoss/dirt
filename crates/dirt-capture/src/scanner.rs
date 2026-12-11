@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt, io,
+    num::NonZeroU16,
     path::Path,
 };
 
@@ -15,7 +16,9 @@ use dirt_core::{
     },
     naming::{NameProblem, NamingRules, check_names},
     observations::{ObservationTable, Observations},
-    state::{full_state_digest, observations_digest},
+    part::{Part, PartError},
+    provenance::{self, Provenance},
+    state::full_state_digest,
 };
 use dirt_platform::{
     CaptureStart, Clock, Limit, NameResolver, PlatformError, RandomSource, owner_names,
@@ -103,16 +106,7 @@ pub enum FailureKind {
     ProviderContract(&'static str),
 }
 
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub enum DeclaredLimit {
-    Platform(Limit),
-    UnsavedApplicationState,
-    SparseExtentLayout,
-    LiveDetectionGaps,
-    BirthTimesUnavailable,
-    OwnerNamesUnavailable,
-    ChangeNotificationUnavailable(NotificationLimit),
-}
+pub use dirt_core::provenance::DeclaredLimit;
 
 #[derive(Debug)]
 pub struct Attempt {
@@ -138,6 +132,32 @@ pub struct CaptureReport {
 impl Exclusions {
     pub fn paths(&self) -> impl Iterator<Item = &EntryPath> {
         self.0.iter()
+    }
+}
+
+impl CaptureReport {
+    fn provenance(
+        &self,
+        limits: &BTreeSet<DeclaredLimit>,
+        attempts: NonZeroU16,
+        (started, finished): (Timestamp, Timestamp),
+    ) -> Provenance {
+        Provenance {
+            provider: self.provider.provider,
+            consistency: match self.provider.consistency {
+                crate::Consistency::LiveMutationDetected => {
+                    provenance::Consistency::LiveMutationDetected
+                }
+                crate::Consistency::FilesystemSnapshot => {
+                    provenance::Consistency::FilesystemSnapshot
+                }
+            },
+            attempts,
+            started,
+            finished,
+            exclusions: self.exclusions.0.clone(),
+            limits: limits.clone(),
+        }
     }
 }
 
@@ -222,6 +242,7 @@ pub struct Scanned {
     pub start: CaptureStart,
     pub manifest: Manifest,
     pub observations: Observations,
+    pub provenance: Provenance,
     pub spool: PayloadSpool,
     pub report: CaptureReport,
 }
@@ -230,6 +251,7 @@ pub struct Scanned {
 pub enum RecordError {
     Catalog(CatalogError),
     Encode(dirt_core::encoding::EncodeError),
+    Part(PartError),
 }
 
 impl fmt::Display for RecordError {
@@ -237,6 +259,7 @@ impl fmt::Display for RecordError {
         match self {
             Self::Catalog(error) => error.fmt(out),
             Self::Encode(error) => error.fmt(out),
+            Self::Part(error) => error.fmt(out),
         }
     }
 }
@@ -252,14 +275,29 @@ impl Scanned {
         dataset: DatasetId,
         parents: Vec<CaptureId>,
     ) -> Result<CaptureRecord, RecordError> {
+        self.metadata(dataset, parents).map(|(record, _, _)| record)
+    }
+
+    /// Builds the record and its exact metadata parts for backend publication.
+    ///
+    /// # Errors
+    /// Fails on invalid parent IDs or unencodable metadata.
+    pub fn metadata(
+        &self,
+        dataset: DatasetId,
+        parents: Vec<CaptureId>,
+    ) -> Result<(CaptureRecord, Part, Part), RecordError> {
         let algo = HashAlgorithm::Sha256;
+        let filesystem = Part::filesystem(&self.manifest, Some(&self.observations))
+            .map_err(RecordError::Part)?;
+        let capture = Part::capture(&self.provenance).map_err(RecordError::Part)?;
         let state = full_state_digest(&self.manifest, algo).map_err(RecordError::Encode)?;
-        let observations =
-            observations_digest(&self.observations, algo).map_err(RecordError::Encode)?;
-        self.start
-            .into_record(dataset, parents, state)
-            .map(|record| record.with_observations(observations))
-            .map_err(RecordError::Catalog)
+        let record = self
+            .start
+            .into_record(dataset, parents, state, filesystem.digest(algo))
+            .map_err(RecordError::Catalog)?
+            .with_capture(capture.digest(algo));
+        Ok((record, filesystem, capture))
     }
 }
 
@@ -293,6 +331,7 @@ pub fn scan(
     if report.provider.consistency == crate::Consistency::LiveMutationDetected {
         report.limits.insert(DeclaredLimit::LiveDetectionGaps);
     }
+    let baseline_limits = report.limits.clone();
     let mut all_changed = BTreeSet::new();
     let mut retries_left = options.retries;
     loop {
@@ -308,19 +347,22 @@ pub fn scan(
             estimated_staging_bytes: None,
             notification_limit: None,
         };
+        let mut attempt_limits = baseline_limits.clone();
         let result = scan_attempt(
             provider,
             source,
             staging,
             options,
             &mut attempt,
-            &mut report.limits,
+            &mut attempt_limits,
         );
         attempt.finished = clock.now();
         report.finished = attempt.finished;
         all_changed.extend(attempt.changed.iter().cloned());
         let changed = !attempt.changed.is_empty();
+        let successful_times = (attempt.started, attempt.finished);
         report.attempts.push(attempt);
+        report.limits.extend(attempt_limits.iter().cloned());
         match result {
             _ if changed && retries_left > 0 => retries_left -= 1,
             _ if changed => {
@@ -342,12 +384,12 @@ pub fn scan(
                     .filter_map(|entry| entry.metadata.owner);
                 let (users, groups) = owner_names(resolver, owners);
                 if !resolver.supported() {
-                    report.limits.insert(DeclaredLimit::OwnerNamesUnavailable);
+                    attempt_limits.insert(DeclaredLimit::OwnerNamesUnavailable);
                 }
                 let birth_times = if birth_supported || !births.is_empty() {
                     ObservationTable::Supported(births)
                 } else {
-                    report.limits.insert(DeclaredLimit::BirthTimesUnavailable);
+                    attempt_limits.insert(DeclaredLimit::BirthTimesUnavailable);
                     ObservationTable::Unsupported
                 };
                 let observations = Observations {
@@ -355,10 +397,15 @@ pub fn scan(
                     groups,
                     birth_times,
                 };
+                report.limits.extend(attempt_limits.iter().cloned());
+                let attempts =
+                    NonZeroU16::MIN.saturating_add(u16::from(options.retries - retries_left));
+                let provenance = report.provenance(&attempt_limits, attempts, successful_times);
                 return Ok(Scanned {
                     start,
                     manifest,
                     observations,
+                    provenance,
                     spool,
                     report,
                 });
@@ -406,6 +453,11 @@ fn scan_attempt(
     walker.attempt.estimated_staging_bytes = Some(estimated);
     if let Some(reason) = view.notification_limit() {
         walker.attempt.notification_limit = Some(reason);
+        let reason = match reason {
+            NotificationLimit::NoSpace => provenance::NotificationLimit::NoSpace,
+            NotificationLimit::FileLimit => provenance::NotificationLimit::FileLimit,
+            NotificationLimit::NoMemory => provenance::NotificationLimit::NoMemory,
+        };
         limits.insert(DeclaredLimit::ChangeNotificationUnavailable(reason));
     }
     let stage = walker
@@ -425,7 +477,7 @@ fn scan_attempt(
     let mut births = Births::new();
     let trusted = view.trusted_xattrs_visible();
     if !trusted {
-        limits.insert(DeclaredLimit::Platform(Limit::TrustedXattrsMayBeHidden));
+        limits.insert(DeclaredLimit::TrustedXattrsMayBeHidden);
     }
     let read = walker.run(false, |path, node, stamp, attempt| {
         if let Some(prior) = before.get(path) {
@@ -687,13 +739,21 @@ fn collect(
     limits: &mut BTreeSet<DeclaredLimit>,
     trusted: bool,
 ) -> Option<Entry> {
+    let entry_path = EntryPath::new(path.to_vec())
+        .map_err(|error| attempt.fail(path, FailureKind::InvalidName(error)))
+        .ok()?;
     let xattrs = match node.xattrs(trusted) {
         Ok(read) => {
             let unsupported = read
                 .limits
                 .iter()
                 .any(|limit| matches!(limit, Limit::XattrsUnsupported { .. }));
-            limits.extend(read.limits.into_iter().map(DeclaredLimit::Platform));
+            limits.extend(read.limits.into_iter().map(|limit| match limit {
+                Limit::XattrsUnsupported { .. } => {
+                    DeclaredLimit::XattrsUnsupported(entry_path.clone())
+                }
+                Limit::TrustedXattrsMayBeHidden => DeclaredLimit::TrustedXattrsMayBeHidden,
+            }));
             Some((!unsupported).then_some(read.attributes))
         }
         Err(errors) => {
@@ -729,11 +789,8 @@ fn collect(
         }
         Kind::Special(_) => return None,
     };
-    let path = EntryPath::new(path.to_vec())
-        .map_err(|error| attempt.fail(path, FailureKind::InvalidName(error)))
-        .ok()?;
     Some(Entry {
-        path,
+        path: entry_path,
         kind,
         metadata: EntryMetadata {
             mode: Some(stamp.mode),

@@ -3,15 +3,25 @@
 use std::{collections::BTreeSet, fmt};
 
 use crate::{
-    digest::{FullStateDigest, ObservationsDigest},
-    encoding::EncodeError,
+    digest::{FullStateDigest, PartDigest},
+    encoding::{DecodeError, EncodeError, decode_manifest, decode_observations, decode_provenance},
     graph::CaptureRecord,
     manifest::{EntryPath, Manifest},
     observations::{ObservationTable, Observations},
-    state::{full_state_digest, observations_digest},
+    part::{Part, PartKind},
+    provenance::Provenance,
+    state::full_state_digest,
 };
 
-/// A set of objects does not describe a consistent capture.
+/// The known sections of a verified capture. The supplied parts retain all
+/// original sections, including ancillary data this reader does not know.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CaptureMetadata {
+    pub manifest: Manifest,
+    pub observations: Option<Observations>,
+    pub provenance: Option<Provenance>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CaptureError {
     ManifestEncoding(EncodeError),
@@ -19,13 +29,20 @@ pub enum CaptureError {
         expected: FullStateDigest,
         actual: FullStateDigest,
     },
-    MissingObservations,
-    UnexpectedObservations,
-    ObservationsEncoding(EncodeError),
-    ObservationsDigestMismatch {
-        expected: ObservationsDigest,
-        actual: ObservationsDigest,
+    MissingCapturePart,
+    UnexpectedCapturePart,
+    WrongPart(PartKind),
+    PartDigestMismatch {
+        kind: PartKind,
+        expected: PartDigest,
+        actual: PartDigest,
     },
+    Section {
+        name: &'static str,
+        source: DecodeError,
+    },
+    MissingEntries,
+    ExcludedEntry(EntryPath),
     UnknownBirthTimePath(EntryPath),
     UnusedUserId(u32),
     UnusedGroupId(u32),
@@ -41,21 +58,21 @@ impl fmt::Display for CaptureError {
                     "capture state digest mismatch: expected {expected}, got {actual}"
                 )
             }
-            Self::MissingObservations => {
-                out.write_str("capture record requires an observations object")
-            }
-            Self::UnexpectedObservations => {
-                out.write_str("capture record has no observations reference")
-            }
-            Self::ObservationsEncoding(error) => {
-                write!(out, "cannot encode capture observations: {error}")
-            }
-            Self::ObservationsDigestMismatch { expected, actual } => {
-                write!(
-                    out,
-                    "capture observations digest mismatch: expected {expected}, got {actual}"
-                )
-            }
+            Self::MissingCapturePart => out.write_str("record requires a capture part"),
+            Self::UnexpectedCapturePart => out.write_str("record has no capture part reference"),
+            Self::WrongPart(kind) => write!(out, "expected {} part", kind.name()),
+            Self::PartDigestMismatch {
+                kind,
+                expected,
+                actual,
+            } => write!(
+                out,
+                "{} part digest mismatch: expected {expected}, got {actual}",
+                kind.name(),
+            ),
+            Self::Section { name, source } => write!(out, "{name} section: {source}"),
+            Self::MissingEntries => out.write_str("filesystem part is missing entries"),
+            Self::ExcludedEntry(path) => write!(out, "excluded path is present in entries: {path}"),
             Self::UnknownBirthTimePath(path) => {
                 write!(out, "birth time refers to missing entry {path}")
             }
@@ -74,29 +91,40 @@ impl fmt::Display for CaptureError {
 impl std::error::Error for CaptureError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::ManifestEncoding(error) | Self::ObservationsEncoding(error) => Some(error),
+            Self::ManifestEncoding(error) => Some(error),
+            Self::Section { source, .. } => Some(source),
             _ => None,
         }
     }
 }
 
-/// Verifies the record's object references and the observations' manifest keys.
-///
-/// Missing name rows and birth times are allowed. Unsupported sections have
-/// no entries by construction.
+/// Verifies metadata part references, state, observations and exclusions.
 ///
 /// # Errors
-///
-/// Returns an error if an object cannot be encoded, a record reference does
-/// not match the supplied objects, or observations refer to absent entries
-/// or ownership IDs.
+/// Returns an error for inconsistent references, invalid known section
+/// grammars or contradictions across the sections.
 pub fn validate_capture(
     record: &CaptureRecord,
-    manifest: &Manifest,
-    observations: Option<&Observations>,
-) -> Result<(), CaptureError> {
+    filesystem: &Part,
+    capture: Option<&Part>,
+) -> Result<CaptureMetadata, CaptureError> {
+    verify_part(PartKind::Filesystem, record.filesystem(), filesystem)?;
+    match (record.capture(), capture) {
+        (Some(expected), Some(part)) => verify_part(PartKind::Capture, expected, part)?,
+        (Some(_), None) => return Err(CaptureError::MissingCapturePart),
+        (None, Some(_)) => return Err(CaptureError::UnexpectedCapturePart),
+        (None, None) => {}
+    }
+
+    let entries = filesystem
+        .section("entries")
+        .ok_or(CaptureError::MissingEntries)?;
+    let manifest = decode_manifest(entries).map_err(|source| CaptureError::Section {
+        name: "entries",
+        source,
+    })?;
     let expected = record.state();
-    let actual = full_state_digest(manifest, expected.0.algorithm)
+    let actual = full_state_digest(&manifest, expected.0.algorithm)
         .map_err(CaptureError::ManifestEncoding)?;
     if &actual != expected {
         return Err(CaptureError::StateDigestMismatch {
@@ -105,21 +133,65 @@ pub fn validate_capture(
         });
     }
 
-    let (expected, observations) = match (record.observations(), observations) {
-        (Some(expected), Some(observations)) => (expected, observations),
-        (Some(_), None) => return Err(CaptureError::MissingObservations),
-        (None, Some(_)) => return Err(CaptureError::UnexpectedObservations),
-        (None, None) => return Ok(()),
-    };
-    let actual = observations_digest(observations, expected.0.algorithm)
-        .map_err(CaptureError::ObservationsEncoding)?;
+    let observations = filesystem
+        .section("observations")
+        .map(decode_observations)
+        .transpose()
+        .map_err(|source| CaptureError::Section {
+            name: "observations",
+            source,
+        })?;
+    if let Some(observations) = &observations {
+        validate_observations(&manifest, observations)?;
+    }
+
+    let provenance = capture
+        .and_then(|part| part.section("provenance"))
+        .map(decode_provenance)
+        .transpose()
+        .map_err(|source| CaptureError::Section {
+            name: "provenance",
+            source,
+        })?;
+    if let Some(provenance) = &provenance {
+        for path in &provenance.exclusions {
+            let index = manifest
+                .entries()
+                .partition_point(|entry| entry.path < *path);
+            if let Some(entry) = manifest.entries().get(index)
+                && entry.path.components().starts_with(path.components())
+            {
+                return Err(CaptureError::ExcludedEntry(entry.path.clone()));
+            }
+        }
+    }
+
+    Ok(CaptureMetadata {
+        manifest,
+        observations,
+        provenance,
+    })
+}
+
+fn verify_part(kind: PartKind, expected: &PartDigest, part: &Part) -> Result<(), CaptureError> {
+    if part.kind() != kind {
+        return Err(CaptureError::WrongPart(kind));
+    }
+    let actual = part.digest(expected.0.algorithm);
     if &actual != expected {
-        return Err(CaptureError::ObservationsDigestMismatch {
+        return Err(CaptureError::PartDigestMismatch {
+            kind,
             expected: expected.clone(),
             actual,
         });
     }
+    Ok(())
+}
 
+fn validate_observations(
+    manifest: &Manifest,
+    observations: &Observations,
+) -> Result<(), CaptureError> {
     let entries = manifest.entries();
     if let ObservationTable::Supported(times) = &observations.birth_times {
         for path in times.keys() {

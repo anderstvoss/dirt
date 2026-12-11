@@ -54,12 +54,12 @@ pub(crate) fn blob_path(data: &Path, hex: &str) -> Option<PathBuf> {
     Some(data.join(hex.get(..2)?).join(hex))
 }
 
-pub(crate) fn expected_meta(observations: bool, complete: bool) -> BTreeSet<String> {
+pub(crate) fn expected_meta(capture: bool, complete: bool) -> BTreeSet<String> {
     let mut names: BTreeSet<_> = ["record", "record.digest"].map(str::to_owned).into();
     if complete {
-        names.extend(["README", "manifest"].map(str::to_owned));
-        if observations {
-            names.insert("observations".to_owned());
+        names.extend(["README", "filesystem"].map(str::to_owned));
+        if capture {
+            names.insert("capture".to_owned());
         }
     }
     names

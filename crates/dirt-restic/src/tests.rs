@@ -8,8 +8,8 @@ use std::{
 use dirt_core::{
     digest::ContentDigest,
     manifest::{
-        Entry, EntryKind, EntryMetadata, EntryPath, HardlinkGroup, ManifestBuilder, Ownership,
-        Timestamp,
+        Entry, EntryKind, EntryMetadata, EntryPath, HardlinkGroup, Manifest, ManifestBuilder,
+        Ownership, Timestamp,
     },
 };
 
@@ -405,7 +405,6 @@ fn snapshot_allowlist_fails_closed() {
             tags,
             Some(&NativeWrite {
                 host,
-                parent: None,
                 original: None,
             }),
         )
@@ -579,17 +578,33 @@ fn opaque_staging_materialization_and_offline_recovery() {
     );
     assert!(layout::blob_path(&data, "not-a-digest").is_none());
 
+    let filesystem = Part::from_sections(
+        PartKind::Filesystem,
+        [
+            (
+                "entries",
+                dirt_core::encoding::encode_manifest(&manifest).unwrap(),
+            ),
+            ("future-evidence", "future 1\nunchanged é\n".into()),
+        ],
+    )
+    .unwrap();
+    let capture_part = Part::capture(&capture.provenance).unwrap();
     let record = CaptureRecord::try_new(
         "00000000-0000-4000-8000-000000000001".parse().unwrap(),
         "00000000-0000-4000-8000-000000000002".parse().unwrap(),
         when,
         vec![],
         dirt_core::state::full_state_digest(&manifest, HashAlgorithm::Sha256).unwrap(),
+        filesystem.digest(HashAlgorithm::Sha256),
     )
-    .unwrap();
+    .unwrap()
+    .with_capture(capture_part.digest(HashAlgorithm::Sha256));
     let meta = store.join("meta");
     write_record(&meta, &record, &encode_record(&record).unwrap()).unwrap();
-    fs::write(meta.join("manifest"), encode_manifest(&manifest).unwrap()).unwrap();
+    write_bundle(&meta, &filesystem).unwrap();
+    write_bundle(&meta, &capture_part).unwrap();
+    fs::write(meta.join("README"), README).unwrap();
     let rust_output = lab.0.join("rust");
     let applications =
         materialize::from_manifest(&manifest, |_| Some(blob.clone()), &rust_output).unwrap();
@@ -600,23 +615,18 @@ fn opaque_staging_materialization_and_offline_recovery() {
             .is_match()
     );
 
-    let script = lab.0.join("recover.py");
-    let code = README
-        .split_once("--- BEGIN PYTHON ---\n")
-        .unwrap()
-        .1
-        .split_once("--- END PYTHON ---")
-        .unwrap()
-        .0;
-    fs::write(&script, code).unwrap();
+    let script = write_recovery_script(&lab.0);
     let python_output = lab.0.join("python");
-    let output = Command::new("python3")
-        .arg(&script)
-        .arg("--restored")
-        .arg(&store)
-        .arg(&python_output)
-        .output()
-        .unwrap();
+    let recover = |destination: &Path| {
+        Command::new("python3")
+            .arg(&script)
+            .arg("--restored")
+            .arg(&store)
+            .arg(destination)
+            .output()
+            .unwrap()
+    };
+    let output = recover(&python_output);
     assert!(
         output.status.success() && output.stderr.is_empty(),
         "{}",
@@ -627,6 +637,38 @@ fn opaque_staging_materialization_and_offline_recovery() {
             .unwrap()
             .is_match()
     );
+
+    prepend_unknown_critical_section(&meta);
+    let output = recover(&lab.0.join("failed"));
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("unknown critical section"));
+}
+
+fn prepend_unknown_critical_section(meta: &Path) {
+    let existing = fs::read_to_string(meta.join("filesystem")).unwrap();
+    let body = "future 1\n";
+    let changed = existing.replacen(
+        "dirt-bundle 1\n",
+        &format!(
+            "dirt-bundle 1\nsection critical-future {}\n{body}\n",
+            body.len()
+        ),
+        1,
+    );
+    fs::write(meta.join("filesystem"), changed).unwrap();
+}
+
+fn write_recovery_script(root: &Path) -> PathBuf {
+    let script = root.join("recover.py");
+    let code = README
+        .split_once("--- BEGIN PYTHON ---\n")
+        .unwrap()
+        .1
+        .split_once("--- END PYTHON ---")
+        .unwrap()
+        .0;
+    fs::write(&script, code).unwrap();
+    script
 }
 
 fn scan_fixture(source: &Path, parent: &Path) -> dirt_capture::Scanned {
@@ -640,6 +682,52 @@ fn scan_fixture(source: &Path, parent: &Path) -> dirt_capture::Scanned {
         &mut dirt_platform::OsNameResolver::default(),
     )
     .unwrap()
+}
+
+#[test]
+fn scanner_provenance_round_trips_through_the_local_store() {
+    let lab = Scratch::new(&env::temp_dir()).unwrap();
+    let source = lab.0.join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("café"), b"captured").unwrap();
+    fs::write(source.join("omitted"), b"excluded").unwrap();
+    let options = dirt_capture::Options {
+        exclusions: dirt_capture::Exclusions::exact([b"omitted"]).unwrap(),
+        ..Default::default()
+    };
+    let scanned = dirt_capture::scan(
+        &dirt_capture::LinuxLive,
+        &source,
+        &lab.0,
+        &options,
+        &dirt_platform::OsClock,
+        &dirt_platform::OsRandom,
+        &mut dirt_platform::OsNameResolver::default(),
+    )
+    .unwrap();
+    let (record, filesystem, capture) = scanned
+        .metadata(DatasetId::from_bytes([2; 16]), vec![])
+        .unwrap();
+    let store = dirt_store::Store::new(lab.0.join("local-store"), HashAlgorithm::Sha256);
+    store
+        .put_capture(&record, &filesystem, Some(&capture))
+        .unwrap();
+    let stored = store.get_capture(record.id()).unwrap();
+    assert_eq!(stored.record, record);
+    assert_eq!(stored.filesystem, filesystem);
+    assert_eq!(stored.capture, Some(capture));
+    assert_eq!(stored.metadata.manifest, scanned.manifest);
+    assert_eq!(
+        stored.metadata.provenance.as_ref(),
+        Some(&scanned.provenance)
+    );
+    assert_eq!(stored.metadata.manifest.entries().len(), 1);
+    assert_eq!(
+        scanned.provenance.exclusions,
+        options.exclusions.paths().cloned().collect()
+    );
+    assert_eq!(scanned.provenance.attempts.get(), 1);
+    assert_eq!(scanned.provenance.started, record.captured());
 }
 
 #[test]

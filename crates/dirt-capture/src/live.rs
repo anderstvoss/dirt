@@ -19,7 +19,7 @@ impl Provider for LinuxLive {
 
     fn capabilities(&self) -> Capabilities {
         Capabilities {
-            provider: "Linux live read",
+            provider: dirt_core::provenance::Provider::LinuxLive,
             consistency: Consistency::LiveMutationDetected,
             birth_time: true,
         }

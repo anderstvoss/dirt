@@ -11,6 +11,47 @@ use crate::StoreError;
 pub(crate) const TEMP_PREFIX: &str = ".dirt-tmp-";
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
+pub(crate) fn metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        result => result.map(Some),
+    }
+}
+
+pub(crate) fn put_directory(
+    parent: &Path,
+    name: &str,
+    sections: &[(String, Vec<u8>)],
+) -> Result<(), StoreError> {
+    let stage = loop {
+        let sequence = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let path = parent.join(format!("{TEMP_PREFIX}{}-{sequence}", process::id()));
+        match fs::create_dir(&path) {
+            Ok(()) => break path,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
+    };
+    let publish = || -> Result<(), StoreError> {
+        for (name, bytes) in sections {
+            put(&stage, name, bytes)?;
+        }
+        // Published parts always contain sections, so rename cannot replace
+        // one. Existing bundle files cannot be replaced by a directory.
+        let destination = parent.join(name);
+        if metadata(&destination)?.is_some() {
+            return Err(StoreError::Conflict(destination));
+        }
+        fs::rename(&stage, destination)?;
+        Ok(sync_dir(parent)?)
+    };
+    let result = publish();
+    if stage.exists() {
+        fs::remove_dir_all(&stage)?;
+    }
+    result
+}
+
 pub(crate) fn check_dir(path: &Path) -> Result<(), StoreError> {
     if !fs::symlink_metadata(path)?.is_dir() {
         return Err(StoreError::UnexpectedFileType(path.into()));

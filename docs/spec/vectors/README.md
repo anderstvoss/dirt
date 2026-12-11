@@ -22,12 +22,14 @@ storing the input literally would violate the repository's text-file checks.
 | ownership-only.txt | The worked full-state example with only the empty directory's ownership changed. |
 | worked-projection.txt | The same manifest without metadata, matching the specification's content-tree projection. |
 | record-root.txt | Capture with zero parents. |
-| record-linear.txt | Capture whose only parent is its base, with an observations reference. |
+| record-linear.txt | Capture whose only parent is its base, with both metadata part references. |
 | record-merge.txt | Capture with two parents in descending UUID order. |
-| record-without-observations.txt | A record with no observations reference. |
-| record-with-observations.txt | The same record with the populated observations reference. |
+| record-without-observations.txt | A record with a filesystem part and no capture part. |
+| record-with-observations.txt | The same record with a different filesystem part and a capture part. |
 | observations.txt | Numeric ID order, escaped name bytes, a recorded empty name, and component-wise birth path order. |
 | observations-availability.txt | Supported users with no recorded names, unsupported groups and unsupported birth times. |
+| provenance.txt | Successful retry, escaped exclusions, and the full ordered limit vocabulary. |
+| filesystem-bundle.hex | UTF-8 entries and unknown ancillary evidence with byte-count framing. |
 
 Expected structured digests are indexed by filename in [digests/](digests/README.md).
 
@@ -82,14 +84,14 @@ Expected structured digests are indexed by filename in [digests/](digests/README
 | invalid/repeated-parent.txt | record | RepeatedParent | 5 | Nonadjacent repeated parent. |
 | invalid/uppercase-uuid.txt | record | Uuid | 2 | Uppercase UUID hex. |
 | invalid/record-order.txt | record | Field | 2 | Record fields out of order. |
-| invalid/record-extra.txt | record | Field | 7 | Unexpected content following the state digest. |
-| invalid/record-missing.txt | record | Field | 6 | Missing state digest line. |
+| invalid/record-extra.txt | record | Field | 8 | Unexpected content following the state digest. |
+| invalid/record-missing.txt | record | Field | 7 | Missing state digest line. |
 | invalid/record-captured-missing.txt | record | Field | 4 | Missing capture time. |
 | invalid/record-captured-order.txt | record | Field | 4 | Capture time after parents. |
 | invalid/record-captured-duplicate.txt | record | Field | 5 | Repeated capture time. |
-| invalid/record-observations-order.txt | record | Field | 6 | Observations reference before state. |
-| invalid/record-observations-duplicate.txt | record | Field | 8 | Repeated observations reference. |
-| invalid/record-observations-digest.txt | record | Digest | 7 | Short observations digest. |
+| invalid/record-capture-order.txt | record | Field | 8 | Capture reference after state. |
+| invalid/record-capture-duplicate.txt | record | Field | 8 | Repeated capture reference. |
+| invalid/record-capture-digest.txt | record | Digest | 7 | Short capture part digest. |
 | invalid/observations-status.txt | observations | Field | 2 | Unknown availability status. |
 | invalid/observations-missing-section.txt | observations | Field | 4 | Missing birth-times header. |
 | invalid/observations-row-unsupported.txt | observations | Field | 3 | Name recorded in an unsupported section. |
@@ -103,3 +105,9 @@ Expected structured digests are indexed by filename in [digests/](digests/README
 | invalid/observations-ctime.txt | observations | Field | 5 | ctime row outside the grammar. |
 | invalid/escaped-target-slash.txt | manifest | Escape | 2 | Unnecessary slash escape in a symlink target. |
 | invalid/escaped-xattr-equals.txt | manifest | Escape | 2 | Unnecessary equals escape in an xattr value. |
+| invalid/record-filesystem-missing.txt | record | Field | 6 | Required filesystem digest is missing. |
+| invalid/provenance-provider.txt | provenance | Field | 2 | Unregistered acquisition provider. |
+| invalid/provenance-attempts.txt | provenance | Number | 4 | Zero successful-attempt count. |
+| invalid/provenance-absolute-path.txt | provenance | Path | 7 | Absolute exclusion path. |
+| invalid/provenance-limit-order.txt | provenance | Field | 11 | Duplicate notification reason. |
+| invalid/provenance-unknown-limit.txt | provenance | Field | 9 | Unrecognized limit. |

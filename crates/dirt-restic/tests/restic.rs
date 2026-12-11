@@ -18,7 +18,7 @@ use dirt_platform::{OsClock, OsNameResolver, OsRandom};
 
 use dirt_core::{
     digest::ContentDigest,
-    encoding::{digest_parts, encode_manifest, encode_record},
+    encoding::{digest_parts, encode_record},
     graph::{CaptureRecord, Catalog},
     hash::HashAlgorithm,
     identity::{CaptureId, DatasetId},
@@ -27,7 +27,8 @@ use dirt_core::{
         Ownership, Timestamp,
     },
     observations::{ObservationTable, Observations},
-    state::{full_state_digest, observations_digest, record_digest},
+    part::{Part, PartForm, PartKind, StoredPart},
+    state::{full_state_digest, record_digest},
 };
 use dirt_restic::{Error, Exit, Location, PasswordSource, Repository, SnapshotId, tree::Field};
 
@@ -157,8 +158,7 @@ impl Lab {
             groups: ObservationTable::Unsupported,
             birth_times: ObservationTable::Unsupported,
         };
-        let record = record(&manifest)
-            .with_observations(observations_digest(&observations, HashAlgorithm::Sha256).unwrap());
+        let record = record_with_observations(&manifest, Some(&observations));
         (src, manifest, record, observations)
     }
 }
@@ -211,7 +211,18 @@ fn captured() -> Timestamp {
     OsClock.now()
 }
 
+fn filesystem(manifest: &Manifest, observations: Option<&Observations>) -> Part {
+    Part::filesystem(manifest, observations).unwrap()
+}
+
 fn record(manifest: &Manifest) -> CaptureRecord {
+    record_with_observations(manifest, None)
+}
+
+fn record_with_observations(
+    manifest: &Manifest,
+    observations: Option<&Observations>,
+) -> CaptureRecord {
     let (id, dataset) = ids();
     CaptureRecord::try_new(
         id,
@@ -219,6 +230,7 @@ fn record(manifest: &Manifest) -> CaptureRecord {
         captured(),
         Vec::new(),
         full_state_digest(manifest, HashAlgorithm::Sha256).unwrap(),
+        filesystem(manifest, observations).digest(HashAlgorithm::Sha256),
     )
     .unwrap()
 }
@@ -248,8 +260,8 @@ fn publish_list_restore_round_trip() {
         .publish_capture(
             &scanned(&source).spool,
             &record,
-            &manifest,
-            Some(&observations),
+            &filesystem(&manifest, Some(&observations)),
+            None,
         )
         .unwrap();
     assert!(publication.restic_version.starts_with("restic "));
@@ -279,7 +291,7 @@ fn publish_list_restore_round_trip() {
     assert!(
         !native.contains("hardlink") && !native.contains("symlink") && !native.contains("raw-")
     );
-    assert_eq!(native.matches(r#""type":"file""#).count(), 7); // two unique blobs and five metadata files
+    assert_eq!(native.matches(r#""type":"file""#).count(), 6); // two unique blobs and four metadata files
     assert_eq!(
         adapter.list_records(Some(record.dataset())).unwrap().value,
         std::slice::from_ref(&record)
@@ -297,6 +309,18 @@ fn publish_list_restore_round_trip() {
     assert!(destination.join("empty").is_dir());
     assert!(!destination.join("meta").exists());
 
+    let recovered = lab.root.join("recovered");
+    run_recovery(&lab, complete, &recovered);
+    assert_eq!(fs::read(recovered.join("hardlink")).unwrap(), b"file\r\n");
+    assert_eq!(
+        fs::metadata(recovered.join("hardlink")).unwrap().ino(),
+        fs::metadata(recovered.join(OsStr::from_bytes(b"raw-%\xff")))
+            .unwrap()
+            .ino()
+    );
+}
+
+fn run_recovery(lab: &Lab, complete: &str, recovered: &Path) {
     let readme = String::from_utf8(lab.run(&["dump", complete, "/meta/README"]).stdout).unwrap();
     let script = readme
         .split_once("--- BEGIN PYTHON ---\n")
@@ -307,19 +331,11 @@ fn publish_list_restore_round_trip() {
         .0;
     let python = lab.root.join("recover.py");
     fs::write(&python, script).unwrap();
-    let recovered = lab.root.join("recovered");
     successful(
         lab.command(Path::new("python3"))
             .arg(python)
             .arg(complete)
-            .arg(&recovered),
-    );
-    assert_eq!(fs::read(recovered.join("hardlink")).unwrap(), b"file\r\n");
-    assert_eq!(
-        fs::metadata(recovered.join("hardlink")).unwrap().ino(),
-        fs::metadata(recovered.join(OsStr::from_bytes(b"raw-%\xff")))
-            .unwrap()
-            .ino()
+            .arg(recovered),
     );
 }
 
@@ -354,8 +370,8 @@ fn real_exit_three_never_publishes() {
         .publish_capture(
             &scanned(&source).spool,
             &record,
-            &manifest,
-            Some(&observations),
+            &filesystem(&manifest, Some(&observations)),
+            None,
         )
         .unwrap_err();
     let Error::Restic {
@@ -386,8 +402,8 @@ fn exit_three_during_marker_backup_stays_pending() {
         .publish_capture(
             &scanned(&source).spool,
             &record,
-            &manifest,
-            Some(&observations),
+            &filesystem(&manifest, Some(&observations)),
+            None,
         )
         .unwrap_err();
     assert!(matches!(
@@ -416,8 +432,8 @@ fn catalog_rebuild_and_missing_complete() {
         .publish_capture(
             &scanned(&source).spool,
             &record,
-            &manifest,
-            Some(&observations),
+            &filesystem(&manifest, Some(&observations)),
+            None,
         )
         .unwrap()
         .value;
@@ -438,8 +454,8 @@ fn catalog_rebuild_and_missing_complete() {
         .publish_capture(
             &scanned(&source).spool,
             &record,
-            &manifest,
-            Some(&observations),
+            &filesystem(&manifest, Some(&observations)),
+            None,
         )
         .unwrap_err();
     assert!(matches!(retried.error, Error::MissingPublished(_)));
@@ -474,8 +490,8 @@ fn restore_refuses_occupied_destination_and_forget_refuses_published_snapshot() 
         .publish_capture(
             &scanned(&source).spool,
             &record,
-            &manifest,
-            Some(&observations),
+            &filesystem(&manifest, Some(&observations)),
+            None,
         )
         .unwrap()
         .value;
@@ -542,8 +558,8 @@ fn unavailable_namespace_fails_closed_for_writes_and_reads() {
             .publish_capture(
                 &scanned(&source).spool,
                 &record,
-                &manifest,
-                Some(&observations)
+                &filesystem(&manifest, Some(&observations)),
+                None,
             )
             .unwrap_err()
             .error,
@@ -601,7 +617,12 @@ fn restore_reapplies_manifest_mode_after_a_successful_chown() {
     );
     fs::set_permissions(&file, Permissions::from_mode(mode)).unwrap();
     lab.adapter(&lab.restic)
-        .publish_capture(&scanned(&data).spool, &record, &manifest, None)
+        .publish_capture(
+            &scanned(&data).spool,
+            &record,
+            &filesystem(&manifest, None),
+            None,
+        )
         .unwrap();
     let destination = lab.root.join("destination");
     let report = lab
@@ -646,7 +667,12 @@ fn foreign_group_round_trips_on_a_non_root_capture() {
     let record = record(&manifest);
     let adapter = lab.adapter(&lab.restic);
     adapter
-        .publish_capture(&scanned(&source).spool, &record, &manifest, None)
+        .publish_capture(
+            &scanned(&source).spool,
+            &record,
+            &filesystem(&manifest, None),
+            None,
+        )
         .unwrap();
     let destination = lab.root.join("destination");
     assert!(
@@ -686,8 +712,8 @@ esac
         .publish_capture(
             &scanned(&source).spool,
             &record,
-            &manifest,
-            Some(&observations),
+            &filesystem(&manifest, Some(&observations)),
+            None,
         )
         .unwrap_err();
     assert!(matches!(error.error, Error::Corruption { field, .. } if field == "uid"));
@@ -745,8 +771,8 @@ esac
         .publish_capture(
             &scanned(&source).spool,
             &record,
-            &manifest,
-            Some(&observations),
+            &filesystem(&manifest, Some(&observations)),
+            None,
         )
         .unwrap_err();
     assert!(matches!(error.error, Error::Corruption { field, .. } if field == "username"));
@@ -770,9 +796,9 @@ fn private_backups_reuse_one_cache_without_archiving_or_recording_it() {
         captured(),
         vec![record.id()],
         record.state().clone(),
+        record.filesystem().clone(),
     )
-    .unwrap()
-    .with_observations(record.observations().unwrap().clone());
+    .unwrap();
 
     assert!(!cache.exists());
     for record in [&record, &second] {
@@ -780,8 +806,8 @@ fn private_backups_reuse_one_cache_without_archiving_or_recording_it() {
             .publish_capture(
                 &scanned(&source).spool,
                 record,
-                &manifest,
-                Some(&observations),
+                &filesystem(&manifest, Some(&observations)),
+                None,
             )
             .unwrap()
             .value;
@@ -898,7 +924,12 @@ fn read_only_file_and_directory_round_trip_with_xattrs() {
     let capture = record(&manifest);
     let adapter = lab.adapter(&lab.restic);
     adapter
-        .publish_capture(&scanned(&source).spool, &capture, &manifest, None)
+        .publish_capture(
+            &scanned(&source).spool,
+            &capture,
+            &filesystem(&manifest, None),
+            None,
+        )
         .unwrap();
     let destination = lab.root.join("destination");
     let report = adapter
@@ -963,12 +994,10 @@ fn manifest_round_trips_raw_xattr_names_and_named_acls() {
         capture
             .report
             .limits
-            .contains(&dirt_capture::DeclaredLimit::Platform(
-                dirt_platform::Limit::TrustedXattrsMayBeHidden
-            ))
+            .contains(&dirt_capture::DeclaredLimit::TrustedXattrsMayBeHidden)
     );
     adapter
-        .publish_capture(&capture.spool, &record, &manifest, None)
+        .publish_capture(&capture.spool, &record, &filesystem(&manifest, None), None)
         .unwrap();
     let destination = lab.root.join("destination");
     let report = adapter
@@ -1082,7 +1111,12 @@ fn privileged_xattr_round_trip(name: &[u8], fixture: impl FnOnce(&Path) -> Vec<u
     let record = record(&manifest);
     let adapter = lab.adapter(&lab.restic);
     adapter
-        .publish_capture(&scanned(&source).spool, &record, &manifest, None)
+        .publish_capture(
+            &scanned(&source).spool,
+            &record,
+            &filesystem(&manifest, None),
+            None,
+        )
         .unwrap();
     let destination = lab.root.join("destination");
     assert!(
@@ -1234,7 +1268,10 @@ exec /usr/sbin/chroot "$jail" /restic --no-cache -r /repo -p /password backup "$
         }
     };
     backup("record", "dirt-00000000000000000000000000000001");
-    fs::write(meta.join("manifest"), encode_manifest(manifest).unwrap()).unwrap();
+    let StoredPart::Bundle(bundle) = filesystem(manifest, None).store(PartForm::Bundle) else {
+        panic!("expected bundle");
+    };
+    fs::write(meta.join("filesystem"), bundle).unwrap();
     fs::write(meta.join("README"), b"synthetic fixture").unwrap();
     let EntryKind::RegularFile { digest, .. } = &manifest.entries()[0].kind else {
         panic!("fixture file");
@@ -1272,7 +1309,12 @@ fn deduplication_and_default_shared_store_retention() {
     let first = manifest(b"first contents");
     let first_record = record(&first);
     let initial = adapter
-        .publish_capture(&scanned(&source).spool, &first_record, &first, None)
+        .publish_capture(
+            &scanned(&source).spool,
+            &first_record,
+            &filesystem(&first, None),
+            None,
+        )
         .unwrap()
         .value;
     let second = manifest(b"second contents");
@@ -1282,10 +1324,16 @@ fn deduplication_and_default_shared_store_retention() {
         captured(),
         vec![first_record.id()],
         full_state_digest(&second, HashAlgorithm::Sha256).unwrap(),
+        filesystem(&second, None).digest(HashAlgorithm::Sha256),
     )
     .unwrap();
     let added = adapter
-        .publish_capture(&scanned(&source).spool, &next, &second, None)
+        .publish_capture(
+            &scanned(&source).spool,
+            &next,
+            &filesystem(&second, None),
+            None,
+        )
         .unwrap()
         .value;
     let header = |id: &SnapshotId| {
@@ -1293,7 +1341,8 @@ fn deduplication_and_default_shared_store_retention() {
     };
     let first = header(&initial.complete);
     let second = header(&added.complete);
-    assert!(second.contains(initial.complete.as_str()));
+    assert!(!second.contains(initial.complete.as_str()));
+    assert!(!second.contains(r#""parent""#));
     let packed = |header: &str| {
         header
             .split_once("\"data_added_packed\":")
@@ -1460,7 +1509,12 @@ fn sparse_zero_runs_survive_blob_restore_and_materialization() {
     let capture = record(&manifest);
     let adapter = lab.adapter(&lab.restic);
     adapter
-        .publish_capture(&scanned(&source).spool, &capture, &manifest, None)
+        .publish_capture(
+            &scanned(&source).spool,
+            &capture,
+            &filesystem(&manifest, None),
+            None,
+        )
         .unwrap();
     let destination = lab.root.join("destination");
     assert!(
@@ -1483,15 +1537,8 @@ fn sparse_zero_runs_survive_blob_restore_and_materialization() {
     assert!(restored_blocks < original_blocks / 2);
 }
 
-#[test]
-#[ignore = "requires DIRT_TEST_RESTIC and ext4 scratch"]
-fn scanner_store_publish_restore_and_rescan_agree() {
-    use dirt_core::capture::validate_capture;
-    use dirt_restic::tree::{PlatformXattrs, verify};
+fn scanner_fixture(source: &Path) -> Vec<u8> {
     use std::os::unix::fs::FileExt;
-
-    let lab = Lab::new();
-    let source = lab.root.join("source");
     let dir = source.join("readonly");
     fs::create_dir_all(&dir).unwrap();
     let raw = OsStr::from_bytes(b"file-\xff");
@@ -1523,34 +1570,81 @@ fn scanner_store_publish_restore_and_rescan_agree() {
     ] {
         dirt_platform::set_mtime(path, time).unwrap();
     }
+    acl
+}
+
+#[test]
+#[ignore = "requires DIRT_TEST_RESTIC and ext4 scratch"]
+fn scanner_store_publish_restore_and_rescan_agree() {
+    use dirt_core::capture::validate_capture;
+    use dirt_restic::tree::{PlatformXattrs, verify};
+
+    let lab = Lab::new();
+    let source = lab.root.join("source");
+    let acl = scanner_fixture(&source);
+    let raw = OsStr::from_bytes(b"file-\xff");
     let capture = scanned(&source);
     assert_eq!(capture.report.attempts.len(), 1);
     let dataset = DatasetId::from_random_bytes([2; 16]);
-    let record = capture.record(dataset, vec![]).unwrap();
+    let (record, filesystem, capture_part) = capture.metadata(dataset, vec![]).unwrap();
+    let capture_part = Part::from_sections(
+        PartKind::Capture,
+        [
+            ("extra-evidence", "future 1\nfixture résumé\n"),
+            ("provenance", capture_part.section("provenance").unwrap()),
+        ],
+    )
+    .unwrap();
+    let record = record.with_capture(capture_part.digest(HashAlgorithm::Sha256));
     assert_eq!(record.captured(), capture.start.captured());
-    validate_capture(&record, &capture.manifest, Some(&capture.observations)).unwrap();
-    let store_root = lab.root.join("store");
-    fs::create_dir(&store_root).unwrap();
-    let store = dirt_store::Store::new(&store_root, HashAlgorithm::Sha256);
+    validate_capture(&record, &filesystem, Some(&capture_part)).unwrap();
+    let store = dirt_store::Store::new(lab.root.join("store"), HashAlgorithm::Sha256);
     store
-        .put_capture(&record, &capture.manifest, Some(&capture.observations))
+        .put_capture(&record, &filesystem, Some(&capture_part))
         .unwrap();
     let stored = store.get_capture(record.id()).unwrap();
     assert_eq!(stored.record, record);
-    assert_eq!(stored.manifest, capture.manifest);
-    assert_eq!(stored.observations.as_ref(), Some(&capture.observations));
+    assert_eq!(stored.metadata.manifest, capture.manifest);
+    assert_eq!(
+        stored.metadata.observations.as_ref(),
+        Some(&capture.observations)
+    );
+    assert_eq!(
+        stored.metadata.provenance.as_ref(),
+        Some(&capture.provenance)
+    );
 
     // Publish with the original source path absent.
     fs::rename(&source, lab.root.join("unavailable-source")).unwrap();
     let adapter = lab.adapter(&lab.restic);
-    adapter
+    let locators = adapter
         .publish_capture(
             &capture.spool,
             &stored.record,
-            &stored.manifest,
-            stored.observations.as_ref(),
+            &stored.filesystem,
+            stored.capture.as_ref(),
         )
-        .unwrap();
+        .unwrap()
+        .value;
+    assert_eq!(
+        adapter.read_metadata(record.id()).unwrap().value,
+        (record.clone(), filesystem, Some(capture_part))
+    );
+    let complete = locators.complete.as_str();
+    let names = String::from_utf8(lab.run(&["ls", "--json", complete]).stdout).unwrap();
+    for name in ["record", "record.digest", "filesystem", "capture", "README"] {
+        assert!(names.contains(&format!("\"path\":\"/meta/{name}\"")));
+    }
+    run_recovery(&lab, complete, &lab.root.join("script-restore"));
+    assert!(
+        verify(
+            &lab.root.join("script-restore"),
+            &capture.manifest,
+            &PlatformXattrs
+        )
+        .unwrap()
+        .is_match()
+    );
     let destination = lab.root.join("fresh-destination");
     assert!(!destination.exists());
     assert!(

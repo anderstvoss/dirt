@@ -67,16 +67,16 @@ Nonempty files are hashed and written in the same bounded-buffer read.
 All-zero chunks can become holes in the spool. A payload is stored once
 per digest and shared by its hardlink group. Empty files have the empty
 SHA-256 digest and need no blob. Keep the spool alive and private while
-backends consume it. The Restic adapter expects the spool and the validated
-manifest, and verifies the staged blobs before backup and again after
-readback.
+backends consume it. The Restic adapter verifies the staged blobs before
+backup and again after readback.
 
-Use `Scanned::record` to attach the full-state and observations digests to
-the original capture start. Call `validate_capture` and
-`dirt_store::Store::put_capture` before publishing to Restic when using the
-local metadata store. The store holds the canonical metadata objects.
-Restic holds and verifies the payloads. Restore into an explicit destination.
+`Scanned::metadata` returns the record and both metadata parts for local
+storage or Restic publication. The record keeps the original capture start
+and full-state digest. The `filesystem` part contains the manifest and
+observations. The `capture` part stores provenance with the successful
+attempt's interval, the number of attempts, declared exclusions and the
+successful attempt's limits. Paths in provenance are capture-relative.
 
-The in-memory capture report holds the provider, consistency, overall and
-attempt intervals, exclusions, limits, staging estimates, detected changes
-and failures.
+The in-memory report includes overall and per-attempt intervals, detected
+changes, staging estimates and failures. The local store holds metadata and
+Restic also holds and verifies the file payloads.

@@ -9,8 +9,8 @@ The complete snapshot has these roots.
   /data/HH/SHA256      One content blob per distinct nonempty SHA-256.
   /meta/record        The canonical capture record.
   /meta/record.digest The SHA-256 of the domain-prefixed record.
-  /meta/manifest      The canonical filesystem manifest.
-  /meta/observations  Optional capture observations.
+  /meta/filesystem    UTF-8 section bundle with entries and optional observations.
+  /meta/capture       Optional UTF-8 section bundle with capture metadata.
   /meta/README        This note and recovery script.
 
 Files have mode 0400, directories 0500, both have epoch mtime and atime
@@ -77,25 +77,70 @@ def object_digest(label, payload):
     return hashlib.sha256(b"dirt/" + label + b"/v1\n" + payload).hexdigest()
 
 
+def read_part(path, kind, expected):
+    bundle = path.read_bytes()
+    header = b"dirt-bundle 1\n"
+    check(bundle.startswith(header), "invalid bundle header")
+    offset = len(header)
+    previous = b""
+    sections = {}
+    rows = []
+    known = {b"filesystem": {b"entries", b"observations"}, b"capture": {b"provenance"}}
+    while offset < len(bundle):
+        end = bundle.find(b"\n", offset)
+        check(end >= 0, "unterminated bundle frame")
+        frame = re.fullmatch(rb"section ([a-z][a-z0-9-]{0,63}) (0|[1-9][0-9]*)",
+                             bundle[offset:end])
+        check(frame is not None, "invalid bundle frame")
+        name, length = frame.groups()
+        check(name > previous, "duplicate or out-of-order section")
+        check(name in known[kind] or not (name == b"entries" or name.startswith(b"critical-")),
+              "unknown critical section")
+        check(name in known[kind] or not any(name in names for names in known.values()),
+              "section in wrong part")
+        start = end + 1
+        end = start + int(length)
+        check(bundle[end:end + 1] == b"\n", "invalid bundle length")
+        body = bundle[start:end]
+        text = body.decode("utf-8")
+        check(text.endswith("\n") and not text.startswith("\ufeff")
+              and not re.search(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]", text),
+              "invalid section text")
+        tagged = object_digest(b"section/" + name, body).encode("ascii")
+        rows.append(name + b" sha256:" + tagged + b"\n")
+        if name in known[kind]:
+            sections[name] = body
+        previous = name
+        offset = end + 1
+    check(rows and (kind != b"filesystem" or b"entries" in sections), "missing sections")
+    check(object_digest(b"part/" + kind, b"".join(rows)) == digest(expected),
+          "metadata part digest mismatch")
+    return sections
+
+
 def verify_objects(tree):
     meta = tree / "meta"
     record = (meta / "record").read_bytes()
     sidecar = (meta / "record.digest").read_bytes()
     check(sidecar.endswith(b"\n") and object_digest(b"record", record) == digest(sidecar[:-1]),
           "record digest mismatch")
-    lines = record.splitlines()
-    check(len(lines) in (6, 7) and lines[0] == b"dirt-record 1"
-          and lines[5].startswith(b"state "), "invalid record")
-    manifest = (meta / "manifest").read_bytes()
-    check(object_digest(b"full-state", manifest) == digest(lines[5][6:]),
+    lines = record.split(b"\n")
+    check(len(lines) in (8, 9) and lines[0] == b"dirt-record 1" and lines[-1] == b""
+          and lines[1].startswith(b"id ") and lines[2].startswith(b"dataset ")
+          and lines[3].startswith(b"captured ")
+          and (lines[4] == b"parents" or lines[4].startswith(b"parents "))
+          and lines[5].startswith(b"filesystem ") and lines[-2].startswith(b"state "),
+          "invalid record")
+    names = {"record", "record.digest", "filesystem", "README"}
+    if len(lines) == 9:
+        check(lines[6].startswith(b"capture "), "invalid capture reference")
+        read_part(meta / "capture", b"capture", lines[6][8:])
+        names.add("capture")
+    check({entry.name for entry in meta.iterdir()} == names, "unexpected metadata layout")
+    filesystem = read_part(meta / "filesystem", b"filesystem", lines[5][11:])
+    manifest = filesystem[b"entries"]
+    check(object_digest(b"full-state", manifest) == digest(lines[-2][6:]),
           "manifest digest mismatch")
-    if len(lines) == 7:
-        check(lines[6].startswith(b"observations "), "invalid observations reference")
-        observed = (meta / "observations").read_bytes()
-        check(object_digest(b"observations", observed) == digest(lines[6][13:]),
-              "observations digest mismatch")
-    else:
-        check(not (meta / "observations").exists(), "unexpected observations")
     return manifest
 
 

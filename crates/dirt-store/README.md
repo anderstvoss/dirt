@@ -1,0 +1,19 @@
+# Local metadata store
+
+Each capture uses a directory named `captures/<capture-id>`. It contains
+`record`, `record.digest`, `filesystem`, and `capture` when referenced.
+The parts are UTF-8 bundles by default. Select `PartForm::Piecewise` with
+`Store::with_part_form` to write one named file per section in a part
+directory. Reads accept either form and preserve unknown ancillary bytes.
+
+`put_capture` validates the record and metadata before storage. The digest
+sidecar reserves the capture ID. The store publishes the optional capture
+part first, then the filesystem part and the record. Files use no-clobber
+hard-link publication. On filesystems where hard links are unavailable the
+rename fallback requires a single writer. Piecewise parts are staged
+privately and published as nonempty directories. A matching write can retry
+after interruption. Conflicts leave the existing objects in place.
+
+`put_record` supports tree-only sync. Listing and catalog rebuild read
+published records and their sidecars independently of the metadata parts.
+File payloads are managed by the scanner spool and data backend.

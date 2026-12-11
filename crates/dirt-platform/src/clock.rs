@@ -1,7 +1,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dirt_core::{
-    digest::FullStateDigest,
+    digest::{FullStateDigest, PartDigest},
     graph::{CaptureRecord, CatalogError},
     identity::{CaptureId, DatasetId},
     manifest::Timestamp,
@@ -82,7 +82,7 @@ impl CaptureStart {
         self.captured
     }
 
-    /// Build the record once the manifest's full-state digest is known.
+    /// Build the record once the state and filesystem part digests are known.
     ///
     /// # Errors
     ///
@@ -92,8 +92,9 @@ impl CaptureStart {
         dataset: DatasetId,
         parents: Vec<CaptureId>,
         state: FullStateDigest,
+        filesystem: PartDigest,
     ) -> Result<CaptureRecord, CatalogError> {
-        CaptureRecord::try_new(self.id, dataset, self.captured, parents, state)
+        CaptureRecord::try_new(self.id, dataset, self.captured, parents, state, filesystem)
     }
 }
 
@@ -163,7 +164,12 @@ mod tests {
         let state = full_state_digest(&manifest, HashAlgorithm::Sha256).unwrap();
         let dataset = DatasetId::from_random_bytes([1; 16]);
         let record = start
-            .into_record(dataset, Vec::new(), state.clone())
+            .into_record(
+                dataset,
+                Vec::new(),
+                state.clone(),
+                PartDigest(state.0.clone()),
+            )
             .unwrap();
         assert_eq!(
             record.id().to_string(),

@@ -47,7 +47,7 @@ impl Consistency {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Capabilities {
-    pub provider: &'static str,
+    pub provider: dirt_core::provenance::Provider,
     pub consistency: Consistency,
     pub birth_time: bool,
 }
