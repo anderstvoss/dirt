@@ -316,6 +316,48 @@ pub fn scan(
     resolver: &mut dyn NameResolver,
 ) -> Result<Scanned, ScanError> {
     let start = CaptureStart::new(clock, random).map_err(ScanError::Start)?;
+    scan_impl(
+        provider,
+        source,
+        staging,
+        options,
+        (clock, start, start.captured()),
+        resolver,
+    )
+}
+
+/// Acquires a view using an already recorded capture ID and time.
+///
+/// # Errors
+/// Returns the per-attempt report on acquisition or staging failure.
+pub fn scan_started(
+    provider: &impl Provider,
+    source: &Path,
+    staging: &Path,
+    options: &Options,
+    clock: &dyn Clock,
+    start: CaptureStart,
+    resolver: &mut dyn NameResolver,
+) -> Result<Scanned, ScanError> {
+    scan_impl(
+        provider,
+        source,
+        staging,
+        options,
+        (clock, start, clock.now()),
+        resolver,
+    )
+}
+
+fn scan_impl(
+    provider: &impl Provider,
+    source: &Path,
+    staging: &Path,
+    options: &Options,
+    timing: (&dyn Clock, CaptureStart, Timestamp),
+    resolver: &mut dyn NameResolver,
+) -> Result<Scanned, ScanError> {
+    let (clock, start, first_attempt) = timing;
     let mut report = CaptureReport {
         provider: provider.capabilities(),
         id: start.id(),
@@ -337,7 +379,7 @@ pub fn scan(
     loop {
         let mut attempt = Attempt {
             started: if report.attempts.is_empty() {
-                start.captured()
+                first_attempt
             } else {
                 clock.now()
             },
@@ -464,8 +506,8 @@ fn scan_attempt(
         .attempt
         .platform(&root, Stage::new(&staged_parent))
         .ok_or(FailedCapture::Rejected)?;
-    let spool = PayloadSpool::new(stage);
-    let available = || view.available(spool.stage());
+    let available = || view.available(&stage);
+    let spool = PayloadSpool::retained(stage.path().to_path_buf());
     let mut staging = Staging {
         spool: &spool,
         available: &available,
@@ -520,7 +562,7 @@ fn scan_attempt(
     })?;
     validate_names(&manifest, options.names, walker.attempt);
     if walker.attempt.failures.is_empty() {
-        Ok((spool, manifest, births, birth_supported))
+        Ok((PayloadSpool::new(stage), manifest, births, birth_supported))
     } else {
         Err(FailedCapture::Rejected)
     }

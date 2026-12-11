@@ -1,23 +1,27 @@
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use dirt_core::{digest::ContentDigest, encoding::digest_parts, hash::HashAlgorithm};
-use dirt_platform::source::Stage;
+use dirt_platform::{durable, source::Stage};
 
 const BUFFER: usize = 64 * 1024;
 const SHA256_MAX_BYTES: u64 = u64::MAX / 8;
 
 #[derive(Debug)]
 pub struct PayloadSpool {
-    stage: Stage,
+    path: PathBuf,
+    _stage: Option<Stage>,
 }
 
 impl PayloadSpool {
     pub(crate) fn new(stage: Stage) -> Self {
-        Self { stage }
+        Self {
+            path: stage.path().to_path_buf(),
+            _stage: Some(stage),
+        }
     }
 
     /// Returns the private spool location for a nonempty payload.
@@ -25,11 +29,61 @@ impl PayloadSpool {
     #[must_use]
     pub fn blob_path(&self, digest: &ContentDigest) -> Option<PathBuf> {
         let (_, hex) = digest_parts(&digest.0).ok()?;
-        Some(self.stage.path().join(hex))
+        Some(self.path.join(hex))
     }
 
-    pub(crate) fn stage(&self) -> &Stage {
-        &self.stage
+    /// Opens an existing spool kept in a caller-owned directory.
+    #[must_use]
+    pub fn retained(path: PathBuf) -> Self {
+        Self { path, _stage: None }
+    }
+
+    /// Flushes acquired payloads and moves them to their independent capture
+    /// directory. The destination's parent must already exist. The observer
+    /// sees the write, sync and rename boundaries in that order.
+    ///
+    /// # Errors
+    /// Returns any open, sync or no-replace rename error.
+    pub fn retain(
+        self,
+        destination: &Path,
+        mut observe: impl FnMut(&'static str),
+    ) -> io::Result<()> {
+        observe("payload-write");
+        for entry in fs::read_dir(&self.path)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            durable::sync_data(&File::open(entry.path())?)?;
+        }
+        durable::sync_dir(&self.path)?;
+        observe("payload-sync");
+        let source_parent = self.path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let destination_parent = destination.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        durable::rename_new(&self.path, destination)?;
+        observe("payload-rename");
+        durable::sync_dir(destination_parent)?;
+        durable::sync_dir(source_parent)
+    }
+
+    /// Verifies a durable payload's length and content hash.
+    ///
+    /// # Errors
+    /// Returns an I/O error or `InvalidData` on a payload mismatch.
+    pub fn verify(&self, digest: &ContentDigest, size: u64) -> io::Result<()> {
+        let path = self.blob_path(digest).ok_or(io::ErrorKind::InvalidData)?;
+        if !fs::symlink_metadata(&path)?.is_file() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let actual =
+            hash_and_spool(&mut File::open(path)?, None, size).map_err(|error| match error {
+                PayloadIo::Read(error) | PayloadIo::Stage(error) => error,
+            })?;
+        if &actual != digest {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(())
     }
 
     pub(crate) fn temporary(&self, size: u64) -> io::Result<Option<File>> {
@@ -39,12 +93,12 @@ impl PayloadSpool {
         OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(self.stage.path().join("pending"))
+            .open(self.path.join("pending"))
             .map(Some)
     }
 
     pub(crate) fn finish(&self, digest: &ContentDigest) -> io::Result<()> {
-        let source = self.stage.path().join("pending");
+        let source = self.path.join("pending");
         let destination = self.blob_path(digest).ok_or(io::ErrorKind::InvalidData)?;
         match fs::hard_link(&source, destination) {
             Ok(()) => {}
@@ -55,7 +109,7 @@ impl PayloadSpool {
     }
 
     pub(crate) fn discard_pending(&self) -> io::Result<()> {
-        match fs::remove_file(self.stage.path().join("pending")) {
+        match fs::remove_file(self.path.join("pending")) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             result => result,
         }

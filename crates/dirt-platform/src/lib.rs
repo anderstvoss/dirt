@@ -15,6 +15,8 @@ use dirt_core::{
 
 mod clock;
 #[cfg(target_os = "linux")]
+pub mod durable;
+#[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
 pub mod materialize;

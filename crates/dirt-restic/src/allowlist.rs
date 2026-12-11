@@ -6,6 +6,7 @@ use dirt_core::manifest::Timestamp;
 pub(crate) struct Snapshot {
     pub(crate) id: SnapshotId,
     pub(crate) tags: Vec<String>,
+    pub(crate) host: String,
 }
 
 /// Values known for the exact write being verified. On a subsequent read

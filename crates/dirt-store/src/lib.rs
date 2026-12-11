@@ -216,6 +216,47 @@ impl Store {
         files::put(&dir, "record", text.as_bytes())
     }
 
+    /// Atomically commits a whole verified capture prepared in a private store
+    /// on the same filesystem. A collision is accepted only if all objects match.
+    /// The observer runs after a successful rename and before the directory syncs.
+    ///
+    /// # Errors
+    /// Returns a verification, conflict, no-replace rename, or sync error.
+    #[cfg(target_os = "linux")]
+    pub fn install_staged_capture(
+        &self,
+        staged: &Self,
+        id: CaptureId,
+        installed: impl FnOnce(),
+    ) -> Result<(), StoreError> {
+        use dirt_platform::durable;
+
+        let capture = staged.get_capture(id)?;
+        let name = id.to_string();
+        let source = staged.captures();
+        let target = self.captures();
+        files::ensure_dir(&target)?;
+        match durable::rename_new(&source.join(&name), &target.join(&name)) {
+            Ok(()) => {
+                installed();
+                durable::sync_dir(&target)?;
+                durable::sync_dir(&source)?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                let existing = self.get_capture(id)?;
+                if existing.record != capture.record
+                    || existing.filesystem != capture.filesystem
+                    || existing.capture != capture.capture
+                {
+                    return Err(StoreError::Conflict(target.join(name)));
+                }
+                durable::sync_dir(&target)?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+        Ok(())
+    }
+
     fn reserve_record(&self, record: &CaptureRecord, bytes: &[u8]) -> Result<PathBuf, StoreError> {
         let id = record.id();
         let dir = self.captures().join(id.to_string());
@@ -257,6 +298,17 @@ impl Store {
                 Err(error)
             }
         })
+    }
+
+    /// Flushes the namespace after verifying an atomically installed capture.
+    ///
+    /// # Errors
+    /// Returns verification and directory sync errors.
+    #[cfg(target_os = "linux")]
+    pub fn sync_installed_capture(&self, id: CaptureId) -> Result<Capture, StoreError> {
+        let capture = self.get_capture(id)?;
+        files::sync_dir(&self.captures())?;
+        Ok(capture)
     }
 
     /// Reads and verifies a capture's record and referenced parts.
@@ -355,6 +407,14 @@ impl Store {
             }
         }
         Ok(catalog)
+    }
+
+    /// Returns the optional per-capture file-data directory, owned by the
+    /// local transaction coordinator.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn payload_dir(&self, id: CaptureId) -> PathBuf {
+        self.captures().join(id.to_string()).join("payload")
     }
 
     fn captures(&self) -> PathBuf {

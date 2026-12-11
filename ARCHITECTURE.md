@@ -50,12 +50,29 @@ the manifest and publishes from it. The scanner records the successful
 attempt's times, number of attempts, declared exclusions and limits in
 `provenance`. The in-memory report also holds failed attempts and diagnostics.
 
-A capture record stores the UTC time at which source acquisition starts.
-The manifest describes the acquired state at or after that time.
+A capture record stores the UTC acquisition start registered at intent. A
+retry keeps that time. Provenance records the actual accepted attempt interval.
 
 Staging/acquisition preferences are local workspace init/attach configuration, resolved against filesystem/backend/workload and overridable. Actual strategy may be recorded as provenance but must not automatically apply on another host. Trusted opt-in local hooks can prepare/quiesce and resume apps; never execute replicated hook configuration. Future intelligent defaults/work-character profiles #17.
 
 1.0 materialization requires matching supported source workspace filesystem/capability profiles; reject incompatible targets explicitly. Early test profiles: ext4, Btrfs, ZFS, NTFS, APFS case-sensitive and case-insensitive, exFAT. SMB/NFS are protocol profiles, investigate where practical. Repository storage filesystem is independent, subject to backend requirements. Replication preserves original state; later cross-filesystem materialization translates only the selected state; recapture records actual observed metadata, never inferred ancestor permissions. Capture rich metadata/provenance initially and evaluate costs/privacy (#13). Restore safely into staging where needed, verify against independent hashes and required metadata before exposure. Journal intent, verification, publication and workspace association; recover safely on failure (#15).
+
+## Local operations and recovery
+
+The Linux [local coordinator](crates/dirt-local/README.md) owns a caller-supplied
+state directory. It journals capture intent before acquisition and carries the
+same capture ID and time through a caller-authorized retry. It commits a verified
+metadata record, parts and independent file data as one local store directory.
+Store records alone rebuild the history catalog.
+
+Restic publication is a separate operation per configured destination. A
+complete snapshot, its verified record marker and the destination's local index
+precede the journal's completion entry. Recovery binds native artifacts to
+existing snapshot tags and the independent host tokens reserved at intent.
+A caller can resume publication or request an orphan report. Forgetting requires
+explicit authorization for an exact owned unpublished snapshot. Restores use
+verified sibling staging and atomically install into an absent or empty
+destination. Process-abort validation covers Linux on ext4.
 
 ## Future synchronization and availability
 

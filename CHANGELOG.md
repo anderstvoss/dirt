@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- Add a durable Linux operation journal and recovery for local capture, per-destination Restic publication and staged restore. Preserve capture identity on retry and rebuild the local catalog from store records.
 - Frame filesystem and capture metadata as canonical UTF-8 sections with per-section and per-part digests. Keep existing content-tree and full-state digests.
 - Record Linux acquisition provenance with the successful attempt's times, attempt count, exclusions and declared limits.
 - Publish independent per-capture metadata in the local store and Restic level 2. Keep record-only catalog rebuild and recover Restic trees from the new bundles.
