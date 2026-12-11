@@ -28,9 +28,6 @@ storing the input literally would violate the repository's text-file checks.
 | record-with-observations.txt | The same record with the populated observations reference. |
 | observations.txt | Numeric ID order, escaped name bytes, a recorded empty name, and component-wise birth path order. |
 | observations-availability.txt | Supported users with no recorded names, unsupported groups and unsupported birth times. |
-| provenance.txt | Escaped relative exclusions, successful attempt times, and typed limits. |
-| record-with-provenance.txt | A record with both optional references. |
-| record-provenance-only.txt | A record carrying provenance when observations are absent. |
 
 Expected structured digests are indexed by filename in [digests/](digests/README.md).
 

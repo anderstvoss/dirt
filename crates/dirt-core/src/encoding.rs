@@ -2,13 +2,11 @@
 
 mod manifest;
 mod observations;
-mod provenance;
 mod record;
 
 pub(crate) use manifest::encode_content_tree;
 pub use manifest::{decode_manifest, encode_manifest};
 pub use observations::{decode_observations, encode_observations};
-pub use provenance::{decode_provenance, encode_provenance};
 pub use record::{decode_record, encode_record};
 
 use std::{fmt, fmt::Write as _, str::FromStr};

@@ -9,10 +9,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use dirt_core::{
-    manifest::{Ownership, Timestamp, UnsupportedKind},
-    provenance::NotificationLimit,
-};
+use dirt_core::manifest::{Ownership, Timestamp, UnsupportedKind};
 use rustix::{
     fs::{self, AtFlags, Dir, FileType, Mode, OFlags, StatxFlags, inotify},
     io::Errno,
@@ -21,7 +18,7 @@ use rustix::{
 use super::{PIN, copy, proc_path, trusted_xattrs_visible, xattrs};
 use crate::{
     Field, PlatformError, XattrRead, filesystem_error,
-    source::{Kind, RelativePath, Stamp},
+    source::{Kind, NotificationLimit, RelativePath, Stamp},
 };
 
 const DIRECTORY: OFlags = OFlags::RDONLY

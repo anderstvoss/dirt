@@ -3,18 +3,16 @@
 use crate::{
     digest::{
         CONTENT_TREE_V1_PREFIX, ContentTreeDigest, DigestValue, FULL_STATE_V1_PREFIX,
-        FullStateDigest, OBSERVATIONS_V1_PREFIX, ObservationsDigest, PROVENANCE_V1_PREFIX,
-        ProvenanceDigest, RECORD_V1_PREFIX, RecordDigest,
+        FullStateDigest, OBSERVATIONS_V1_PREFIX, ObservationsDigest, RECORD_V1_PREFIX,
+        RecordDigest,
     },
     encoding::{
-        EncodeError, encode_content_tree, encode_manifest, encode_observations, encode_provenance,
-        encode_record,
+        EncodeError, encode_content_tree, encode_manifest, encode_observations, encode_record,
     },
     graph::CaptureRecord,
     hash::HashAlgorithm,
     manifest::Manifest,
     observations::Observations,
-    provenance::Provenance,
 };
 
 /// Hashes the canonical v1 manifest with entry metadata omitted.
@@ -77,22 +75,6 @@ pub fn observations_digest(
     Ok(ObservationsDigest(hash(
         algorithm,
         OBSERVATIONS_V1_PREFIX,
-        &encoded,
-    )))
-}
-
-/// Hashes canonical v1 capture provenance.
-///
-/// # Errors
-/// Returns the encoding error if a timestamp is unrepresentable.
-pub fn provenance_digest(
-    value: &Provenance,
-    algorithm: HashAlgorithm,
-) -> Result<ProvenanceDigest, EncodeError> {
-    let encoded = encode_provenance(value)?;
-    Ok(ProvenanceDigest(hash(
-        algorithm,
-        PROVENANCE_V1_PREFIX,
         &encoded,
     )))
 }

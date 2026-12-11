@@ -27,11 +27,10 @@ use dirt_core::{
     manifest::{EntryKind, Ownership, Timestamp},
     naming::{NameComparison, NamingRules},
     observations::ObservationTable,
-    provenance::{NotificationLimit, ProvenanceLimit},
 };
 use dirt_platform::{
     Clock, Field, Limit, Lookup, NameResolver, PlatformError, RandomSource, XattrRead,
-    source::{LinuxRoot, Node, Stamp},
+    source::{LinuxRoot, Node, NotificationLimit, Stamp},
 };
 
 struct Lab {
@@ -244,7 +243,7 @@ fn assert_observations(
             capture
                 .report
                 .limits
-                .contains(&DeclaredLimit::TrustedXattrsMayBeHidden)
+                .contains(&DeclaredLimit::Platform(Limit::TrustedXattrsMayBeHidden))
         );
     }
     assert_eq!(
@@ -682,12 +681,6 @@ fn exhausted_notification_resources_are_a_declared_limit() {
             .limits
             .contains(&DeclaredLimit::ChangeNotificationUnavailable(reason))
     );
-    assert!(
-        capture
-            .provenance
-            .limits
-            .contains(&ProvenanceLimit::ChangeNotificationUnavailable(reason))
-    );
 }
 
 #[test]
@@ -713,9 +706,9 @@ fn unsupported_fields_and_observations_are_declared() {
         capture
             .report
             .limits
-            .contains(&DeclaredLimit::XattrsUnsupported(
-                dirt_core::manifest::EntryPath::new(raw(b"injected")).unwrap()
-            ))
+            .contains(&DeclaredLimit::Platform(Limit::XattrsUnsupported {
+                path: PathBuf::from("injected"),
+            }))
     );
 }
 
@@ -872,9 +865,6 @@ fn retries_multi_file_generation_with_the_original_capture_start() {
     assert_eq!(capture.start.captured(), capture.report.started);
     assert_eq!(capture.report.attempts[0].started.nanoseconds, 0);
     assert_eq!(capture.report.attempts[1].started.nanoseconds, 2);
-    assert_eq!(capture.provenance.attempts.get(), 2);
-    assert_eq!(capture.provenance.started.nanoseconds, 2);
-    assert_eq!(capture.provenance.finished.nanoseconds, 3);
     assert_eq!(capture.report.finished.nanoseconds, 3);
     let record = capture
         .record(DatasetId::from_random_bytes([2; 16]), vec![])

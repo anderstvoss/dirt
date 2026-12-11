@@ -31,3 +31,11 @@ pub struct Stamp {
 
 /// Raw path components relative to the acquired root. An empty path is the root.
 pub type RelativePath = Vec<Vec<u8>>;
+
+/// Resource limit that disabled supplemental change notifications for a scan.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum NotificationLimit {
+    NoSpace,
+    FileLimit,
+    NoMemory,
+}

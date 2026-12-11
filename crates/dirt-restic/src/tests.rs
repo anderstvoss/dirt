@@ -588,7 +588,8 @@ fn opaque_staging_materialization_and_offline_recovery() {
     )
     .unwrap();
     let meta = store.join("meta");
-    write_offline_fixture(&meta, record, &manifest);
+    write_record(&meta, &record, &encode_record(&record).unwrap()).unwrap();
+    fs::write(meta.join("manifest"), encode_manifest(&manifest).unwrap()).unwrap();
     let rust_output = lab.0.join("rust");
     let applications =
         materialize::from_manifest(&manifest, |_| Some(blob.clone()), &rust_output).unwrap();
@@ -626,24 +627,6 @@ fn opaque_staging_materialization_and_offline_recovery() {
             .unwrap()
             .is_match()
     );
-}
-
-fn write_offline_fixture(meta: &Path, record: CaptureRecord, manifest: &Manifest) {
-    use dirt_core::{
-        encoding::{decode_provenance, encode_provenance},
-        state::provenance_digest,
-    };
-    let provenance =
-        decode_provenance(include_str!("../../../docs/spec/vectors/provenance.txt")).unwrap();
-    let record =
-        record.with_provenance(provenance_digest(&provenance, HashAlgorithm::Sha256).unwrap());
-    write_record(meta, &record, &encode_record(&record).unwrap()).unwrap();
-    fs::write(meta.join("manifest"), encode_manifest(manifest).unwrap()).unwrap();
-    fs::write(
-        meta.join("provenance"),
-        encode_provenance(&provenance).unwrap(),
-    )
-    .unwrap();
 }
 
 fn scan_fixture(source: &Path, parent: &Path) -> dirt_capture::Scanned {

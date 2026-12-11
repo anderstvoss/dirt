@@ -40,8 +40,8 @@ ctime to multiple writes in one filesystem clock tick. Watches are installed
 on included directories and multiply linked entries. If the kernel returns
 `ENOSPC`, `EMFILE` or `ENOMEM` while initializing or registering watches,
 the provider records the typed limit, releases the watches and continues
-with metadata checks. Event queue overflow makes an attempt unstable. Inotify can miss writes through existing mappings and
-changes made remotely. The checks also have an interval before each watch
+with metadata checks. Event queue overflow makes an attempt unstable.
+Inotify can miss writes through existing mappings and changes made remotely. The checks also have an interval before each watch
 is installed. A readable open file can be captured. Unsaved process memory,
 an atomic cross-file generation and exact sparse extent layout are outside
 the guarantee.
@@ -71,7 +71,7 @@ backends consume it. The Restic adapter expects the spool and the validated
 manifest, and verifies the staged blobs before backup and again after
 readback.
 
-Use `Scanned::record` to attach the full-state, observations and provenance digests to
+Use `Scanned::record` to attach the full-state and observations digests to
 the original capture start. Call `validate_capture` and
 `dirt_store::Store::put_capture` before publishing to Restic when using the
 local metadata store. The store holds the canonical metadata objects.
@@ -79,7 +79,4 @@ Restic holds and verifies the payloads. Restore into an explicit destination.
 
 The in-memory capture report holds the provider, consistency, overall and
 attempt intervals, exclusions, limits, staging estimates, detected changes
-and failures. The scanner also builds a separate [v1 provenance object](../../docs/spec/ENCODING.md#capture-provenance)
-with the accepted attempt's timing, total attempt count, relative exclusions
-and declared limits. The record links it by digest. The local store and the
-Restic complete snapshot both carry the object.
+and failures.

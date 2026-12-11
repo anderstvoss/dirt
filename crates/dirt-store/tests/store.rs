@@ -194,7 +194,7 @@ fn complete_captures_round_trip_with_and_without_observations() {
     for (value, observations) in [(1, None), (2, Some(observations(0)))] {
         let record = capture_record(value, &manifest, observations.as_ref());
         store
-            .put_capture(&record, &manifest, observations.as_ref(), None)
+            .put_capture(&record, &manifest, observations.as_ref())
             .unwrap();
         assert_eq!(
             store.get_capture(record.id()).unwrap(),
@@ -202,7 +202,6 @@ fn complete_captures_round_trip_with_and_without_observations() {
                 record,
                 manifest: manifest.clone(),
                 observations,
-                provenance: None,
             }
         );
     }
@@ -215,9 +214,7 @@ fn complete_write_rejects_inconsistent_objects_before_creating_any_files() {
     let manifest = capture_manifest();
     let observations = observations(0);
     let record = capture_record(1, &manifest, Some(&observations));
-    let error = store
-        .put_capture(&record, &manifest, None, None)
-        .unwrap_err();
+    let error = store.put_capture(&record, &manifest, None).unwrap_err();
     assert!(matches!(
         error,
         StoreError::InconsistentCapture { id, source: CaptureError::MissingObservations }
@@ -281,7 +278,7 @@ fn complete_write_retries_after_interruption_before_record_publication() {
     let digest_directory = fixture.0.join("record-digests");
     fs::write(&digest_directory, b"block publication").unwrap();
     assert!(matches!(
-        store.put_capture(&record, &manifest, Some(&observations), None),
+        store.put_capture(&record, &manifest, Some(&observations)),
         Err(StoreError::UnexpectedFileType(path)) if path == digest_directory
     ));
     assert_eq!(store.get_manifest(record.state()).unwrap(), manifest);
@@ -310,7 +307,7 @@ fn complete_write_retries_after_interruption_before_record_publication() {
     );
 
     store
-        .put_capture(&record, &manifest, Some(&observations), None)
+        .put_capture(&record, &manifest, Some(&observations))
         .unwrap();
     assert_eq!(store.get_capture(record.id()).unwrap().record, record);
 }
@@ -323,7 +320,7 @@ fn catalog_rebuild_keeps_complete_capture_history_without_the_objects() {
     let observations = observations(0);
     let record = capture_record(1, &manifest, Some(&observations));
     store
-        .put_capture(&record, &manifest, Some(&observations), None)
+        .put_capture(&record, &manifest, Some(&observations))
         .unwrap();
     fs::remove_dir_all(fixture.0.join("manifests")).unwrap();
     fs::remove_dir_all(fixture.0.join("observations")).unwrap();
@@ -1012,40 +1009,4 @@ fn identical_record_writers_all_succeed_and_leave_one_verified_pair() {
     for dir in ["record-digests", "records"] {
         assert_eq!(fs::read_dir(fixture.0.join(dir)).unwrap().count(), 1);
     }
-}
-
-#[test]
-fn complete_read_reports_missing_and_corrupt_provenance() {
-    use dirt_core::{
-        encoding::{decode_provenance, encode_provenance},
-        state::provenance_digest,
-    };
-
-    let fixture = Fixture::new();
-    let store = fixture.store();
-    let manifest = capture_manifest();
-    let mut provenance =
-        decode_provenance(include_str!("../../../docs/spec/vectors/provenance.txt")).unwrap();
-    let digest = provenance_digest(&provenance, ALGORITHM).unwrap();
-    assert_eq!(store.put_provenance(&provenance).unwrap(), digest);
-    assert_eq!(store.get_provenance(&digest).unwrap(), provenance);
-    let record = capture_record(10, &manifest, None).with_provenance(digest.clone());
-    store
-        .put_capture(&record, &manifest, None, Some(&provenance))
-        .unwrap();
-    assert_eq!(
-        store.get_capture(record.id()).unwrap().provenance,
-        Some(provenance.clone())
-    );
-    let (algorithm, hex) = digest_parts(&digest.0).unwrap();
-    let path = fixture.0.join("provenance").join(algorithm).join(hex);
-    provenance.finished.nanoseconds = 0;
-    fs::write(&path, encode_provenance(&provenance).unwrap()).unwrap();
-    assert!(
-        matches!(store.get_capture(record.id()), Err(StoreError::ProvenanceDigestMismatch { expected, .. }) if expected == digest)
-    );
-    fs::remove_file(path).unwrap();
-    assert!(
-        matches!(store.get_capture(record.id()), Err(StoreError::MissingCaptureProvenance { id, .. }) if id == record.id())
-    );
 }

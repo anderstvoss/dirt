@@ -11,7 +11,6 @@ The complete snapshot has these roots.
   /meta/record.digest The SHA-256 of the domain-prefixed record.
   /meta/manifest      The canonical filesystem manifest.
   /meta/observations  Optional capture observations.
-  /meta/provenance    Optional capture provenance.
   /meta/README        This note and recovery script.
 
 Files have mode 0400, directories 0500, both have epoch mtime and atime
@@ -85,21 +84,18 @@ def verify_objects(tree):
     check(sidecar.endswith(b"\n") and object_digest(b"record", record) == digest(sidecar[:-1]),
           "record digest mismatch")
     lines = record.splitlines()
-    check(6 <= len(lines) <= 8 and lines[0] == b"dirt-record 1"
+    check(len(lines) in (6, 7) and lines[0] == b"dirt-record 1"
           and lines[5].startswith(b"state "), "invalid record")
     manifest = (meta / "manifest").read_bytes()
     check(object_digest(b"full-state", manifest) == digest(lines[5][6:]),
           "manifest digest mismatch")
-    references = lines[6:]
-    for name in (b"observations", b"provenance"):
-        optional = meta / name.decode("ascii")
-        if references and references[0].startswith(name + b" "):
-            expected = digest(references.pop(0)[len(name) + 1:])
-            check(object_digest(name, optional.read_bytes()) == expected,
-                  f"{optional.name} digest mismatch")
-        else:
-            check(not optional.exists(), f"unexpected {optional.name}")
-    check(not references, "invalid optional record references")
+    if len(lines) == 7:
+        check(lines[6].startswith(b"observations "), "invalid observations reference")
+        observed = (meta / "observations").read_bytes()
+        check(object_digest(b"observations", observed) == digest(lines[6][13:]),
+              "observations digest mismatch")
+    else:
+        check(not (meta / "observations").exists(), "unexpected observations")
     return manifest
 
 

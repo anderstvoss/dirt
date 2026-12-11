@@ -8,7 +8,6 @@ use dirt_capture::PayloadSpool;
 use dirt_core::{
     digest::ContentDigest,
     encoding::digest_parts,
-    graph::CaptureRecord,
     manifest::{EntryKind, Manifest, Timestamp},
 };
 
@@ -55,15 +54,12 @@ pub(crate) fn blob_path(data: &Path, hex: &str) -> Option<PathBuf> {
     Some(data.join(hex.get(..2)?).join(hex))
 }
 
-pub(crate) fn expected_meta(record: &CaptureRecord, complete: bool) -> BTreeSet<String> {
+pub(crate) fn expected_meta(observations: bool, complete: bool) -> BTreeSet<String> {
     let mut names: BTreeSet<_> = ["record", "record.digest"].map(str::to_owned).into();
     if complete {
         names.extend(["README", "manifest"].map(str::to_owned));
-        if record.observations().is_some() {
+        if observations {
             names.insert("observations".to_owned());
-        }
-        if record.provenance().is_some() {
-            names.insert("provenance".to_owned());
         }
     }
     names

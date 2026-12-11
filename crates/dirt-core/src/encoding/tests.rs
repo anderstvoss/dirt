@@ -39,8 +39,6 @@ fn all_indexed_vectors_match() {
                     &decode_observations(&file).unwrap_or_else(|error| panic!("{name}: {error}")),
                 )
                 .unwrap()
-            } else if file.starts_with("dirt-provenance ") {
-                encode_provenance(&decode_provenance(&file).unwrap()).unwrap()
             } else {
                 encode_record(
                     &decode_record(&file).unwrap_or_else(|error| panic!("{name}: {error}")),

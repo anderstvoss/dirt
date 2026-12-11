@@ -16,9 +16,6 @@ pub const RECORD_V1_PREFIX: &[u8] = b"dirt/record/v1\n";
 /// Domain prefix and LF separator for canonical v1 capture observations.
 pub const OBSERVATIONS_V1_PREFIX: &[u8] = b"dirt/observations/v1\n";
 
-/// Domain prefix and LF separator for canonical v1 capture provenance.
-pub const PROVENANCE_V1_PREFIX: &[u8] = b"dirt/provenance/v1\n";
-
 /// An algorithm-tagged digest with a caller-selected schema version.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct DigestValue {
@@ -73,8 +70,6 @@ digest_type!(
     ObservationsDigest,
     "Digest of canonical capture observations."
 );
-
-digest_type!(ProvenanceDigest, "Digest of canonical capture provenance.");
 
 #[cfg(test)]
 mod tests {

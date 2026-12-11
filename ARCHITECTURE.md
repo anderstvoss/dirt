@@ -26,7 +26,7 @@ Backend compatibility planning encodes/decodes the abstract state losslessly wit
 
 The Linux Restic adapter implements the level-2 paired layout approved in
 #51. Complete snapshots use digest-sharded opaque blobs under `/data` and
-the authoritative manifest, capture record and optional observations and provenance under
+the authoritative manifest, capture record and optional observations under
 `/meta`. A verified record snapshot marks publication. Both use independent
 native host tokens and mirror the record's capture time. Reads cross-check
 the native representation against the logical objects, and a caller-owned
@@ -45,9 +45,7 @@ directory membership, mount IDs and local change events. A retry uses a
 fresh view and private spool under the original capture ID and time. The
 scanner hashes and spools from one read. Restic verifies that spool against
 the manifest and publishes from it. The in-memory report provides the
-acquisition interval, attempts, exclusions, limits and errors. The record
-references a separate canonical provenance object carrying the successful
-attempt interval and acquisition limits.
+acquisition interval, attempts, exclusions, limits and errors.
 
 A capture record stores the UTC time at which source acquisition starts.
 The manifest describes the acquired state at or after that time.

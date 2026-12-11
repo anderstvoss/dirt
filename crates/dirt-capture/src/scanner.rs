@@ -1,7 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt, io,
-    num::NonZeroU16,
     path::Path,
 };
 
@@ -16,12 +15,11 @@ use dirt_core::{
     },
     naming::{NameProblem, NamingRules, check_names},
     observations::{ObservationTable, Observations},
-    provenance::{NotificationLimit, Provenance},
-    state::{full_state_digest, observations_digest, provenance_digest},
+    state::{full_state_digest, observations_digest},
 };
 use dirt_platform::{
     CaptureStart, Clock, Limit, NameResolver, PlatformError, RandomSource, owner_names,
-    source::{Kind, Stage, Stamp},
+    source::{Kind, NotificationLimit, Stage, Stamp},
 };
 
 use crate::{
@@ -105,7 +103,16 @@ pub enum FailureKind {
     ProviderContract(&'static str),
 }
 
-pub use dirt_core::provenance::ProvenanceLimit as DeclaredLimit;
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum DeclaredLimit {
+    Platform(Limit),
+    UnsavedApplicationState,
+    SparseExtentLayout,
+    LiveDetectionGaps,
+    BirthTimesUnavailable,
+    OwnerNamesUnavailable,
+    ChangeNotificationUnavailable(NotificationLimit),
+}
 
 #[derive(Debug)]
 pub struct Attempt {
@@ -215,7 +222,6 @@ pub struct Scanned {
     pub start: CaptureStart,
     pub manifest: Manifest,
     pub observations: Observations,
-    pub provenance: Provenance,
     pub spool: PayloadSpool,
     pub report: CaptureReport,
 }
@@ -250,14 +256,9 @@ impl Scanned {
         let state = full_state_digest(&self.manifest, algo).map_err(RecordError::Encode)?;
         let observations =
             observations_digest(&self.observations, algo).map_err(RecordError::Encode)?;
-        let provenance = provenance_digest(&self.provenance, algo).map_err(RecordError::Encode)?;
         self.start
             .into_record(dataset, parents, state)
-            .map(|record| {
-                record
-                    .with_observations(observations)
-                    .with_provenance(provenance)
-            })
+            .map(|record| record.with_observations(observations))
             .map_err(RecordError::Catalog)
     }
 }
@@ -292,10 +293,8 @@ pub fn scan(
     if report.provider.consistency == crate::Consistency::LiveMutationDetected {
         report.limits.insert(DeclaredLimit::LiveDetectionGaps);
     }
-    let baseline_limits = report.limits.clone();
     let mut all_changed = BTreeSet::new();
     let mut retries_left = options.retries;
-    let mut attempt_count = NonZeroU16::MIN;
     loop {
         let mut attempt = Attempt {
             started: if report.attempts.is_empty() {
@@ -309,7 +308,6 @@ pub fn scan(
             estimated_staging_bytes: None,
             notification_limit: None,
         };
-        report.limits.clone_from(&baseline_limits);
         let result = scan_attempt(
             provider,
             source,
@@ -322,13 +320,9 @@ pub fn scan(
         report.finished = attempt.finished;
         all_changed.extend(attempt.changed.iter().cloned());
         let changed = !attempt.changed.is_empty();
-        let (started, finished) = (attempt.started, attempt.finished);
         report.attempts.push(attempt);
         match result {
-            _ if changed && retries_left > 0 => {
-                retries_left -= 1;
-                attempt_count = attempt_count.saturating_add(1);
-            }
+            _ if changed && retries_left > 0 => retries_left -= 1,
             _ if changed => {
                 return Err(ScanError::Failed {
                     reason: FailedCapture::Mutated { paths: all_changed },
@@ -361,34 +355,15 @@ pub fn scan(
                     groups,
                     birth_times,
                 };
-                let provenance = build_provenance(&report, attempt_count, started, finished);
                 return Ok(Scanned {
                     start,
                     manifest,
                     observations,
-                    provenance,
                     spool,
                     report,
                 });
             }
         }
-    }
-}
-
-fn build_provenance(
-    report: &CaptureReport,
-    attempts: NonZeroU16,
-    started: Timestamp,
-    finished: Timestamp,
-) -> Provenance {
-    Provenance {
-        provider: report.provider.provider,
-        consistency: report.provider.consistency,
-        attempts,
-        started,
-        finished,
-        exclusions: report.exclusions.0.clone(),
-        limits: report.limits.clone(),
     }
 }
 
@@ -450,7 +425,7 @@ fn scan_attempt(
     let mut births = Births::new();
     let trusted = view.trusted_xattrs_visible();
     if !trusted {
-        limits.insert(DeclaredLimit::TrustedXattrsMayBeHidden);
+        limits.insert(DeclaredLimit::Platform(Limit::TrustedXattrsMayBeHidden));
     }
     let read = walker.run(false, |path, node, stamp, attempt| {
         if let Some(prior) = before.get(path) {
@@ -718,16 +693,7 @@ fn collect(
                 .limits
                 .iter()
                 .any(|limit| matches!(limit, Limit::XattrsUnsupported { .. }));
-            limits.extend(read.limits.into_iter().filter_map(|limit| {
-                match limit {
-                    Limit::XattrsUnsupported { .. } => EntryPath::new(path.to_vec())
-                        .ok()
-                        .map(DeclaredLimit::XattrsUnsupported),
-                    Limit::TrustedXattrsMayBeHidden => {
-                        Some(DeclaredLimit::TrustedXattrsMayBeHidden)
-                    }
-                }
-            }));
+            limits.extend(read.limits.into_iter().map(DeclaredLimit::Platform));
             Some((!unsupported).then_some(read.attributes))
         }
         Err(errors) => {

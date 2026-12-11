@@ -26,12 +26,28 @@ pub use scanner::*;
 #[cfg(target_os = "linux")]
 pub use spool::PayloadSpool;
 
-use dirt_core::provenance::NotificationLimit;
-pub use dirt_core::provenance::{Consistency, ProviderKind};
+use dirt_platform::source::NotificationLimit;
+
+/// A provider's guarantee for the tree it acquires.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Consistency {
+    LiveMutationDetected,
+    FilesystemSnapshot,
+}
+
+impl Consistency {
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LiveMutationDetected => "live, mutation-detected, not atomic",
+            Self::FilesystemSnapshot => "filesystem snapshot",
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Capabilities {
-    pub provider: ProviderKind,
+    pub provider: &'static str,
     pub consistency: Consistency,
     pub birth_time: bool,
 }

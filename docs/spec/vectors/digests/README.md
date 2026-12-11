@@ -3,7 +3,7 @@
 Each accepted canonical encoding vector in the parent directory has a file
 with the same name here. Each line is `KIND ALGORITHM:HEX` and ends in LF.
 Manifest files list `content-tree` followed by `full-state`. Capture record
-files list `record`. Observations and provenance use their respective object names. The vectors use
+files list `record`. Observations files list `observations`. The vectors use
 the v1 schema and lowercase hex.
 
 The following independent checks use `sha256sum` over each ASCII prefix,
@@ -33,9 +33,6 @@ check_digest record record-without-observations.txt record-without-observations.
 check_digest record record-with-observations.txt record-with-observations.txt
 check_digest observations observations.txt observations.txt
 check_digest observations observations-availability.txt observations-availability.txt
-check_digest provenance provenance.txt provenance.txt
-check_digest record record-with-provenance.txt record-with-provenance.txt
-check_digest record record-provenance-only.txt record-provenance-only.txt
 ```
 
 Both content-tree checks use the specification's metadata-free projection

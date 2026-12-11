@@ -25,15 +25,13 @@ use dirt_core::{
     capture::{CaptureError, validate_capture},
     encoding::{
         DecodeError, EncodeError, decode_digest, decode_manifest, decode_observations,
-        decode_provenance, decode_record, digest_parts, encode_manifest, encode_observations,
-        encode_provenance, encode_record,
+        decode_record, digest_parts, encode_manifest, encode_observations, encode_record,
     },
     graph::{CaptureRecord, Catalog, CatalogError},
     hash::HashAlgorithm,
     identity::{CaptureId, DatasetId},
     manifest::Manifest,
     observations::Observations,
-    provenance::Provenance,
     state::record_digest,
 };
 
@@ -54,7 +52,6 @@ const RECORD: &str = "/meta/record";
 const RECORD_DIGEST: &str = "/meta/record.digest";
 const MANIFEST: &str = "/meta/manifest";
 const OBSERVATIONS: &str = "/meta/observations";
-const PROVENANCE: &str = "/meta/provenance";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SnapshotId(String);
@@ -405,9 +402,8 @@ impl Repository {
         record: &CaptureRecord,
         manifest: &Manifest,
         observations: Option<&Observations>,
-        provenance: Option<&Provenance>,
     ) -> ResultOf<Locators> {
-        self.operation(|| self.publish(spool, record, manifest, observations, provenance))
+        self.operation(|| self.publish(spool, record, manifest, observations))
     }
 
     fn publish(
@@ -416,9 +412,8 @@ impl Repository {
         record: &CaptureRecord,
         manifest: &Manifest,
         observations: Option<&Observations>,
-        provenance: Option<&Provenance>,
     ) -> Result<Locators, Error> {
-        validate_capture(record, manifest, observations, provenance)?;
+        validate_capture(record, manifest, observations)?;
         for path in [&self.cli.scratch, &self.cli.workdir, &self.cli.program] {
             for target in ["/data", "/meta"] {
                 namespace::check_path(Path::new(target), path, ShadowedPath::WorkingDirectory)?;
@@ -457,9 +452,6 @@ impl Repository {
                 meta.join("observations"),
                 encode_observations(observations)?,
             )?;
-        }
-        if let Some(provenance) = provenance {
-            fs::write(meta.join("provenance"), encode_provenance(provenance)?)?;
         }
         layout::neutralize(&data)?;
         layout::neutralize(&meta)?;
@@ -564,7 +556,7 @@ impl Repository {
             &tags(record.id(), record.dataset(), role),
             native_write,
         )?;
-        let names = layout::expected_meta(record, role == "complete");
+        let names = layout::expected_meta(record.observations().is_some(), role == "complete");
         layout::verify_tree(&self.cli, id, &tree, blobs, &names)
     }
 
@@ -618,18 +610,7 @@ impl Repository {
             .observations()
             .map(|_| self.cli.dump(id, OBSERVATIONS))
             .transpose()?;
-        let provenance = copy
-            .record
-            .provenance()
-            .map(|_| self.cli.dump(id, PROVENANCE))
-            .transpose()?;
-        validate_objects(
-            id,
-            &copy.record,
-            &manifest,
-            observations.as_deref(),
-            provenance.as_deref(),
-        )?;
+        validate_objects(id, &copy.record, &manifest, observations.as_deref())?;
         self.check_native(
             id,
             &copy.record,
@@ -662,18 +643,7 @@ impl Repository {
             .observations()
             .map(|_| fs::read(meta.join("observations")))
             .transpose()?;
-        let provenance = record
-            .record
-            .provenance()
-            .map(|_| fs::read(meta.join("provenance")))
-            .transpose()?;
-        validate_objects(
-            id,
-            &record.record,
-            &read,
-            observations.as_deref(),
-            provenance.as_deref(),
-        )?;
+        validate_objects(id, &record.record, &read, observations.as_deref())?;
         if read != *manifest {
             return Err(allowlist::bad(
                 id,
@@ -946,24 +916,18 @@ fn validate_objects(
     record: &CaptureRecord,
     manifest: &Manifest,
     observations: Option<&[u8]>,
-    provenance: Option<&[u8]>,
 ) -> Result<(), Error> {
     let observations = observations
         .map(|bytes| decode_observations(text(bytes)?).map_err(Error::from))
         .transpose()?;
-    let provenance = provenance
-        .map(|bytes| decode_provenance(text(bytes)?).map_err(Error::from))
-        .transpose()?;
-    validate_capture(record, manifest, observations.as_ref(), provenance.as_ref()).map_err(
-        |error| {
-            allowlist::bad(
-                id,
-                "capture objects",
-                "object digests and references matching the record",
-                &format!("{error:?}"),
-            )
-        },
-    )
+    validate_capture(record, manifest, observations.as_ref()).map_err(|error| {
+        allowlist::bad(
+            id,
+            "capture objects",
+            "digests and observations matching the record",
+            &format!("{error:?}"),
+        )
+    })
 }
 
 fn tags(id: CaptureId, dataset: DatasetId, role: &str) -> String {

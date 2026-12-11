@@ -4,13 +4,10 @@ use std::{
     path::Path,
 };
 
-use dirt_core::{
-    manifest::Timestamp,
-    provenance::{NotificationLimit, ProviderKind},
-};
+use dirt_core::manifest::Timestamp;
 use dirt_platform::{
     PlatformError, XattrRead,
-    source::{LinuxRoot, Node, Stage, Stamp},
+    source::{LinuxRoot, Node, NotificationLimit, Stage, Stamp},
 };
 
 use crate::{AcquiredView, Capabilities, Consistency, Provider, RelativePath, SourceEntry};
@@ -22,7 +19,7 @@ impl Provider for LinuxLive {
 
     fn capabilities(&self) -> Capabilities {
         Capabilities {
-            provider: ProviderKind::LinuxLive,
+            provider: "Linux live read",
             consistency: Consistency::LiveMutationDetected,
             birth_time: true,
         }
