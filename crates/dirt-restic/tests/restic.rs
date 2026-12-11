@@ -1311,9 +1311,14 @@ fn deduplication_and_default_shared_store_retention() {
 }
 
 fn random_credential_text() -> String {
-    use std::fmt::Write as _;
-    let mut bytes = [0; 32];
-    dirt_platform::random_bytes(&mut bytes).unwrap();
+    use std::{fmt::Write as _, io::Read as _};
+    let mut bytes = Vec::with_capacity(32);
+    fs::File::open("/dev/urandom")
+        .unwrap()
+        .take(32)
+        .read_to_end(&mut bytes)
+        .unwrap();
+    assert_eq!(bytes.len(), 32);
     let mut text = String::new();
     for byte in bytes {
         write!(text, "{byte:02x}").unwrap();
@@ -1327,7 +1332,14 @@ fn initializes_and_enrolls_neutral_installation_keys() {
     let lab = Lab::new();
     let local = lab.root.join("new-repository");
     let bootstrap = lab.root.join("password");
-    let next = lab.root.join(random_credential_text());
+    let temporary_file = successful(
+        Command::new("mktemp")
+            .arg("--")
+            .arg(lab.root.join("installation-XXXXXXXX")),
+    );
+    let next = PathBuf::from(OsStr::from_bytes(
+        temporary_file.stdout.strip_suffix(b"\n").unwrap(),
+    ));
     fs::write(&next, random_credential_text()).unwrap();
     let adapter = |password: &Path, location: &Path| {
         Repository::new(
