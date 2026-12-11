@@ -37,8 +37,10 @@ xattrs and potentially hidden `trusted.*` attributes are reported as limits.
 
 Local inotify events supplement stamps because Linux can assign the same
 ctime to multiple writes in one filesystem clock tick. Watches are installed
-on included directories and multiply linked entries. Event loss makes an
-attempt unstable. Inotify can miss writes through existing mappings and
+on included directories and multiply linked entries. If the kernel returns
+`ENOSPC`, `EMFILE` or `ENOMEM` while initializing or registering watches,
+the provider records the typed limit, releases the watches and continues
+with metadata checks. Event queue overflow makes an attempt unstable. Inotify can miss writes through existing mappings and
 changes made remotely. The checks also have an interval before each watch
 is installed. A readable open file can be captured. Unsaved process memory,
 an atomic cross-file generation and exact sparse extent layout are outside
@@ -53,11 +55,12 @@ sections.
 
 Choose a private staging parent outside the source. Each attempt owns a
 private directory that it removes on failure or when its spool is dropped.
-Before reading payloads the scanner compares available space with the sum
-of logical sizes once per distinct inode. Identical bytes from different
-inodes are discovered during hashing, so this upper bound can reject a
-spool whose final deduplicated size would have fit. Sparse allocation,
-filesystem overhead and concurrent space use can affect actual space use.
+The scanner reports a logical size estimate once per inode. Before
+spooling a new file, it checks that its logical size plus 64 KiB fit on the
+staging filesystem. If space is low and a blob of that size was already
+spooled, the scanner hashes the source without writing it. A matching
+digest reuses the blob. A new digest requires additional space. Sparse
+allocation, filesystem overhead and concurrent writes affect actual usage.
 Backend staging and readback have separate space requirements.
 
 Nonempty files are hashed and written in the same bounded-buffer read.
@@ -68,19 +71,15 @@ backends consume it. The Restic adapter expects the spool and the validated
 manifest, and verifies the staged blobs before backup and again after
 readback.
 
-Use `Scanned::record` to attach the full-state and observations digests to
+Use `Scanned::record` to attach the full-state, observations and provenance digests to
 the original capture start. Call `validate_capture` and
 `dirt_store::Store::put_capture` before publishing to Restic when using the
 local metadata store. The store holds the canonical metadata objects.
 Restic holds and verifies the payloads. Restore into an explicit destination.
 
 The in-memory capture report holds the provider, consistency, overall and
-attempt intervals, exclusions, limits, detected changes and failures.
-For durable provenance, prefer a separate versioned per-capture object
-referenced by digest from the record. This would keep acquisition policy
-out of filesystem state and observations, bind the report to its capture,
-and let it travel with a replica once the owner approves disclosure of
-paths and limits. Putting provenance in observations would mix acquisition
-evidence with filesystem observations. Local-only reports would keep more
-operational details private but would be lost if the capturing installation
-disappears. The v1 grammar is unchanged pending that decision.
+attempt intervals, exclusions, limits, staging estimates, detected changes
+and failures. The scanner also builds a separate [v1 provenance object](../../docs/spec/ENCODING.md#capture-provenance)
+with the accepted attempt's timing, total attempt count, relative exclusions
+and declared limits. The record links it by digest. The local store and the
+Restic complete snapshot both carry the object.

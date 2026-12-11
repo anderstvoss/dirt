@@ -11,13 +11,13 @@ A complete snapshot holds `/data` and `/meta`. File payloads live under
 `/data/<first two hex digits>/<lowercase SHA-256>`, once per distinct
 nonempty payload. Directories, empty files, symlinks, hardlink groups and all
 captured filesystem metadata are represented by the manifest. `/meta` holds
-the record, its digest sidecar, the manifest, optional observations, and a
+the record, its digest sidecar, the manifest, optional observations and provenance, and a
 README with a Python 3 standard-library recovery script. A publication
 marker has the same two roots, with empty `/data` and the record and digest in
 `/meta`. Level-1 snapshots return a typed unsupported-layout error.
 
 Publish takes the [capture scanner's private spool](../dirt-capture/README.md)
-and the corresponding manifest, record and optional observations. The
+and the corresponding manifest, record and optional observations and provenance. The
 adapter stages blobs by reflink or extent copy and verifies their digests.
 It reads back and verifies the complete snapshot before
 writing a pending record. Successful pending readback precedes the tag
@@ -34,6 +34,9 @@ unverified required fields, or other metadata differences prevent
 installation. Source xattrs are never written into native Restic nodes.
 The manifest also determines which xattrs are required. Observations remain
 a separate object and may contain observed account names and birth times.
+A record with a provenance reference requires `/meta/provenance` in the
+complete snapshot. The allowlist and readback check the object, and the
+recovery script checks its digest before using the manifest for restore.
 
 Restic restore requests `--sparse`, which can turn long zero runs into
 holes. The Linux materializer keeps the resulting extents on its copy

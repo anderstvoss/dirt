@@ -105,6 +105,19 @@ impl<V: AcquiredView> Walk<'_, V> {
         inventory
     }
 
+    pub fn finish(&mut self, before: &Inventory, read: &Inventory) {
+        compare(before, read, &mut self.attempt.changed);
+        let after = self.run(false, |_, _, _, _| {});
+        compare(read, &after, &mut self.attempt.changed);
+        if let Some(events) = self.attempt.platform(&[], self.view.changes()) {
+            self.attempt.changed.extend(
+                events
+                    .into_iter()
+                    .filter(|path| !self.excluded.prunes(path)),
+            );
+        }
+    }
+
     fn names(&mut self, node: &V::Node, path: &RelativePath) -> Option<Vec<Vec<u8>>> {
         let mut child_path = path.clone();
         let mut names = self.attempt.platform(path, node.names())?;
@@ -168,7 +181,7 @@ fn compare_names(
     }
 }
 
-pub(super) fn compare(first: &Inventory, second: &Inventory, changes: &mut BTreeSet<RelativePath>) {
+fn compare(first: &Inventory, second: &Inventory, changes: &mut BTreeSet<RelativePath>) {
     for (path, value) in first {
         if second.get(path) != Some(value) {
             changes.insert(path.clone());

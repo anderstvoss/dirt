@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, fmt::Write as _, fs, path::Path};
 
 use crate::{
-    encoding::{decode_manifest, decode_observations, decode_record},
+    encoding::{decode_manifest, decode_observations, decode_provenance, decode_record},
     manifest::{
         Entry, EntryKind, EntryPath, HardlinkGroup, ManifestBuilder, ModificationTime, Timestamp,
     },
@@ -48,6 +48,13 @@ fn every_accepted_vector_matches_its_expected_digests() {
                 &mut actual,
                 "observations",
                 &observations_digest(&observations, ALGORITHM).unwrap().0,
+            );
+        } else if text.starts_with("dirt-provenance ") {
+            let provenance = decode_provenance(&text).unwrap();
+            write_vector_line(
+                &mut actual,
+                "provenance",
+                &provenance_digest(&provenance, ALGORITHM).unwrap().0,
             );
         } else {
             let record = decode_record(&text).unwrap();

@@ -1,4 +1,4 @@
-//! Local storage for canonical v1 records, manifests and observations.
+//! Local storage for canonical v1 records, manifests, observations and provenance.
 //!
 //! The provisional layout under a caller-provided root is:
 //!
@@ -8,11 +8,12 @@
 //!   record-digests/<capture-uuid>
 //!   manifests/<algorithm>/<hex>
 //!   observations/<algorithm>/<hex>
+//!   provenance/<algorithm>/<hex>
 //! ```
 //!
 //! Capture UUIDs and digest hex use the lowercase forms from the encoding.
 //! A record refers to a manifest by its full-state digest and may reference
-//! observations by their own digest. Catalog rebuild requires only the records
+//! observations and provenance by their own digests. Catalog rebuild requires only the records
 //! and their digest sidecars.
 //! Use [`Store::put_capture`] to validate and publish a complete set of these
 //! objects. File payload storage is outside this API. A write interrupted
@@ -44,17 +45,19 @@ use std::{
 
 use dirt_core::{
     capture::{CaptureError, validate_capture},
-    digest::{DigestValue, FullStateDigest, ObservationsDigest, RecordDigest},
+    digest::{DigestValue, FullStateDigest, ObservationsDigest, ProvenanceDigest, RecordDigest},
     encoding::{
         DecodeError, EncodeError, decode_digest, decode_manifest, decode_observations,
-        decode_record, digest_parts, encode_manifest, encode_observations, encode_record,
+        decode_provenance, decode_record, digest_parts, encode_manifest, encode_observations,
+        encode_provenance, encode_record,
     },
     graph::{CaptureRecord, Catalog, CatalogError},
     hash::HashAlgorithm,
     identity::{CaptureId, DatasetId},
     manifest::Manifest,
     observations::Observations,
-    state::{full_state_digest, observations_digest, record_digest},
+    provenance::Provenance,
+    state::{full_state_digest, observations_digest, provenance_digest, record_digest},
 };
 
 /// An error reading or writing the local store.
@@ -90,6 +93,14 @@ pub enum StoreError {
     ObservationsDigestMismatch {
         expected: ObservationsDigest,
         actual: ObservationsDigest,
+    },
+    ProvenanceDigestMismatch {
+        expected: ProvenanceDigest,
+        actual: ProvenanceDigest,
+    },
+    MissingCaptureProvenance {
+        id: CaptureId,
+        digest: ProvenanceDigest,
     },
     MissingCaptureRecord(CaptureId),
     MissingCaptureManifest {
@@ -148,6 +159,13 @@ impl fmt::Display for StoreError {
                     "observations digest mismatch: expected {expected}, got {actual}"
                 )
             }
+            Self::ProvenanceDigestMismatch { expected, actual } => write!(
+                out,
+                "provenance digest mismatch: expected {expected}, got {actual}"
+            ),
+            Self::MissingCaptureProvenance { id, digest } => {
+                write!(out, "missing provenance {digest} for capture {id}")
+            }
             Self::MissingCaptureRecord(id) => write!(out, "missing record for capture {id}"),
             Self::MissingCaptureManifest { id, digest } => {
                 write!(out, "missing manifest {digest} for capture {id}")
@@ -190,12 +208,13 @@ impl From<EncodeError> for StoreError {
     }
 }
 
-/// The record, manifest and optional observations returned by a complete read.
+/// The record, manifest and optional objects returned by a complete read.
 #[derive(Debug, Eq, PartialEq)]
 pub struct Capture {
     pub record: CaptureRecord,
     pub manifest: Manifest,
     pub observations: Option<Observations>,
+    pub provenance: Option<Provenance>,
 }
 
 /// A local store whose directories are created on the first write.
@@ -272,8 +291,9 @@ impl Store {
         record: &CaptureRecord,
         manifest: &Manifest,
         observations: Option<&Observations>,
+        provenance: Option<&Provenance>,
     ) -> Result<(), StoreError> {
-        validate_capture(record, manifest, observations).map_err(|source| {
+        validate_capture(record, manifest, observations, provenance).map_err(|source| {
             StoreError::InconsistentCapture {
                 id: record.id(),
                 source,
@@ -286,6 +306,9 @@ impl Store {
                 &digest.0,
                 &encode_observations(observations)?,
             )?;
+        }
+        if let (Some(digest), Some(provenance)) = (record.provenance(), provenance) {
+            self.put_addressed("provenance", &digest.0, &encode_provenance(provenance)?)?;
         }
         // Persist the object directories before the record can point to them.
         files::sync_dir(&self.root)?;
@@ -328,12 +351,31 @@ impl Store {
             },
             None => None,
         };
-        validate_capture(&record, &manifest, observations.as_ref())
-            .map_err(|source| StoreError::InconsistentCapture { id, source })?;
+        let provenance = match record.provenance() {
+            Some(digest) => match self.get_provenance(digest) {
+                Ok(value) => Some(value),
+                Err(StoreError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+                    return Err(StoreError::MissingCaptureProvenance {
+                        id,
+                        digest: digest.clone(),
+                    });
+                }
+                Err(error) => return Err(error),
+            },
+            None => None,
+        };
+        validate_capture(
+            &record,
+            &manifest,
+            observations.as_ref(),
+            provenance.as_ref(),
+        )
+        .map_err(|source| StoreError::InconsistentCapture { id, source })?;
         Ok(Capture {
             record,
             manifest,
             observations,
+            provenance,
         })
     }
 
@@ -431,6 +473,32 @@ impl Store {
             });
         }
         Ok(observations)
+    }
+
+    /// Writes canonical provenance and returns its digest.
+    /// # Errors
+    /// Returns an encoding, I/O, file type, name or conflict error.
+    pub fn put_provenance(&self, provenance: &Provenance) -> Result<ProvenanceDigest, StoreError> {
+        let text = encode_provenance(provenance)?;
+        let digest = provenance_digest(provenance, self.algorithm)?;
+        self.put_addressed("provenance", &digest.0, &text)?;
+        Ok(digest)
+    }
+
+    /// Reads canonical provenance and verifies its digest.
+    /// # Errors
+    /// Returns an error for an invalid key, a read or decoding failure, or a digest mismatch.
+    pub fn get_provenance(&self, digest: &ProvenanceDigest) -> Result<Provenance, StoreError> {
+        let path = self.addressed_path("provenance", &digest.0)?;
+        let provenance = read_object(&path, decode_provenance)?;
+        let actual = provenance_digest(&provenance, digest.0.algorithm)?;
+        if &actual != digest {
+            return Err(StoreError::ProvenanceDigestMismatch {
+                expected: digest.clone(),
+                actual,
+            });
+        }
+        Ok(provenance)
     }
 
     fn addressed_path(&self, kind: &str, digest: &DigestValue) -> Result<PathBuf, StoreError> {

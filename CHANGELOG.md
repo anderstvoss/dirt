@@ -1,6 +1,9 @@
 # Changelog
 
 ## Unreleased
+- Keep live scanning available when inotify resources run out and report the fallback to metadata checks.
+- Estimate staging size up front, enforce space per new blob, and reuse duplicates even when staging space is low.
+- Store canonical capture provenance in a separate object linked by digest from the record.
 - Scan Linux trees through pinned descriptors, retry detected mutations under one capture ID, and report exclusions, limits and unreadable fields.
 - Spool SHA-256 payloads during the scanner's read and publish Restic level-2 captures from the verified spool.
 - Require the UTC `captured` timestamp at full available precision in the still-unfrozen v1 capture record. The record digest now covers the acquisition start time.

@@ -9,7 +9,10 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use dirt_core::manifest::{Ownership, Timestamp, UnsupportedKind};
+use dirt_core::{
+    manifest::{Ownership, Timestamp, UnsupportedKind},
+    provenance::NotificationLimit,
+};
 use rustix::{
     fs::{self, AtFlags, Dir, FileType, Mode, OFlags, StatxFlags, inotify},
     io::Errno,
@@ -33,7 +36,9 @@ pub struct LinuxRoot {
     initial: Stamp,
     root: Node,
     trusted_visible: bool,
-    watch: File,
+    watch: RefCell<Option<File>>,
+    watch_limit: std::cell::Cell<Option<NotificationLimit>>,
+    pending_changes: RefCell<Option<Result<BTreeSet<RelativePath>, PlatformError>>>,
     watched: RefCell<BTreeMap<i32, BTreeSet<RelativePath>>>,
 }
 
@@ -41,6 +46,16 @@ impl LinuxRoot {
     /// # Errors
     /// Fails if any component cannot be pinned without following symlinks.
     pub fn open(path: &Path) -> Result<Self, PlatformError> {
+        Self::open_with(path, || {
+            inotify::init(inotify::CreateFlags::CLOEXEC | inotify::CreateFlags::NONBLOCK)
+                .map(File::from)
+        })
+    }
+
+    fn open_with(
+        path: &Path,
+        init: impl FnOnce() -> Result<File, Errno>,
+    ) -> Result<Self, PlatformError> {
         let (parent, name) = if let Some(name) = path.file_name() {
             let parent = path
                 .parent()
@@ -70,17 +85,24 @@ impl LinuxRoot {
                 Errno::NOTDIR,
             ));
         }
+        let (watch, limit) = match init() {
+            Ok(watch) => (Some(watch), None),
+            Err(error) => (
+                None,
+                Some(notification_limit(error).ok_or_else(|| {
+                    filesystem_error("initialize change watch", path, Field::Entry, error)
+                })?),
+            ),
+        };
         Ok(Self {
             parent,
             name: name.to_owned(),
             initial,
             root,
             trusted_visible: trusted_xattrs_visible(),
-            watch: inotify::init(inotify::CreateFlags::CLOEXEC | inotify::CreateFlags::NONBLOCK)
-                .map(File::from)
-                .map_err(|error| {
-                    filesystem_error("initialize change watch", path, Field::Entry, error)
-                })?,
+            watch: RefCell::new(watch),
+            watch_limit: std::cell::Cell::new(limit),
+            pending_changes: RefCell::default(),
             watched: RefCell::default(),
         })
     }
@@ -109,6 +131,17 @@ impl LinuxRoot {
     /// # Errors
     /// Fails if the kernel refuses the watch.
     pub fn watch(&self, node: &Node, stamp: &Stamp) -> Result<(), PlatformError> {
+        self.watch_with(node, stamp, |file, path, mask| {
+            inotify::add_watch(file, path, mask)
+        })
+    }
+
+    fn watch_with(
+        &self,
+        node: &Node,
+        stamp: &Stamp,
+        add: impl FnOnce(&File, PathBuf, inotify::WatchFlags) -> Result<i32, Errno>,
+    ) -> Result<(), PlatformError> {
         use inotify::WatchFlags as Flags;
 
         if stamp.kind != Kind::Directory && stamp.links < 2 {
@@ -122,9 +155,28 @@ impl LinuxRoot {
             | Flags::MOVED_TO
             | Flags::DELETE_SELF
             | Flags::MOVE_SELF;
-        let id = inotify::add_watch(&self.watch, proc_path(&node.fd), mask).map_err(|error| {
-            filesystem_error("register change watch", &node.path, Field::Entry, error)
-        })?;
+        let added = {
+            let watch = self.watch.borrow();
+            let Some(file) = watch.as_ref() else {
+                return Ok(());
+            };
+            add(file, proc_path(&node.fd), mask)
+        };
+        let id = match added {
+            Ok(id) => id,
+            Err(error) => {
+                let limit = notification_limit(error).ok_or_else(|| {
+                    filesystem_error("register change watch", &node.path, Field::Entry, error)
+                })?;
+                let pending = self.changes();
+                // Closing the instance releases all of its watches.
+                self.watch.borrow_mut().take();
+                self.watched.borrow_mut().clear();
+                self.watch_limit.set(Some(limit));
+                *self.pending_changes.borrow_mut() = Some(pending);
+                return Ok(());
+            }
+        };
         let path = node
             .path
             .components()
@@ -145,8 +197,15 @@ impl LinuxRoot {
     /// # Errors
     /// Fails on event loss, a continuously busy queue, or a read error.
     pub fn changes(&self) -> Result<BTreeSet<RelativePath>, PlatformError> {
+        if let Some(pending) = self.pending_changes.borrow_mut().take() {
+            return pending;
+        }
+        let watch = self.watch.borrow();
+        let Some(watch) = watch.as_ref() else {
+            return Ok(BTreeSet::new());
+        };
         let mut bytes = [MaybeUninit::uninit(); 4096];
-        let mut reader = inotify::Reader::new(&self.watch, &mut bytes);
+        let mut reader = inotify::Reader::new(watch, &mut bytes);
         let watched = self.watched.borrow();
         let mut changes = BTreeSet::new();
         for _ in 0..65_536 {
@@ -178,8 +237,22 @@ impl LinuxRoot {
     }
 
     #[must_use]
+    pub fn notification_limit(&self) -> Option<NotificationLimit> {
+        self.watch_limit.get()
+    }
+
+    #[must_use]
     pub fn trusted_visible(&self) -> bool {
         self.trusted_visible
+    }
+}
+
+fn notification_limit(error: Errno) -> Option<NotificationLimit> {
+    match error {
+        Errno::NOSPC => Some(NotificationLimit::NoSpace),
+        Errno::MFILE => Some(NotificationLimit::FileLimit),
+        Errno::NOMEM => Some(NotificationLimit::NoMemory),
+        _ => None,
     }
 }
 
@@ -419,5 +492,54 @@ impl Stage {
 impl Drop for Stage {
     fn drop(&mut self) {
         let _ = std_fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::Lab;
+
+    #[test]
+    fn notification_resource_errors_on_init_leave_the_root_readable() {
+        let lab = Lab::new();
+        for (error, reason) in [
+            (Errno::NOSPC, NotificationLimit::NoSpace),
+            (Errno::MFILE, NotificationLimit::FileLimit),
+            (Errno::NOMEM, NotificationLimit::NoMemory),
+        ] {
+            let root = LinuxRoot::open_with(&lab.0, || Err(error)).unwrap();
+            assert_eq!(root.notification_limit(), Some(reason));
+            assert!(root.root().unwrap().names().unwrap().is_empty());
+            assert!(root.changes().unwrap().is_empty());
+        }
+        assert!(matches!(
+            LinuxRoot::open_with(&lab.0, || Err(Errno::ACCESS)),
+            Err(PlatformError::Filesystem { .. })
+        ));
+    }
+
+    #[test]
+    fn watch_exhaustion_releases_the_instance_and_retains_pending_changes() {
+        let lab = Lab::new();
+        let root = LinuxRoot::open(&lab.0).unwrap();
+        let node = root.root().unwrap();
+        let stamp = node.stamp().unwrap();
+        root.watch(&node, &stamp).unwrap();
+        if root.notification_limit().is_some() {
+            // The environment itself has no available watches.
+            return;
+        }
+        std_fs::write(lab.0.join("fixture"), b"fixture").unwrap();
+        assert!(matches!(
+            root.watch_with(&node, &stamp, |_, _, _| Err(Errno::ACCESS)),
+            Err(PlatformError::Filesystem { .. })
+        ));
+        root.watch_with(&node, &stamp, |_, _, _| Err(Errno::NOSPC))
+            .unwrap();
+        assert_eq!(root.notification_limit(), Some(NotificationLimit::NoSpace));
+        assert!(root.watch.borrow().is_none());
+        assert!(root.watched.borrow().is_empty());
+        assert!(root.changes().unwrap().contains(&vec![b"fixture".to_vec()]));
     }
 }

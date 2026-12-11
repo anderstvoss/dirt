@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt, io,
+    num::NonZeroU16,
     path::Path,
 };
 
@@ -15,7 +16,8 @@ use dirt_core::{
     },
     naming::{NameProblem, NamingRules, check_names},
     observations::{ObservationTable, Observations},
-    state::{full_state_digest, observations_digest},
+    provenance::{NotificationLimit, Provenance},
+    state::{full_state_digest, observations_digest, provenance_digest},
 };
 use dirt_platform::{
     CaptureStart, Clock, Limit, NameResolver, PlatformError, RandomSource, owner_names,
@@ -24,11 +26,11 @@ use dirt_platform::{
 
 use crate::{
     AcquiredView, Capabilities, PayloadSpool, Provider, RelativePath, SourceEntry,
-    spool::hash_and_spool,
+    spool::{PayloadIo, hash_and_spool},
 };
 
 mod walk;
-use walk::{Walk, compare};
+use walk::Walk;
 
 #[derive(Clone, Debug, Default)]
 pub struct Exclusions(BTreeSet<EntryPath>);
@@ -103,15 +105,7 @@ pub enum FailureKind {
     ProviderContract(&'static str),
 }
 
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub enum DeclaredLimit {
-    Platform(Limit),
-    UnsavedApplicationState,
-    SparseExtentLayout,
-    LiveDetectionGaps,
-    BirthTimesUnavailable,
-    OwnerNamesUnavailable,
-}
+pub use dirt_core::provenance::ProvenanceLimit as DeclaredLimit;
 
 #[derive(Debug)]
 pub struct Attempt {
@@ -119,6 +113,8 @@ pub struct Attempt {
     pub finished: Timestamp,
     pub changed: BTreeSet<RelativePath>,
     pub failures: Vec<Failure>,
+    pub estimated_staging_bytes: Option<u128>,
+    pub notification_limit: Option<NotificationLimit>,
 }
 
 #[derive(Debug)]
@@ -150,8 +146,15 @@ pub enum ScanError {
 #[derive(Debug)]
 pub enum FailedCapture {
     Rejected,
-    Mutated { paths: BTreeSet<RelativePath> },
-    Space { required: u64, available: u64 },
+    Mutated {
+        paths: BTreeSet<RelativePath>,
+    },
+    InsufficientStagingSpace {
+        path: RelativePath,
+        estimated: u128,
+        required: u64,
+        available: u64,
+    },
 }
 
 impl fmt::Display for ScanError {
@@ -167,13 +170,16 @@ impl fmt::Display for ScanError {
                             write!(out, " {}", display_path(path))?;
                         }
                     }
-                    FailedCapture::Space {
+                    FailedCapture::InsufficientStagingSpace {
+                        path,
+                        estimated,
                         required,
                         available,
                     } => {
                         write!(
                             out,
-                            "staging needs {required} bytes ({available} available)"
+                            "staging {} needs {required} bytes ({available} available, {estimated} estimated for the tree)",
+                            display_path(path)
                         )?;
                     }
                 }
@@ -209,6 +215,7 @@ pub struct Scanned {
     pub start: CaptureStart,
     pub manifest: Manifest,
     pub observations: Observations,
+    pub provenance: Provenance,
     pub spool: PayloadSpool,
     pub report: CaptureReport,
 }
@@ -243,9 +250,14 @@ impl Scanned {
         let state = full_state_digest(&self.manifest, algo).map_err(RecordError::Encode)?;
         let observations =
             observations_digest(&self.observations, algo).map_err(RecordError::Encode)?;
+        let provenance = provenance_digest(&self.provenance, algo).map_err(RecordError::Encode)?;
         self.start
             .into_record(dataset, parents, state)
-            .map(|record| record.with_observations(observations))
+            .map(|record| {
+                record
+                    .with_observations(observations)
+                    .with_provenance(provenance)
+            })
             .map_err(RecordError::Catalog)
     }
 }
@@ -280,8 +292,10 @@ pub fn scan(
     if report.provider.consistency == crate::Consistency::LiveMutationDetected {
         report.limits.insert(DeclaredLimit::LiveDetectionGaps);
     }
+    let baseline_limits = report.limits.clone();
     let mut all_changed = BTreeSet::new();
     let mut retries_left = options.retries;
+    let mut attempt_count = NonZeroU16::MIN;
     loop {
         let mut attempt = Attempt {
             started: if report.attempts.is_empty() {
@@ -292,7 +306,10 @@ pub fn scan(
             finished: start.captured(),
             changed: BTreeSet::new(),
             failures: Vec::new(),
+            estimated_staging_bytes: None,
+            notification_limit: None,
         };
+        report.limits.clone_from(&baseline_limits);
         let result = scan_attempt(
             provider,
             source,
@@ -305,9 +322,13 @@ pub fn scan(
         report.finished = attempt.finished;
         all_changed.extend(attempt.changed.iter().cloned());
         let changed = !attempt.changed.is_empty();
+        let (started, finished) = (attempt.started, attempt.finished);
         report.attempts.push(attempt);
         match result {
-            _ if changed && retries_left > 0 => retries_left -= 1,
+            _ if changed && retries_left > 0 => {
+                retries_left -= 1;
+                attempt_count = attempt_count.saturating_add(1);
+            }
             _ if changed => {
                 return Err(ScanError::Failed {
                     reason: FailedCapture::Mutated { paths: all_changed },
@@ -340,15 +361,34 @@ pub fn scan(
                     groups,
                     birth_times,
                 };
+                let provenance = build_provenance(&report, attempt_count, started, finished);
                 return Ok(Scanned {
                     start,
                     manifest,
                     observations,
+                    provenance,
                     spool,
                     report,
                 });
             }
         }
+    }
+}
+
+fn build_provenance(
+    report: &CaptureReport,
+    attempts: NonZeroU16,
+    started: Timestamp,
+    finished: Timestamp,
+) -> Provenance {
+    Provenance {
+        provider: report.provider.provider,
+        consistency: report.provider.consistency,
+        attempts,
+        started,
+        finished,
+        exclusions: report.exclusions.0.clone(),
+        limits: report.limits.clone(),
     }
 }
 
@@ -387,37 +427,44 @@ fn scan_attempt(
     };
     let before = walker.run(true, |_, _, _, _| {});
     let mut files = Files::default();
-    let required = files.plan(&before).ok_or_else(|| {
-        walker
-            .attempt
-            .stage(&root, io::Error::other("staging estimate exceeds u64"))
-    })?;
+    let estimated = files.plan(&before);
+    walker.attempt.estimated_staging_bytes = Some(estimated);
+    if let Some(reason) = view.notification_limit() {
+        walker.attempt.notification_limit = Some(reason);
+        limits.insert(DeclaredLimit::ChangeNotificationUnavailable(reason));
+    }
     let stage = walker
         .attempt
         .platform(&root, Stage::new(&staged_parent))
         .ok_or(FailedCapture::Rejected)?;
     let spool = PayloadSpool::new(stage);
-    let available = spool
-        .available()
-        .map_err(|error| walker.attempt.stage(&root, error))?;
-    if required > available {
-        return Err(FailedCapture::Space {
-            required,
-            available,
-        });
-    }
+    let available = || view.available(spool.stage());
+    let mut staging = Staging {
+        spool: &spool,
+        available: &available,
+        estimated,
+        exhausted: None,
+        stored_sizes: BTreeSet::new(),
+    };
     let mut entries = ManifestBuilder::default();
     let mut births = Births::new();
     let trusted = view.trusted_xattrs_visible();
     if !trusted {
-        limits.insert(DeclaredLimit::Platform(Limit::TrustedXattrsMayBeHidden));
+        limits.insert(DeclaredLimit::TrustedXattrsMayBeHidden);
     }
     let read = walker.run(false, |path, node, stamp, attempt| {
         if let Some(prior) = before.get(path) {
             if prior != stamp {
                 attempt.changed.insert(path.clone());
             } else if let Some(entry) = collect(
-                path, node, stamp, &spool, &mut files, attempt, limits, trusted,
+                path,
+                node,
+                stamp,
+                &mut staging,
+                &mut files,
+                attempt,
+                limits,
+                trusted,
             ) {
                 if observe_birth
                     && let Some(birth) = node.birth_time().filter(|birth| valid_birth_time(*birth))
@@ -430,15 +477,9 @@ fn scan_attempt(
             attempt.changed.insert(path.clone());
         }
     });
-    compare(&before, &read, &mut walker.attempt.changed);
-    let after = walker.run(false, |_, _, _, _| {});
-    compare(&read, &after, &mut walker.attempt.changed);
-    if let Some(events) = walker.attempt.platform(&root, view.changes()) {
-        walker.attempt.changed.extend(
-            events
-                .into_iter()
-                .filter(|path| !options.exclusions.prunes(path)),
-        );
+    walker.finish(&before, &read);
+    if let Some(error) = staging.exhausted {
+        return Err(error);
     }
     if !walker.attempt.failures.is_empty() || !walker.attempt.changed.is_empty() {
         return Err(FailedCapture::Rejected);
@@ -492,8 +533,8 @@ struct FileGroup {
 }
 
 impl Files {
-    fn plan(&mut self, stamps: &walk::Inventory) -> Option<u64> {
-        let mut required = 0u64;
+    fn plan(&mut self, stamps: &walk::Inventory) -> u128 {
+        let mut required = 0u128;
         for (path, stamp) in stamps.iter().filter(|(_, stamp)| stamp.kind == Kind::File) {
             match self.inodes.entry((stamp.device, stamp.inode)) {
                 std::collections::btree_map::Entry::Vacant(entry) => {
@@ -502,14 +543,14 @@ impl Files {
                         members: 1,
                         digest: None,
                     });
-                    required = required.checked_add(stamp.size)?;
+                    required += u128::from(stamp.size);
                 }
                 std::collections::btree_map::Entry::Occupied(mut entry) => {
                     entry.get_mut().members += 1;
                 }
             }
         }
-        Some(required)
+        required
     }
 
     fn payload(
@@ -517,60 +558,147 @@ impl Files {
         path: &[Vec<u8>],
         node: &impl SourceEntry,
         stamp: &Stamp,
-        spool: &PayloadSpool,
+        staging: &mut Staging<'_>,
         attempt: &mut Attempt,
     ) -> Option<(ContentDigest, Option<HardlinkGroup>)> {
         let group = self.inodes.get_mut(&(stamp.device, stamp.inode))?;
         if group.digest.is_none() {
-            group.digest = read_payload(path, node, stamp, spool, attempt);
+            group.digest = staging.read_payload(path, node, stamp, attempt);
         }
         let hardlink = (group.members > 1).then(|| HardlinkGroup(group.anchor.clone()));
         Some((group.digest.clone()?, hardlink))
     }
 }
 
-fn read_payload(
-    path: &[Vec<u8>],
-    node: &impl SourceEntry,
-    stamp: &Stamp,
-    spool: &PayloadSpool,
-    attempt: &mut Attempt,
-) -> Option<ContentDigest> {
-    let mut output = spool
-        .temporary(stamp.size)
-        .map_err(|error| attempt.stage(path, error))
-        .ok()?;
-    let mut digest = None;
-    let mut called_twice = false;
-    let stream = node.stream(stamp, &mut |reader| {
-        if digest.is_some() {
-            called_twice = true;
-            return Err(io::Error::other(
-                "provider supplied a second payload stream",
-            ));
-        }
-        digest = Some(hash_and_spool(reader, output.as_mut(), stamp.size)?);
-        Ok(())
-    });
-    drop(output);
-    let result = attempt.platform(path, stream).and_then(|()| {
-        if called_twice || digest.is_none() {
-            attempt.fail(
-                path,
-                FailureKind::ProviderContract("expected one complete payload stream"),
-            );
-            None
+const STAGING_RESERVE: u64 = 64 * 1024;
+
+struct Staging<'a> {
+    spool: &'a PayloadSpool,
+    available: &'a dyn Fn() -> io::Result<u64>,
+    estimated: u128,
+    exhausted: Option<FailedCapture>,
+    stored_sizes: BTreeSet<u64>,
+}
+
+impl Staging<'_> {
+    fn space_error(&mut self, path: &[Vec<u8>], required: u64, available: u64) {
+        self.exhausted = Some(FailedCapture::InsufficientStagingSpace {
+            path: path.to_vec(),
+            estimated: self.estimated,
+            required,
+            available,
+        });
+    }
+
+    fn io_error(
+        &mut self,
+        path: &[Vec<u8>],
+        required: u64,
+        available: u64,
+        error: io::Error,
+        attempt: &mut Attempt,
+    ) {
+        if matches!(
+            error.kind(),
+            io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+        ) {
+            self.space_error(path, required, (self.available)().unwrap_or(available));
         } else {
-            digest
+            attempt.stage(path, error);
         }
-    });
-    let finish = match (&result, stamp.size) {
-        (Some(_), 0) => Ok(()),
-        (Some(digest), _) => spool.finish(digest),
-        (None, _) => spool.discard_pending(),
-    };
-    finish.map_err(|error| attempt.stage(path, error)).ok()?;
-    result
+    }
+
+    fn read_payload(
+        &mut self,
+        path: &[Vec<u8>],
+        node: &impl SourceEntry,
+        stamp: &Stamp,
+        attempt: &mut Attempt,
+    ) -> Option<ContentDigest> {
+        if self.exhausted.is_some() {
+            return None;
+        }
+        let required = stamp.size.saturating_add(STAGING_RESERVE);
+        let available = if stamp.size == 0 {
+            0
+        } else {
+            (self.available)()
+                .map_err(|error| attempt.stage(path, error))
+                .ok()?
+        };
+        if stamp.size != 0 && available < required && !self.stored_sizes.contains(&stamp.size) {
+            self.space_error(path, required, available);
+            return None;
+        }
+        let mut output = if stamp.size != 0 && available >= required {
+            self.spool
+                .temporary(stamp.size)
+                .map_err(|error| self.io_error(path, required, available, error, attempt))
+                .ok()?
+        } else {
+            // A low-space read may still identify a blob already in the spool.
+            None
+        };
+        let mut digest = None;
+        let mut called = false;
+        let mut write_error = None;
+        let stream = node.stream(stamp, &mut |reader| {
+            if std::mem::replace(&mut called, true) {
+                digest = None;
+                return Err(io::Error::other(
+                    "provider supplied a second payload stream",
+                ));
+            }
+            match hash_and_spool(reader, output.as_mut(), stamp.size) {
+                Ok(value) => digest = Some(value),
+                Err(PayloadIo::Read(error)) => return Err(error),
+                Err(PayloadIo::Stage(error)) => write_error = Some(error),
+            }
+            Ok(())
+        });
+        let wrote = output.is_some();
+        drop(output);
+        let stage_failed = write_error.is_some();
+        if let Some(error) = write_error {
+            self.io_error(path, required, available, error, attempt);
+        }
+        let value = attempt.platform(path, stream).and_then(|()| {
+            if digest.is_none() && !stage_failed {
+                attempt.fail(
+                    path,
+                    FailureKind::ProviderContract("expected one complete payload stream"),
+                );
+            }
+            digest
+        });
+
+        if let Some(digest) = &value {
+            match (stamp.size, wrote) {
+                (0, _) => {}
+                (_, true) => {
+                    self.spool
+                        .finish(digest)
+                        .map_err(|error| self.io_error(path, required, available, error, attempt))
+                        .ok()?;
+                    self.stored_sizes.insert(stamp.size);
+                }
+                _ if self
+                    .spool
+                    .blob_path(digest)
+                    .is_some_and(|blob| blob.is_file()) => {}
+                _ => {
+                    self.space_error(path, required, available);
+                    return None;
+                }
+            }
+        } else if wrote {
+            self.spool
+                .discard_pending()
+                .map_err(|error| attempt.stage(path, error))
+                .ok()?;
+        }
+        value
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -578,7 +706,7 @@ fn collect(
     path: &[Vec<u8>],
     node: &impl SourceEntry,
     stamp: &Stamp,
-    spool: &PayloadSpool,
+    staging: &mut Staging<'_>,
     files: &mut Files,
     attempt: &mut Attempt,
     limits: &mut BTreeSet<DeclaredLimit>,
@@ -590,7 +718,16 @@ fn collect(
                 .limits
                 .iter()
                 .any(|limit| matches!(limit, Limit::XattrsUnsupported { .. }));
-            limits.extend(read.limits.into_iter().map(DeclaredLimit::Platform));
+            limits.extend(read.limits.into_iter().filter_map(|limit| {
+                match limit {
+                    Limit::XattrsUnsupported { .. } => EntryPath::new(path.to_vec())
+                        .ok()
+                        .map(DeclaredLimit::XattrsUnsupported),
+                    Limit::TrustedXattrsMayBeHidden => {
+                        Some(DeclaredLimit::TrustedXattrsMayBeHidden)
+                    }
+                }
+            }));
             Some((!unsupported).then_some(read.attributes))
         }
         Err(errors) => {
@@ -615,7 +752,7 @@ fn collect(
             None,
         ),
         Kind::File => {
-            let (digest, group) = files.payload(path, node, stamp, spool, attempt)?;
+            let (digest, group) = files.payload(path, node, stamp, staging, attempt)?;
             (
                 EntryKind::RegularFile {
                     size: stamp.size,

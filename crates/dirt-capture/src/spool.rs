@@ -28,17 +28,11 @@ impl PayloadSpool {
         Some(self.stage.path().join(hex))
     }
 
-    pub(crate) fn available(&self) -> io::Result<u64> {
-        self.stage.available()
+    pub(crate) fn stage(&self) -> &Stage {
+        &self.stage
     }
 
     pub(crate) fn temporary(&self, size: u64) -> io::Result<Option<File>> {
-        if size > SHA256_MAX_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "file exceeds SHA-256 input limit",
-            ));
-        }
         if size == 0 {
             return Ok(None);
         }
@@ -68,39 +62,57 @@ impl PayloadSpool {
     }
 }
 
+pub(crate) enum PayloadIo {
+    Read(io::Error),
+    Stage(io::Error),
+}
+
 pub(crate) fn hash_and_spool(
     reader: &mut dyn Read,
     mut output: Option<&mut File>,
     size: u64,
-) -> io::Result<ContentDigest> {
+) -> Result<ContentDigest, PayloadIo> {
+    if size > SHA256_MAX_BYTES {
+        return Err(PayloadIo::Read(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file exceeds SHA-256 input limit",
+        )));
+    }
+
     let mut hash = HashAlgorithm::Sha256.hasher(1);
     let mut buffer = vec![0; BUFFER];
     let mut left = size;
     while left != 0 {
-        let next =
-            usize::try_from(left.min(BUFFER as u64)).map_err(|_| io::ErrorKind::InvalidData)?;
+        let next = usize::try_from(left.min(BUFFER as u64))
+            .map_err(|_| PayloadIo::Read(io::ErrorKind::InvalidData.into()))?;
         let bytes = &mut buffer[..next];
-        reader.read_exact(bytes)?;
+        reader.read_exact(bytes).map_err(PayloadIo::Read)?;
         hash.update(bytes);
         if let Some(file) = output.as_deref_mut() {
             if bytes.iter().all(|byte| *byte == 0) {
-                file.seek(SeekFrom::Current(
-                    i64::try_from(next).map_err(|_| io::ErrorKind::InvalidData)?,
-                ))?;
+                file.seek(SeekFrom::Current(i64::try_from(next).map_err(|_| {
+                    PayloadIo::Stage(io::ErrorKind::InvalidData.into())
+                })?))
+                .map_err(PayloadIo::Stage)?;
             } else {
-                file.write_all(bytes)?;
+                file.write_all(bytes).map_err(PayloadIo::Stage)?;
             }
         }
         left -= next as u64;
     }
-    if reader.take(1).read(&mut buffer[..1])? != 0 {
-        return Err(io::Error::new(
+    if reader
+        .take(1)
+        .read(&mut buffer[..1])
+        .map_err(PayloadIo::Read)?
+        != 0
+    {
+        return Err(PayloadIo::Read(io::Error::new(
             io::ErrorKind::InvalidData,
             "file exceeds reported size",
-        ));
+        )));
     }
     if let Some(file) = output {
-        file.set_len(size)?;
+        file.set_len(size).map_err(PayloadIo::Stage)?;
     }
     Ok(ContentDigest(hash.finalize()))
 }

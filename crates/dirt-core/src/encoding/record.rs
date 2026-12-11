@@ -1,7 +1,7 @@
 use std::{fmt::Write as _, str::FromStr};
 
 use crate::{
-    digest::{FullStateDigest, ObservationsDigest},
+    digest::{FullStateDigest, ObservationsDigest, ProvenanceDigest},
     graph::CaptureRecord,
 };
 
@@ -39,6 +39,11 @@ pub fn encode_record(record: &CaptureRecord) -> Result<String, EncodeError> {
         write_digest(&mut out, &observations.0)?;
         out.push('\n');
     }
+    if let Some(provenance) = record.provenance() {
+        out.push_str("provenance ");
+        write_digest(&mut out, &provenance.0)?;
+        out.push('\n');
+    }
     Ok(out)
 }
 
@@ -54,22 +59,37 @@ pub fn decode_record(text: &str) -> Result<CaptureRecord, DecodeError> {
     let captured = at_line(4, field(lines.next(), "captured ").and_then(parse_time))?;
     let parents = at_line(5, parse_parents(lines.next()))?;
     let state = at_line(6, field(lines.next(), "state ").and_then(digest))?;
-    let observations = lines
-        .next()
-        .map(|line| at_line(7, field(Some(line), "observations ").and_then(digest)))
-        .transpose()?;
-    if let Some(line) = lines.next() {
-        return at_line(8, checked_line(Some(line)).and(Err(Kind::Field)));
+    let mut extra = lines.zip(7..).peekable();
+    let observations = optional_digest(&mut extra, "observations ")?;
+    let provenance = optional_digest(&mut extra, "provenance ")?;
+    if let Some((line, index)) = extra.next() {
+        return at_line(index, checked_line(Some(line)).and(Err(Kind::Field)));
     }
     let record = at_line(
         5,
         CaptureRecord::try_new(id, dataset, captured, parents, FullStateDigest(state))
             .map_err(|_| Kind::RepeatedParent),
     )?;
-    Ok(match observations {
-        Some(digest) => record.with_observations(ObservationsDigest(digest)),
-        None => record,
+    let record = if let Some(value) = observations {
+        record.with_observations(ObservationsDigest(value))
+    } else {
+        record
+    };
+    Ok(if let Some(value) = provenance {
+        record.with_provenance(ProvenanceDigest(value))
+    } else {
+        record
     })
+}
+
+fn optional_digest<'a>(
+    lines: &mut std::iter::Peekable<impl Iterator<Item = (&'a str, usize)>>,
+    prefix: &str,
+) -> Result<Option<crate::digest::DigestValue>, DecodeError> {
+    lines
+        .next_if(|(line, _)| line.starts_with(prefix))
+        .map(|(line, index)| at_line(index, field(Some(line), prefix).and_then(digest)))
+        .transpose()
 }
 
 fn uuid<T: FromStr + ToString>(token: &str) -> Parsed<T> {

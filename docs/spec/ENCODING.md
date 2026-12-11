@@ -107,12 +107,12 @@ Start with `dirt-record 1`. Write `id UUID`, `dataset UUID`,
 parent, and `state DIGEST`, each on its own line and in that order.
 An optional `observations DIGEST` line follows `state` and references the
 capture's separate observations object. Omit the line when there is no
-observations object. Zero parents uses the line
+observations object. An optional `provenance DIGEST` line follows
+`observations` when present, or `state` when observations are absent. Zero parents uses the line
 `parents` alone. Parent order is significant, the first parent is the
 capture's base, and repeated IDs are invalid. The catalog checks relationships
 once the referenced records are available. The state field is the full-state
-digest. The record grammar contains no manifest, observation values, payload,
-placement or provenance.
+digest. The record contains digests for the manifest and optional objects. Payload and placement are stored separately.
 
 The `captured` field is the logical source of capture time. It records when
 source acquisition starts at the full precision available from the clock.
@@ -167,10 +167,49 @@ birth empty -1.500000000
 These values are captured for inspection. Restore verification and ownership
 mapping do not use them. The object contains no ctime, inode numbers or atime.
 
+## Capture provenance
+
+Start with `dirt-provenance 1`. Write these five required lines in order.
+
+```text
+provider PROVIDER
+consistency CONSISTENCY
+attempts COUNT
+started TIMESTAMP
+finished TIMESTAMP
+```
+
+`PROVIDER` is `linux-live`. `CONSISTENCY` is `live-mutation-detected`
+or `filesystem-snapshot`. The count is a positive canonical decimal u16
+and includes the successful attempt. The timestamps are the UTC start and
+finish of that attempt, using the same syntax as `captured`. The record's
+`captured` timestamp remains the start of acquisition before any retries.
+
+Then write zero or more `exclude PATH` lines, where `PATH` uses the relative
+manifest path encoding. Paths are strictly increasing in manifest order.
+Then write zero or more `limit` rows from the following list. Sort by the
+order in the table, then by the listed detail order, and reject duplicates.
+
+| Limit row | Detail order |
+| --- | --- |
+| `limit birth-times-unavailable` | |
+| `limit change-notification-unavailable REASON` | `enospc`, `emfile`, `enomem` |
+| `limit live-detection-gaps` | |
+| `limit owner-names-unavailable` | |
+| `limit sparse-extent-layout` | |
+| `limit trusted-xattrs-may-be-hidden` | |
+| `limit unsaved-application-state` | |
+| `limit xattrs-unsupported PATH` | Relative escaped manifest paths in manifest order |
+
+The row types, tokens and detail forms are closed. Escape relative paths
+with the manifest path-component rules. There are no fields for usernames,
+hostnames, or absolute source or staging paths. Detailed failure
+diagnostics and staging forecasts remain part of the in-memory report.
+
 ## Capture consistency
 
 For a complete capture, validate these rules across its record, manifest
-and optional observations object.
+and optional observations and provenance objects.
 
 - The record's `state` equals the manifest's full-state digest using the
   algorithm named by that field.
@@ -181,6 +220,9 @@ and optional observations object.
   UID or GID field of at least one manifest entry's `owner`. An ownership ID
   with no corresponding row is valid.
 - Unsupported sections have no rows, as required by the observations grammar.
+- A `provenance` reference is present exactly when the object is supplied.
+  Its digest uses the referenced algorithm and matches the object.
+- No excluded path is present in the manifest.
 
 Catalog rebuild uses record objects alone for capture history. A complete
 capture read also needs the referenced objects and verifies their consistency.
@@ -191,12 +233,12 @@ File content digests hash the exact file bytes with no prefix. Structured
 digests hash the ASCII domain prefix, one LF byte (0A), then the canonical
 object bytes including their final LF. The prefix with its separator is
 `dirt/content-tree/v1\n`, `dirt/full-state/v1\n`, `dirt/record/v1\n` or
-`dirt/observations/v1\n`, respectively. Here `\n` denotes the single LF
+`dirt/observations/v1\n` or `dirt/provenance/v1\n`, respectively. Here `\n` denotes the single LF
 byte. The full-state input is the complete canonical manifest. The
-observations input is the canonical observations object. The record input
-is the canonical record, including its capture time and, when present, its
-observations digest.
-Observations contribute to neither the content-tree nor full-state digest.
+observations and provenance inputs are their canonical object encodings.
+The record input includes its capture time and any optional references.
+The content-tree and full-state digests cover the corresponding manifest
+projections independently of provenance and observations.
 
 The hashing interface selects the algorithm independently of the object
 grammar and domain prefixes. SHA-256 is the current default. Adding an

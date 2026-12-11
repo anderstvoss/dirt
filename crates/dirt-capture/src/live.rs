@@ -4,7 +4,10 @@ use std::{
     path::Path,
 };
 
-use dirt_core::manifest::Timestamp;
+use dirt_core::{
+    manifest::Timestamp,
+    provenance::{NotificationLimit, ProviderKind},
+};
 use dirt_platform::{
     PlatformError, XattrRead,
     source::{LinuxRoot, Node, Stage, Stamp},
@@ -19,7 +22,7 @@ impl Provider for LinuxLive {
 
     fn capabilities(&self) -> Capabilities {
         Capabilities {
-            provider: "Linux live read",
+            provider: ProviderKind::LinuxLive,
             consistency: Consistency::LiveMutationDetected,
             birth_time: true,
         }
@@ -47,6 +50,10 @@ impl AcquiredView for LinuxRoot {
 
     fn changes(&self) -> Result<BTreeSet<RelativePath>, PlatformError> {
         self.changes()
+    }
+
+    fn notification_limit(&self) -> Option<NotificationLimit> {
+        self.notification_limit()
     }
 
     fn trusted_xattrs_visible(&self) -> bool {

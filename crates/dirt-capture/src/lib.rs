@@ -26,26 +26,12 @@ pub use scanner::*;
 #[cfg(target_os = "linux")]
 pub use spool::PayloadSpool;
 
-/// A provider's guarantee for the tree it acquires.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Consistency {
-    LiveMutationDetected,
-    FilesystemSnapshot,
-}
-
-impl Consistency {
-    #[must_use]
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::LiveMutationDetected => "live, mutation-detected, not atomic",
-            Self::FilesystemSnapshot => "filesystem snapshot",
-        }
-    }
-}
+use dirt_core::provenance::NotificationLimit;
+pub use dirt_core::provenance::{Consistency, ProviderKind};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Capabilities {
-    pub provider: &'static str,
+    pub provider: ProviderKind,
     pub consistency: Consistency,
     pub birth_time: bool,
 }
@@ -87,6 +73,18 @@ pub trait AcquiredView {
     /// Fails if change notifications were lost or could not be read.
     fn changes(&self) -> Result<BTreeSet<RelativePath>, PlatformError> {
         Ok(BTreeSet::new())
+    }
+
+    fn notification_limit(&self) -> Option<NotificationLimit> {
+        None
+    }
+
+    /// Reports space available for a new payload in the private staging directory.
+    /// # Errors
+    /// Returns an error when available space cannot be queried.
+    #[cfg(target_os = "linux")]
+    fn available(&self, stage: &dirt_platform::source::Stage) -> io::Result<u64> {
+        stage.available()
     }
 
     fn trusted_xattrs_visible(&self) -> bool;

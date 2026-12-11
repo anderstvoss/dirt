@@ -27,6 +27,7 @@ use dirt_core::{
     manifest::{EntryKind, Ownership, Timestamp},
     naming::{NameComparison, NamingRules},
     observations::ObservationTable,
+    provenance::{NotificationLimit, ProvenanceLimit},
 };
 use dirt_platform::{
     Clock, Field, Limit, Lookup, NameResolver, PlatformError, RandomSource, XattrRead,
@@ -243,7 +244,7 @@ fn assert_observations(
             capture
                 .report
                 .limits
-                .contains(&DeclaredLimit::Platform(Limit::TrustedXattrsMayBeHidden))
+                .contains(&DeclaredLimit::TrustedXattrsMayBeHidden)
         );
     }
     assert_eq!(
@@ -393,9 +394,9 @@ enum Inject {
     #[default]
     None,
     Mount,
-    TooLarge,
+    LowSpace,
     XattrsUnsupported,
-    MetadataOnly,
+    WatchUnavailable,
     Coalesced,
     MissingStream,
 }
@@ -427,11 +428,13 @@ impl<'a> Provider for Instrumented<'a> {
             attempt,
             hook: self.hook,
             inject: self.inject,
+            space_checks: Cell::new(0),
         })
     }
 }
 
 struct InstrumentedView<'a> {
+    space_checks: Cell<u32>,
     root: LinuxRoot,
     attempt: usize,
     hook: Hook<'a>,
@@ -456,16 +459,38 @@ impl<'a> AcquiredView for InstrumentedView<'a> {
     }
 
     fn watch(&self, node: &Self::Node, stamp: &Stamp) -> Result<(), PlatformError> {
-        self.root.watch(&node.node, stamp)
+        if matches!(self.inject, Inject::WatchUnavailable) {
+            Ok(())
+        } else {
+            self.root.watch(&node.node, stamp)
+        }
     }
 
     fn changes(
         &self,
     ) -> Result<std::collections::BTreeSet<dirt_capture::RelativePath>, PlatformError> {
-        if matches!(self.inject, Inject::MetadataOnly) {
+        if matches!(self.inject, Inject::WatchUnavailable) {
             Ok(std::collections::BTreeSet::new())
         } else {
             self.root.changes()
+        }
+    }
+
+    fn notification_limit(&self) -> Option<NotificationLimit> {
+        if matches!(self.inject, Inject::WatchUnavailable) {
+            Some(NotificationLimit::NoSpace)
+        } else {
+            self.root.notification_limit()
+        }
+    }
+
+    fn available(&self, stage: &dirt_platform::source::Stage) -> io::Result<u64> {
+        if matches!(self.inject, Inject::LowSpace) {
+            let checks = self.space_checks.get();
+            self.space_checks.set(checks + 1);
+            Ok(if checks == 0 { 128 * 1024 } else { 64 * 1024 })
+        } else {
+            stage.available()
         }
     }
 
@@ -485,12 +510,8 @@ struct InstrumentedNode<'a> {
 impl SourceEntry for InstrumentedNode<'_> {
     fn stamp(&self) -> Result<Stamp, PlatformError> {
         let mut stat = self.node.stamp()?;
-        if self.name == b"injected" {
-            match self.inject {
-                Inject::Mount => stat.mount = stat.mount.wrapping_add(1),
-                Inject::TooLarge => stat.size = 1 << 62,
-                _ => {}
-            }
+        if self.name == b"injected" && matches!(self.inject, Inject::Mount) {
+            stat.mount = stat.mount.wrapping_add(1);
         }
         if self.name == b"a" && matches!(self.inject, Inject::Coalesced) {
             let fixed = Timestamp {
@@ -593,17 +614,80 @@ fn refuses_different_mount_id_even_on_same_device() {
 }
 
 #[test]
-fn space_preflight_refuses_before_the_first_payload_read() {
+fn duplicate_payloads_fit_when_the_logical_estimate_does_not() {
     let lab = Lab::new();
-    fs::write(lab.source.join("injected"), b"fixture").unwrap();
-    let never_read = |_, _: &[u8]| panic!("payload read without enough staging space");
-    let provider = inject(Inject::TooLarge, &never_read);
-    assert!(
-        matches!(lab.with(&provider, &Options::default(), &Samples::default()),
-        Err(ScanError::Failed { reason: FailedCapture::Space { required, available }, .. })
-        if required == 1 << 62 && required > available)
+    for name in ["a", "b", "c"] {
+        fs::write(lab.source.join(name), vec![1; 64 * 1024]).unwrap();
+    }
+    let provider = inject(Inject::LowSpace, &|_, _| {});
+    let capture = lab
+        .with(&provider, &Options::default(), &Samples::default())
+        .unwrap();
+    assert_eq!(
+        capture.report.attempts[0].estimated_staging_bytes,
+        Some(192 * 1024)
     );
+    let [first, second, third] = capture.manifest.entries() else {
+        panic!("expected three files")
+    };
+    assert_eq!(first.kind, second.kind);
+    assert_eq!(first.kind, third.kind);
+    let EntryKind::RegularFile { digest, .. } = &first.kind else {
+        panic!("expected file")
+    };
+    let blob = capture.spool.blob_path(digest).unwrap();
+    assert_eq!(fs::read_dir(blob.parent().unwrap()).unwrap().count(), 1);
+}
+
+#[test]
+fn new_payload_that_will_not_fit_reports_space_and_removes_partial_spool() {
+    let lab = Lab::new();
+    fs::write(lab.source.join("a"), vec![1; 64 * 1024]).unwrap();
+    fs::write(lab.source.join("b"), vec![2; 64 * 1024]).unwrap();
+    let provider = inject(Inject::LowSpace, &|_, _| {});
+    let Err(ScanError::Failed {
+        reason:
+            FailedCapture::InsufficientStagingSpace {
+                path,
+                estimated,
+                required,
+                available,
+            },
+        report,
+    }) = lab.with(&provider, &Options::default(), &Samples::default())
+    else {
+        panic!("expected staging space error")
+    };
+    assert_eq!(path, raw(b"b"));
+    assert_eq!(estimated, 128 * 1024);
+    assert_eq!(required, 128 * 1024);
+    assert_eq!(available, 64 * 1024);
+    assert_eq!(report.attempts[0].estimated_staging_bytes, Some(estimated));
     assert_eq!(fs::read_dir(&lab.root).unwrap().count(), 1);
+}
+
+#[test]
+fn exhausted_notification_resources_are_a_declared_limit() {
+    let lab = Lab::new();
+    fs::write(lab.source.join("file"), b"fixture").unwrap();
+    let provider = inject(Inject::WatchUnavailable, &|_, _| {});
+    let capture = lab
+        .with(&provider, &Options::default(), &Samples::default())
+        .unwrap();
+    let reason = NotificationLimit::NoSpace;
+    assert_eq!(capture.report.attempts[0].notification_limit, Some(reason));
+    assert!(
+        capture
+            .report
+            .limits
+            .contains(&DeclaredLimit::ChangeNotificationUnavailable(reason))
+    );
+    assert!(
+        capture
+            .provenance
+            .limits
+            .contains(&ProvenanceLimit::ChangeNotificationUnavailable(reason))
+    );
 }
 
 #[test]
@@ -629,9 +713,9 @@ fn unsupported_fields_and_observations_are_declared() {
         capture
             .report
             .limits
-            .contains(&DeclaredLimit::Platform(Limit::XattrsUnsupported {
-                path: PathBuf::from("injected")
-            }))
+            .contains(&DeclaredLimit::XattrsUnsupported(
+                dirt_core::manifest::EntryPath::new(raw(b"injected")).unwrap()
+            ))
     );
 }
 
@@ -705,7 +789,7 @@ fn detects_same_size_and_restored_mtime_on_a_file_already_read() {
             );
         },
         &[b"a"],
-        Inject::MetadataOnly,
+        Inject::WatchUnavailable,
     );
 }
 
@@ -788,6 +872,9 @@ fn retries_multi_file_generation_with_the_original_capture_start() {
     assert_eq!(capture.start.captured(), capture.report.started);
     assert_eq!(capture.report.attempts[0].started.nanoseconds, 0);
     assert_eq!(capture.report.attempts[1].started.nanoseconds, 2);
+    assert_eq!(capture.provenance.attempts.get(), 2);
+    assert_eq!(capture.provenance.started.nanoseconds, 2);
+    assert_eq!(capture.provenance.finished.nanoseconds, 3);
     assert_eq!(capture.report.finished.nanoseconds, 3);
     let record = capture
         .record(DatasetId::from_random_bytes([2; 16]), vec![])
