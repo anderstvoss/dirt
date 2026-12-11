@@ -204,6 +204,15 @@ class WindowsPathTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             os_probe.extended_windows_path(PureWindowsPath("C:relative"))
 
+    def test_extended_prefix_counts_toward_the_python_path_limit(self):
+        plain = "C:\\" + "x" * (os_probe.WINDOWS_PATH_UNITS - 6) + "🧪"
+        extended = os_probe.extended_windows_path(plain)
+        self.assertEqual(os_probe.utf16_units(plain), os_probe.WINDOWS_PATH_UNITS - 1)
+        with patch.object(os_probe.os, "name", "nt"), patch.object(os_probe.os, "mkdir") as mkdir:
+            result = os_probe.directory_rejection(extended)
+        mkdir.assert_not_called()
+        self.assertEqual(result, os_probe.finding(os_probe.PATH_API, python_path_limit=True))
+
     def test_reserved_directory_listing_does_not_imply_plain_open(self):
         real_rmdir = os.rmdir
 

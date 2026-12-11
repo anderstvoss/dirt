@@ -47,6 +47,7 @@ GIT_NAMES = {
 FIXTURE_SPELLINGS = {*RESERVED_NAMES.values(), "trail", *(name for pair in GIT_NAMES.values() for name in pair)}
 SPELLING_FIELDS = ("requested_spelling", "entry_spelling", "resolved_spelling")
 WINDOWS_PATH_ERRORS = (3, 123, 206)
+WINDOWS_PATH_UNITS = 32767
 EXTENDED_PREFIX = "\\\\?\\"
 
 
@@ -302,7 +303,15 @@ def git_names(root):
     return finding(OBSERVED, cases=results)
 
 
+def utf16_units(path):
+    return len(path.encode("utf-16-le", errors="surrogatepass")) // 2
+
+
 def directory_rejection(path):
+    # CPython 3.13 raises ValueError before calling Win32 above this limit.
+    # Count the extended prefix as part of the actual API argument.
+    if os.name == "nt" and utf16_units(path) > WINDOWS_PATH_UNITS:
+        return finding(PATH_API, python_path_limit=True)
     created = False
     try:
         os.mkdir(path)
@@ -360,10 +369,10 @@ def component_length(root, path_form=os.fspath):
 
 def path_length(root, path_form=os.fspath):
     windows = os.name == "nt"
-    cap = 32767 if windows else 8192
+    cap = WINDOWS_PATH_UNITS if windows else 8192
     parents = []
     path = os.fspath(root)
-    length = len(path.encode("utf-16-le", errors="surrogatepass")) // 2 if windows else len(os.fsencode(path))
+    length = utf16_units(path) if windows else len(os.fsencode(path))
 
     def rejection(size):
         return directory_rejection(path_form(root / ("p" * size)))
