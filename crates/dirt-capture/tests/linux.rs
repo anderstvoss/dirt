@@ -1,0 +1,980 @@
+#![cfg(target_os = "linux")]
+
+use std::{
+    cell::Cell,
+    env,
+    ffi::OsStr,
+    fs::{self, DirBuilder, File, Permissions},
+    io::{self, Read},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink},
+        net::UnixListener,
+    },
+    path::{Path, PathBuf},
+    process::Command,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+use dirt_capture::{
+    AcquiredView, Capabilities, DeclaredLimit, Exclusions, FailedCapture, FailureKind, LinuxLive,
+    Options, Provider, ScanError, Scanned, SourceEntry, scan,
+};
+use dirt_core::{
+    encoding::{decode_manifest, encode_manifest},
+    hash::HashAlgorithm,
+    identity::DatasetId,
+    manifest::{EntryKind, Ownership, Timestamp},
+    naming::{NameComparison, NamingRules},
+    observations::ObservationTable,
+};
+use dirt_platform::{
+    Clock, Field, Limit, Lookup, NameResolver, PlatformError, RandomSource, XattrRead,
+    source::{LinuxRoot, Node, Stamp},
+};
+
+struct Lab {
+    root: PathBuf,
+    source: PathBuf,
+}
+
+impl Lab {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let root = env::temp_dir().join(format!(
+            "dirt-capture-fixture-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let source = root.join("source");
+        fs::create_dir(&source).unwrap();
+        Self { root, source }
+    }
+
+    fn scan(&self, options: &Options) -> Result<Scanned, ScanError> {
+        self.with(&LinuxLive, options, &Samples::default())
+    }
+
+    fn with(
+        &self,
+        provider: &impl Provider,
+        options: &Options,
+        samples: &Samples,
+    ) -> Result<Scanned, ScanError> {
+        scan(
+            provider,
+            &self.source,
+            &self.root,
+            options,
+            samples,
+            samples,
+            &mut FixtureNames,
+        )
+    }
+}
+
+impl Drop for Lab {
+    fn drop(&mut self) {
+        let _ = fs::set_permissions(
+            self.source.join("denied-dir"),
+            Permissions::from_mode(0o700),
+        );
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[derive(Default)]
+struct Samples {
+    calls: Cell<u32>,
+    time: Cell<u32>,
+}
+
+impl Clock for Samples {
+    fn now(&self) -> Timestamp {
+        let nanoseconds = self.time.get();
+        self.time.set(nanoseconds + 1);
+        Timestamp {
+            seconds: 42,
+            nanoseconds,
+        }
+    }
+}
+
+impl RandomSource for Samples {
+    fn fill(&self, bytes: &mut [u8]) -> Result<(), PlatformError> {
+        let calls = self.calls.get() + 1;
+        self.calls.set(calls);
+        bytes.fill(u8::try_from(calls).unwrap());
+        Ok(())
+    }
+}
+
+struct FixtureNames;
+
+impl NameResolver for FixtureNames {
+    fn user(&mut self, _: u32) -> Lookup {
+        Lookup::Found(b"user-fixture".to_vec())
+    }
+
+    fn group(&mut self, _: u32) -> Lookup {
+        Lookup::Found(b"group-fixture".to_vec())
+    }
+}
+
+fn raw(name: &[u8]) -> Vec<Vec<u8>> {
+    vec![name.to_vec()]
+}
+
+#[test]
+fn manifest_fields_observations_and_spool_round_trip() {
+    let lab = Lab::new();
+    let raw_file = OsStr::from_bytes(b"file-\xff");
+    let path = lab.source.join(raw_file);
+    let payload = b"synthetic\0bytes";
+    fs::write(&path, payload).unwrap();
+    fs::write(lab.source.join("duplicate"), payload).unwrap();
+    fs::write(lab.source.join("empty"), []).unwrap();
+    fs::hard_link(&path, lab.source.join("alias")).unwrap();
+    fs::create_dir(lab.source.join("subdir")).unwrap();
+    symlink(raw_file, lab.source.join("link")).unwrap();
+    dirt_platform::set_xattr(&path, b"user.raw-\xff", b"value\0\xff").unwrap();
+    let mtime = Timestamp {
+        seconds: 1_600_000_001,
+        nanoseconds: 123_456_789,
+    };
+    dirt_platform::set_mtime(&path, mtime).unwrap();
+    fs::set_permissions(&path, Permissions::from_mode(0o640)).unwrap();
+    let fs_meta = fs::metadata(&path).unwrap();
+
+    let capture = lab.scan(&Options::default()).unwrap();
+    let entries = capture.manifest.entries();
+    let [alias, duplicate, empty, file, link, directory] = entries else {
+        panic!("expected six entries");
+    };
+    assert_eq!(file.path.components(), raw(raw_file.as_bytes()));
+    assert_eq!(file.metadata.mode, Some(0o640));
+    assert_eq!(file.metadata.mtime, Some(mtime));
+    assert_eq!(
+        file.metadata.owner,
+        Some(Ownership {
+            uid: fs_meta.uid(),
+            gid: fs_meta.gid()
+        })
+    );
+    assert_eq!(
+        file.metadata.xattrs.as_ref().unwrap()[b"user.raw-\xff".as_slice()],
+        b"value\0\xff"
+    );
+    assert_eq!(file.metadata, alias.metadata);
+    assert!(file.metadata.hardlink_group.is_some());
+    assert!(duplicate.metadata.hardlink_group.is_none());
+    assert_eq!(duplicate.kind, file.kind);
+    assert!(matches!(directory.kind, EntryKind::Directory));
+    assert_eq!(
+        link.kind,
+        EntryKind::Symlink {
+            target: raw_file.as_bytes().to_vec()
+        }
+    );
+    assert!(link.metadata.xattrs.as_ref().unwrap().is_empty());
+    let EntryKind::RegularFile { size, digest } = &file.kind else {
+        panic!("expected regular file")
+    };
+    assert_eq!(*size, payload.len() as u64);
+    let mut hash = HashAlgorithm::Sha256.hasher(1);
+    hash.update(payload);
+    assert_eq!(digest.0, hash.finalize());
+    let blob = capture.spool.blob_path(digest).unwrap();
+    assert_eq!(fs::read(&blob).unwrap(), payload);
+    assert_eq!(fs::read_dir(blob.parent().unwrap()).unwrap().count(), 1);
+    assert_eq!(fs::metadata(&blob).unwrap().nlink(), 1);
+    assert!(
+        matches!(&empty.kind, EntryKind::RegularFile { size: 0, digest }
+        if !capture.spool.blob_path(digest).unwrap().exists())
+    );
+    assert_eq!(
+        decode_manifest(&encode_manifest(&capture.manifest).unwrap()).unwrap(),
+        capture.manifest
+    );
+    assert_observations(&capture, &fs_meta, &file.path);
+    drop(capture);
+    assert!(!blob.exists());
+}
+
+fn assert_observations(
+    capture: &Scanned,
+    fs_meta: &fs::Metadata,
+    file: &dirt_core::manifest::EntryPath,
+) {
+    assert!(
+        matches!(&capture.observations.users, ObservationTable::Supported(users)
+        if users[&fs_meta.uid()] == b"user-fixture")
+    );
+    assert!(
+        matches!(&capture.observations.groups, ObservationTable::Supported(groups)
+        if groups[&fs_meta.gid()] == b"group-fixture")
+    );
+    if let ObservationTable::Supported(times) = &capture.observations.birth_times {
+        // The collection excludes the implicit root and preserves all reported rows.
+        assert!(times.contains_key(file));
+    } else {
+        assert!(
+            capture
+                .report
+                .limits
+                .contains(&DeclaredLimit::BirthTimesUnavailable)
+        );
+    }
+    assert!(
+        capture
+            .report
+            .limits
+            .contains(&DeclaredLimit::SparseExtentLayout)
+    );
+    assert!(
+        capture
+            .report
+            .limits
+            .contains(&DeclaredLimit::UnsavedApplicationState)
+    );
+    if fs_meta.uid() != 0 {
+        assert!(
+            capture
+                .report
+                .limits
+                .contains(&DeclaredLimit::Platform(Limit::TrustedXattrsMayBeHidden))
+        );
+    }
+    assert_eq!(
+        capture.report.provider.consistency.label(),
+        "live, mutation-detected, not atomic"
+    );
+}
+
+#[test]
+fn reports_all_unreadable_fields_and_accepts_only_predeclared_exclusions() {
+    let lab = Lab::new();
+    let denied = lab.source.join("denied-file");
+    fs::write(&denied, b"secret fixture").unwrap();
+    let denied_dir = lab.source.join("denied-dir");
+    fs::create_dir(&denied_dir).unwrap();
+    for path in [
+        b"".as_slice(),
+        b"/file",
+        b"dir/../file",
+        b"file/",
+        b"file\0",
+    ] {
+        assert!(Exclusions::exact([path]).is_err());
+    }
+    if fs::metadata(&denied).unwrap().uid() == 0 {
+        eprintln!("skipped permission checks: run as an ordinary user");
+        return;
+    }
+    dirt_platform::set_xattr(&denied, b"user.first", b"fixture").unwrap();
+    dirt_platform::set_xattr(&denied, b"user.second", b"fixture").unwrap();
+    for path in [&denied, &denied_dir] {
+        fs::set_permissions(path, Permissions::from_mode(0o0)).unwrap();
+    }
+    let Err(ScanError::Failed {
+        reason: FailedCapture::Rejected,
+        report,
+    }) = lab.scan(&Options::default())
+    else {
+        panic!("expected aggregate failure");
+    };
+    let errors = &report.attempts[0].failures;
+    for (path, field) in [
+        (b"denied-dir".as_slice(), Field::Entry),
+        (b"denied-file".as_slice(), Field::Content),
+        (
+            b"denied-file".as_slice(),
+            Field::Xattr(b"user.first".to_vec()),
+        ),
+        (
+            b"denied-file".as_slice(),
+            Field::Xattr(b"user.second".to_vec()),
+        ),
+    ] {
+        assert!(errors.iter().any(|failure| failure.path == raw(path) &&
+            matches!(&failure.kind, FailureKind::Platform(PlatformError::Filesystem { field: actual, .. }) if actual == &field)));
+    }
+    let options = Options {
+        exclusions: Exclusions::exact([b"denied-dir".as_slice(), b"denied-file"]).unwrap(),
+        ..Options::default()
+    };
+    let result = lab.scan(&options).unwrap();
+    assert!(result.manifest.entries().is_empty());
+    assert_eq!(result.report.exclusions.paths().count(), 2);
+}
+
+#[test]
+fn refuses_a_socket_and_never_visits_an_excluded_special_file() {
+    let lab = Lab::new();
+    let _listener = UnixListener::bind(lab.source.join("socket")).unwrap();
+    let Err(ScanError::Failed {
+        reason: FailedCapture::Rejected,
+        report,
+    }) = lab.scan(&Options::default())
+    else {
+        panic!("expected special-file refusal");
+    };
+    assert!(matches!(report.attempts[0].failures.as_slice(), [failure]
+        if failure.path == raw(b"socket") && matches!(failure.kind, FailureKind::Special(_))));
+    let options = Options {
+        exclusions: Exclusions::exact([b"socket"]).unwrap(),
+        ..Options::default()
+    };
+    assert!(lab.scan(&options).unwrap().manifest.entries().is_empty());
+}
+
+#[test]
+fn core_name_collision_checks_apply_on_request() {
+    let lab = Lab::new();
+    fs::write(lab.source.join("A"), b"one").unwrap();
+    fs::write(lab.source.join("a"), b"two").unwrap();
+    assert_eq!(
+        lab.scan(&Options::default())
+            .unwrap()
+            .manifest
+            .entries()
+            .len(),
+        2
+    );
+    let options = Options {
+        names: NamingRules {
+            comparison: NameComparison::AsciiCaseInsensitive,
+            require_utf8: false,
+        },
+        ..Options::default()
+    };
+    let Err(ScanError::Failed {
+        reason: FailedCapture::Rejected,
+        report,
+    }) = lab.scan(&options)
+    else {
+        panic!("expected collision")
+    };
+    assert_eq!(report.attempts[0].failures.len(), 2);
+    assert!(
+        report.attempts[0]
+            .failures
+            .iter()
+            .all(|failure| matches!(failure.kind, FailureKind::NameCollision))
+    );
+}
+
+#[test]
+fn rejects_staging_inside_source_before_creating_output() {
+    let lab = Lab::new();
+    let err = scan(
+        &LinuxLive,
+        &lab.source,
+        &lab.source,
+        &Options::default(),
+        &Samples::default(),
+        &Samples::default(),
+        &mut FixtureNames,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        ScanError::Failed {
+            reason: FailedCapture::Rejected,
+            ..
+        }
+    ));
+    assert_eq!(fs::read_dir(&lab.source).unwrap().count(), 0);
+}
+
+#[derive(Clone, Copy, Default)]
+enum Inject {
+    #[default]
+    None,
+    Mount,
+    TooLarge,
+    XattrsUnsupported,
+    MetadataOnly,
+    Coalesced,
+    MissingStream,
+}
+
+type Hook<'a> = &'a dyn Fn(usize, &[u8]);
+
+struct Instrumented<'a> {
+    acquisitions: Cell<usize>,
+    hook: Hook<'a>,
+    inject: Inject,
+}
+
+impl<'a> Provider for Instrumented<'a> {
+    type View = InstrumentedView<'a>;
+
+    fn capabilities(&self) -> Capabilities {
+        let mut capabilities = LinuxLive.capabilities();
+        if matches!(self.inject, Inject::XattrsUnsupported) {
+            capabilities.birth_time = false;
+        }
+        capabilities
+    }
+
+    fn acquire(&self, path: &Path) -> Result<Self::View, PlatformError> {
+        let attempt = self.acquisitions.get() + 1;
+        self.acquisitions.set(attempt);
+        Ok(InstrumentedView {
+            root: LinuxLive.acquire(path)?,
+            attempt,
+            hook: self.hook,
+            inject: self.inject,
+        })
+    }
+}
+
+struct InstrumentedView<'a> {
+    root: LinuxRoot,
+    attempt: usize,
+    hook: Hook<'a>,
+    inject: Inject,
+}
+
+impl<'a> AcquiredView for InstrumentedView<'a> {
+    type Node = InstrumentedNode<'a>;
+
+    fn root(&self) -> Result<Self::Node, PlatformError> {
+        Ok(InstrumentedNode {
+            node: self.root.root()?,
+            name: Vec::new(),
+            attempt: self.attempt,
+            hook: self.hook,
+            inject: self.inject,
+        })
+    }
+
+    fn check_staging(&self, path: &Path) -> Result<(), PlatformError> {
+        self.root.check_staging(path)
+    }
+
+    fn watch(&self, node: &Self::Node, stamp: &Stamp) -> Result<(), PlatformError> {
+        self.root.watch(&node.node, stamp)
+    }
+
+    fn changes(
+        &self,
+    ) -> Result<std::collections::BTreeSet<dirt_capture::RelativePath>, PlatformError> {
+        if matches!(self.inject, Inject::MetadataOnly) {
+            Ok(std::collections::BTreeSet::new())
+        } else {
+            self.root.changes()
+        }
+    }
+
+    fn trusted_xattrs_visible(&self) -> bool {
+        self.root.trusted_visible()
+    }
+}
+
+struct InstrumentedNode<'a> {
+    node: Node,
+    name: Vec<u8>,
+    attempt: usize,
+    hook: Hook<'a>,
+    inject: Inject,
+}
+
+impl SourceEntry for InstrumentedNode<'_> {
+    fn stamp(&self) -> Result<Stamp, PlatformError> {
+        let mut stat = self.node.stamp()?;
+        if self.name == b"injected" {
+            match self.inject {
+                Inject::Mount => stat.mount = stat.mount.wrapping_add(1),
+                Inject::TooLarge => stat.size = 1 << 62,
+                _ => {}
+            }
+        }
+        if self.name == b"a" && matches!(self.inject, Inject::Coalesced) {
+            let fixed = Timestamp {
+                seconds: 0,
+                nanoseconds: 0,
+            };
+            stat.mtime = fixed;
+            stat.ctime = fixed;
+        }
+        Ok(stat)
+    }
+
+    fn names(&self) -> Result<Vec<Vec<u8>>, PlatformError> {
+        self.node.names()
+    }
+
+    fn child(&self, name: &[u8]) -> Result<Self, PlatformError> {
+        Ok(Self {
+            node: self.node.child(name)?,
+            name: name.to_vec(),
+            attempt: self.attempt,
+            hook: self.hook,
+            inject: self.inject,
+        })
+    }
+
+    fn target(&self) -> Result<Vec<u8>, PlatformError> {
+        self.node.target()
+    }
+
+    fn xattrs(&self, trusted: bool) -> Result<XattrRead, Vec<PlatformError>> {
+        if self.name == b"injected" && matches!(self.inject, Inject::XattrsUnsupported) {
+            return Ok(XattrRead {
+                limits: vec![Limit::XattrsUnsupported {
+                    path: PathBuf::from("injected"),
+                }],
+                ..XattrRead::default()
+            });
+        }
+        self.node.xattrs(trusted)
+    }
+
+    fn birth_time(&self) -> Option<Timestamp> {
+        self.node.birth_time()
+    }
+
+    fn stream(
+        &self,
+        before: &Stamp,
+        consume: &mut dyn FnMut(&mut dyn Read) -> io::Result<()>,
+    ) -> Result<(), PlatformError> {
+        if matches!(self.inject, Inject::MissingStream) {
+            return Ok(());
+        }
+        if self.name == b"a" && matches!(self.inject, Inject::Coalesced) {
+            self.node.stream(&self.node.stamp()?, consume)?;
+        } else {
+            self.node.stream(before, consume)?;
+        }
+        (self.hook)(self.attempt, &self.name);
+        Ok(())
+    }
+}
+
+fn inject(mode: Inject, hook: Hook<'_>) -> Instrumented<'_> {
+    Instrumented {
+        acquisitions: Cell::new(0),
+        hook,
+        inject: mode,
+    }
+}
+
+#[test]
+fn refuses_different_mount_id_even_on_same_device() {
+    let lab = Lab::new();
+    fs::create_dir(lab.source.join("injected")).unwrap();
+    fs::write(lab.source.join("injected/child"), b"fixture").unwrap();
+    let never_read = |_, _: &[u8]| panic!("mounted child was opened");
+    let provider = inject(Inject::Mount, &never_read);
+    let Err(ScanError::Failed {
+        reason: FailedCapture::Rejected,
+        report,
+    }) = lab.with(&provider, &Options::default(), &Samples::default())
+    else {
+        panic!("expected mount refusal")
+    };
+    assert!(matches!(report.attempts[0].failures.as_slice(), [failure]
+        if failure.path == raw(b"injected") && matches!(failure.kind, FailureKind::Mount { root, entry } if root != entry)));
+    let options = Options {
+        exclusions: Exclusions::exact([b"injected"]).unwrap(),
+        ..Options::default()
+    };
+    assert!(
+        lab.with(&provider, &options, &Samples::default())
+            .unwrap()
+            .manifest
+            .entries()
+            .is_empty()
+    );
+}
+
+#[test]
+fn space_preflight_refuses_before_the_first_payload_read() {
+    let lab = Lab::new();
+    fs::write(lab.source.join("injected"), b"fixture").unwrap();
+    let never_read = |_, _: &[u8]| panic!("payload read without enough staging space");
+    let provider = inject(Inject::TooLarge, &never_read);
+    assert!(
+        matches!(lab.with(&provider, &Options::default(), &Samples::default()),
+        Err(ScanError::Failed { reason: FailedCapture::Space { required, available }, .. })
+        if required == 1 << 62 && required > available)
+    );
+    assert_eq!(fs::read_dir(&lab.root).unwrap().count(), 1);
+}
+
+#[test]
+fn unsupported_fields_and_observations_are_declared() {
+    let lab = Lab::new();
+    fs::write(lab.source.join("injected"), b"fixture").unwrap();
+    let provider = inject(Inject::XattrsUnsupported, &|_, _| {});
+    let capture = lab
+        .with(&provider, &Options::default(), &Samples::default())
+        .unwrap();
+    assert_eq!(
+        capture.observations.birth_times,
+        ObservationTable::Unsupported
+    );
+    assert!(
+        capture
+            .report
+            .limits
+            .contains(&DeclaredLimit::BirthTimesUnavailable)
+    );
+    assert_eq!(capture.manifest.entries()[0].metadata.xattrs, None);
+    assert!(
+        capture
+            .report
+            .limits
+            .contains(&DeclaredLimit::Platform(Limit::XattrsUnsupported {
+                path: PathBuf::from("injected")
+            }))
+    );
+}
+
+fn mutations(edit: impl Fn(&Path), expected: &[&[u8]], mode: Inject) {
+    let lab = Lab::new();
+    fs::write(lab.source.join("a"), b"first").unwrap();
+    fs::write(lab.source.join("b"), b"first").unwrap();
+    let hook = |_, name: &[u8]| {
+        if name == b"b" {
+            edit(&lab.source);
+        }
+    };
+    let provider = inject(mode, &hook);
+    let options = Options {
+        retries: 0,
+        ..Options::default()
+    };
+    let Err(ScanError::Failed {
+        reason: FailedCapture::Mutated { paths },
+        report,
+    }) = lab.with(&provider, &options, &Samples::default())
+    else {
+        panic!("expected mutation")
+    };
+    for path in expected {
+        assert!(paths.contains(&raw(path)), "missing path in {paths:?}");
+        assert!(report.attempts[0].changed.contains(&raw(path)));
+    }
+    assert_eq!(fs::read_dir(&lab.root).unwrap().count(), 1);
+}
+
+#[test]
+fn detects_same_size_and_restored_mtime_on_a_file_already_read() {
+    mutations(
+        |root| {
+            let path = root.join("a");
+            // Ext4 on some kernels coalesces ctime within a clock tick.
+            // Advance to a new filesystem tick using a sibling probe outside the view.
+            let probe = root.parent().unwrap().join("clock-probe");
+            let old = fs::metadata(&path).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                fs::write(&probe, b"tick").unwrap();
+                let now = fs::metadata(&probe).unwrap();
+                if (now.ctime(), now.ctime_nsec()) > (old.ctime(), old.ctime_nsec()) {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "filesystem clock did not advance"
+                );
+            }
+            fs::remove_file(probe).unwrap();
+            fs::write(&path, b"other").unwrap();
+            dirt_platform::set_mtime(
+                &path,
+                Timestamp {
+                    seconds: old.mtime(),
+                    nanoseconds: u32::try_from(old.mtime_nsec()).unwrap(),
+                },
+            )
+            .unwrap();
+            let changed = fs::metadata(path).unwrap();
+            assert_eq!(
+                (old.len(), old.mtime(), old.mtime_nsec()),
+                (changed.len(), changed.mtime(), changed.mtime_nsec())
+            );
+            assert_ne!(
+                (old.ctime(), old.ctime_nsec()),
+                (changed.ctime(), changed.ctime_nsec())
+            );
+        },
+        &[b"a"],
+        Inject::MetadataOnly,
+    );
+}
+
+#[test]
+fn notifications_catch_writes_when_timestamps_coalesce() {
+    mutations(
+        |root| fs::write(root.join("a"), b"other").unwrap(),
+        &[b"a"],
+        Inject::Coalesced,
+    );
+}
+
+#[test]
+fn a_provider_must_supply_the_payload_stream() {
+    let lab = Lab::new();
+    fs::write(lab.source.join("file"), b"payload").unwrap();
+    let provider = inject(Inject::MissingStream, &|_, _| {});
+    let Err(ScanError::Failed {
+        reason: FailedCapture::Rejected,
+        report,
+    }) = lab.with(&provider, &Options::default(), &Samples::default())
+    else {
+        panic!("expected missing stream to fail capture")
+    };
+    assert!(matches!(report.attempts[0].failures.as_slice(), [failure]
+        if failure.path == raw(b"file") && matches!(failure.kind, FailureKind::ProviderContract(_))));
+}
+
+#[test]
+fn detects_create_delete_and_rename() {
+    mutations(
+        |root| fs::write(root.join("new"), b"fixture").unwrap(),
+        &[b"new"],
+        Inject::None,
+    );
+    mutations(
+        |root| fs::remove_file(root.join("a")).unwrap(),
+        &[b"a"],
+        Inject::None,
+    );
+    mutations(
+        |root| fs::rename(root.join("a"), root.join("renamed")).unwrap(),
+        &[b"a", b"renamed"],
+        Inject::None,
+    );
+}
+
+#[test]
+fn detects_xattr_change_on_a_file_already_read() {
+    mutations(
+        |root| dirt_platform::set_xattr(&root.join("a"), b"user.fixture", b"new").unwrap(),
+        &[b"a"],
+        Inject::None,
+    );
+}
+
+#[test]
+fn retries_multi_file_generation_with_the_original_capture_start() {
+    let lab = Lab::new();
+    for name in ["a", "b"] {
+        fs::write(lab.source.join(name), b"one").unwrap();
+    }
+    let hook = |attempt, name: &[u8]| {
+        if attempt == 1 && name == b"a" {
+            for entry in ["a", "b"] {
+                fs::write(lab.source.join(entry), b"two").unwrap();
+            }
+        }
+    };
+    let provider = inject(Inject::None, &hook);
+    let samples = Samples::default();
+    let capture = lab.with(&provider, &Options::default(), &samples).unwrap();
+    assert_eq!(provider.acquisitions.get(), 2);
+    assert_eq!(samples.calls.get(), 1);
+    assert_eq!(capture.report.attempts.len(), 2);
+    for path in [b"a", b"b"] {
+        assert!(capture.report.attempts[0].changed.contains(&raw(path)));
+    }
+    assert!(capture.report.attempts[1].changed.is_empty());
+    assert_eq!(capture.start.captured(), capture.report.started);
+    assert_eq!(capture.report.attempts[0].started.nanoseconds, 0);
+    assert_eq!(capture.report.attempts[1].started.nanoseconds, 2);
+    assert_eq!(capture.report.finished.nanoseconds, 3);
+    let record = capture
+        .record(DatasetId::from_random_bytes([2; 16]), vec![])
+        .unwrap();
+    assert_eq!(record.id(), capture.report.id);
+    for entry in capture.manifest.entries() {
+        let EntryKind::RegularFile { digest, .. } = &entry.kind else {
+            panic!("expected file")
+        };
+        assert_eq!(
+            fs::read(capture.spool.blob_path(digest).unwrap()).unwrap(),
+            b"two"
+        );
+    }
+    assert_eq!(fs::read_dir(&lab.root).unwrap().count(), 2);
+}
+
+#[test]
+fn exhaustion_preserves_one_id_and_reports_all_attempt_paths() {
+    let lab = Lab::new();
+    fs::write(lab.source.join("a"), b"start").unwrap();
+    let hook = |attempt, _: &[u8]| {
+        fs::write(lab.source.join(format!("new-{attempt}")), b"fixture").unwrap();
+    };
+    // Run the hook only for the original file. The other files remain stable.
+    let hook_only_a = |attempt, name: &[u8]| {
+        if name == b"a" {
+            hook(attempt, name);
+        }
+    };
+    let provider = inject(Inject::None, &hook_only_a);
+    let samples = Samples::default();
+    let options = Options {
+        retries: 1,
+        ..Options::default()
+    };
+    let Err(ScanError::Failed {
+        reason: FailedCapture::Mutated { paths },
+        report,
+    }) = lab.with(&provider, &options, &samples)
+    else {
+        panic!("expected exhaustion")
+    };
+    assert_eq!(samples.calls.get(), 1);
+    assert_eq!(report.attempts.len(), 2);
+    assert!(paths.contains(&raw(b"new-1")));
+    assert!(paths.contains(&raw(b"new-2")));
+    assert_eq!(fs::read_dir(&lab.root).unwrap().count(), 1);
+}
+
+fn peak_kib() -> u64 {
+    fs::read_to_string("/proc/self/status")
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))
+        .unwrap()
+        .split_ascii_whitespace()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+#[test]
+fn large_sparse_spool_remains_bounded() {
+    const SIZE: u64 = 96 * 1024 * 1024;
+    if env::var_os("DIRT_CAPTURE_MEMORY_CHILD").is_none() {
+        let child = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "large_sparse_spool_remains_bounded",
+                "--nocapture",
+            ])
+            .env("DIRT_CAPTURE_MEMORY_CHILD", "1")
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "{}",
+            String::from_utf8_lossy(&child.stdout)
+        );
+        println!("{}", String::from_utf8_lossy(&child.stdout));
+        return;
+    }
+    let lab = Lab::new();
+    File::create_new(lab.source.join("sparse"))
+        .unwrap()
+        .set_len(SIZE)
+        .unwrap();
+    let baseline = peak_kib();
+    let capture = lab.scan(&Options::default()).unwrap();
+    let peak = peak_kib();
+    assert!(
+        peak.saturating_sub(baseline) < 16 * 1024,
+        "baseline={baseline} KiB, peak={peak} KiB"
+    );
+    println!("96 MiB logical input, VmHWM before={baseline} KiB, after={peak} KiB");
+    let EntryKind::RegularFile { size, digest } = &capture.manifest.entries()[0].kind else {
+        panic!("expected sparse file")
+    };
+    assert_eq!(*size, SIZE);
+    let blob = fs::metadata(capture.spool.blob_path(digest).unwrap()).unwrap();
+    assert_eq!(blob.len(), SIZE);
+    assert!(blob.blocks() * 512 < SIZE / 2);
+}
+
+#[test]
+fn acquires_a_readable_file_held_open_with_an_advisory_lock() {
+    let lab = Lab::new();
+    let path = lab.source.join("locked");
+    fs::write(&path, b"fixture").unwrap();
+    let held_open = File::open(&path).unwrap();
+    held_open.lock().unwrap();
+    let capture = lab.scan(&Options::default()).unwrap();
+    assert!(
+        matches!(&capture.manifest.entries()[0].kind, EntryKind::RegularFile { size: 7, digest }
+        if fs::read(capture.spool.blob_path(digest).unwrap()).unwrap() == b"fixture")
+    );
+    held_open.unlock().unwrap();
+}
+
+#[test]
+#[ignore = "requires unprivileged user and mount namespaces and util-linux"]
+fn real_same_device_bind_mount_is_refused() {
+    const CHILD: &str = "DIRT_CAPTURE_BIND_FIXTURE";
+    if let Some(path) = env::var_os(CHILD) {
+        let root = PathBuf::from(path);
+        let source = root.join("source");
+        assert_eq!(
+            fs::metadata(&source).unwrap().dev(),
+            fs::metadata(source.join("mounted")).unwrap().dev()
+        );
+        let result = scan(
+            &LinuxLive,
+            &source,
+            &root,
+            &Options::default(),
+            &Samples::default(),
+            &Samples::default(),
+            &mut FixtureNames,
+        );
+        let Err(ScanError::Failed {
+            reason: FailedCapture::Rejected,
+            report,
+        }) = result
+        else {
+            panic!("expected a mount refusal")
+        };
+        assert!(matches!(report.attempts[0].failures.as_slice(), [failure]
+            if failure.path == raw(b"mounted") && matches!(failure.kind, FailureKind::Mount { root, entry } if root != entry)));
+        return;
+    }
+    let lab = Lab::new();
+    fs::create_dir(lab.source.join("mounted")).unwrap();
+    fs::create_dir(lab.root.join("other")).unwrap();
+    fs::write(lab.root.join("other/child"), b"fixture").unwrap();
+    let result = Command::new("unshare")
+        .args(["--user", "--map-root-user", "--mount", "--propagation", "private", "--", "sh", "-eu", "-c"])
+        .arg("mount --bind \"$1/other\" \"$1/source/mounted\"\nexec \"$2\" --ignored --exact real_same_device_bind_mount_is_refused")
+        .arg("dirt-capture-mount-test")
+        .arg(&lab.root)
+        .arg(env::current_exe().unwrap())
+        .env(CHILD, &lab.root)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[test]
+fn pinned_symlink_reads_the_original_target_and_its_own_xattrs() {
+    let lab = Lab::new();
+    let target = lab.source.join("target");
+    fs::write(&target, b"payload").unwrap();
+    dirt_platform::set_xattr(&target, b"user.fixture", b"target-only").unwrap();
+    let path = lab.source.join("link");
+    symlink("target", &path).unwrap();
+    let acquired = LinuxRoot::open(&lab.source).unwrap();
+    let root = acquired.root().unwrap();
+    let node = root.child(b"link").unwrap();
+    fs::remove_file(&path).unwrap();
+    symlink("other", &path).unwrap();
+    assert_eq!(node.target().unwrap(), b"target");
+    assert!(node.xattrs(false).unwrap().attributes.is_empty());
+    assert_eq!(root.child(b"link").unwrap().target().unwrap(), b"other");
+}

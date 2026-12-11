@@ -1,0 +1,423 @@
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
+    fs::{self as std_fs, File},
+    io::{self, Read},
+    mem::MaybeUninit,
+    os::unix::ffi::OsStrExt,
+    path::{Component, Path, PathBuf},
+};
+
+use dirt_core::manifest::{Ownership, Timestamp, UnsupportedKind};
+use rustix::{
+    fs::{self, AtFlags, Dir, FileType, Mode, OFlags, StatxFlags, inotify},
+    io::Errno,
+};
+
+use super::{PIN, copy, proc_path, trusted_xattrs_visible, xattrs};
+use crate::{
+    Field, PlatformError, XattrRead, filesystem_error,
+    source::{Kind, RelativePath, Stamp},
+};
+
+const DIRECTORY: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+
+/// The root's parent and name are retained to check its binding throughout an attempt.
+pub struct LinuxRoot {
+    parent: File,
+    name: std::ffi::OsString,
+    initial: Stamp,
+    root: Node,
+    trusted_visible: bool,
+    watch: File,
+    watched: RefCell<BTreeMap<i32, BTreeSet<RelativePath>>>,
+}
+
+impl LinuxRoot {
+    /// # Errors
+    /// Fails if any component cannot be pinned without following symlinks.
+    pub fn open(path: &Path) -> Result<Self, PlatformError> {
+        let (parent, name) = if let Some(name) = path.file_name() {
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            (parent, name)
+        } else if matches!(path.as_os_str().as_bytes(), b"." | b"/")
+            || path.components().eq([std::path::Component::CurDir])
+        {
+            (path, OsStr::new("."))
+        } else {
+            return Err(filesystem_error(
+                "open root",
+                path,
+                Field::Entry,
+                Errno::INVAL,
+            ));
+        };
+        let parent = copy::directory(parent, PIN | OFlags::DIRECTORY)?;
+        let root = Node::pin(&parent, name, PathBuf::from("."))?;
+        let initial = root.stamp()?;
+        if initial.kind != Kind::Directory {
+            return Err(filesystem_error(
+                "open root",
+                path,
+                Field::Entry,
+                Errno::NOTDIR,
+            ));
+        }
+        Ok(Self {
+            parent,
+            name: name.to_owned(),
+            initial,
+            root,
+            trusted_visible: trusted_xattrs_visible(),
+            watch: inotify::init(inotify::CreateFlags::CLOEXEC | inotify::CreateFlags::NONBLOCK)
+                .map(File::from)
+                .map_err(|error| {
+                    filesystem_error("initialize change watch", path, Field::Entry, error)
+                })?,
+            watched: RefCell::default(),
+        })
+    }
+
+    /// # Errors
+    /// Fails if the root can no longer be pinned or its identity has changed.
+    pub fn root(&self) -> Result<Node, PlatformError> {
+        let root = Node::pin(&self.parent, &self.name, PathBuf::from("."))
+            .map_err(|e| disappeared(e, Path::new(".")))?;
+        let current = root.stamp()?;
+        if (current.device, current.inode, current.mount)
+            != (self.initial.device, self.initial.inode, self.initial.mount)
+        {
+            return Err(PlatformError::ChangedEntry { path: root.path });
+        }
+        let fd = self.root.fd.try_clone().map_err(|error| {
+            filesystem_error("duplicate root handle", &root.path, Field::Entry, error)
+        })?;
+        Ok(Node {
+            fd,
+            path: root.path,
+        })
+    }
+
+    /// Watch a directory or multiply linked inode through its pinned handle.
+    /// # Errors
+    /// Fails if the kernel refuses the watch.
+    pub fn watch(&self, node: &Node, stamp: &Stamp) -> Result<(), PlatformError> {
+        use inotify::WatchFlags as Flags;
+
+        if stamp.kind != Kind::Directory && stamp.links < 2 {
+            return Ok(());
+        }
+        let mask = Flags::MODIFY
+            | Flags::ATTRIB
+            | Flags::CREATE
+            | Flags::DELETE
+            | Flags::MOVED_FROM
+            | Flags::MOVED_TO
+            | Flags::DELETE_SELF
+            | Flags::MOVE_SELF;
+        let id = inotify::add_watch(&self.watch, proc_path(&node.fd), mask).map_err(|error| {
+            filesystem_error("register change watch", &node.path, Field::Entry, error)
+        })?;
+        let path = node
+            .path
+            .components()
+            .filter_map(|component| match component {
+                Component::Normal(name) => Some(name.as_bytes().to_vec()),
+                _ => None,
+            })
+            .collect();
+        self.watched
+            .borrow_mut()
+            .entry(id)
+            .or_default()
+            .insert(path);
+        Ok(())
+    }
+
+    /// Drain pending changes. Event loss is treated as an unstable attempt.
+    /// # Errors
+    /// Fails on event loss, a continuously busy queue, or a read error.
+    pub fn changes(&self) -> Result<BTreeSet<RelativePath>, PlatformError> {
+        let mut bytes = [MaybeUninit::uninit(); 4096];
+        let mut reader = inotify::Reader::new(&self.watch, &mut bytes);
+        let watched = self.watched.borrow();
+        let mut changes = BTreeSet::new();
+        for _ in 0..65_536 {
+            let event = match reader.next() {
+                Ok(event) => event,
+                Err(Errno::AGAIN) => return Ok(changes),
+                Err(Errno::INTR) => continue,
+                Err(error) => {
+                    return Err(filesystem_error(
+                        "read change events",
+                        Path::new("."),
+                        Field::Entry,
+                        error,
+                    ));
+                }
+            };
+            if event.events().contains(inotify::ReadFlags::QUEUE_OVERFLOW) {
+                break;
+            }
+            for binding in watched.get(&event.wd()).into_iter().flatten() {
+                let mut path = binding.clone();
+                if let Some(name) = event.file_name() {
+                    path.push(name.to_bytes().to_vec());
+                }
+                changes.insert(path);
+            }
+        }
+        Err(PlatformError::CaptureWatchOverflow)
+    }
+
+    #[must_use]
+    pub fn trusted_visible(&self) -> bool {
+        self.trusted_visible
+    }
+}
+
+/// A pinned entry. Opening an `O_PATH` handle cannot activate a device or FIFO.
+pub struct Node {
+    fd: File,
+    path: PathBuf,
+}
+
+impl Node {
+    fn pin(parent: &File, name: &OsStr, path: PathBuf) -> Result<Self, PlatformError> {
+        let fd = fs::openat(parent, name, PIN, Mode::empty())
+            .map(File::from)
+            .map_err(|error| filesystem_error("pin", &path, Field::Entry, error))?;
+        Ok(Self { fd, path })
+    }
+
+    /// # Errors
+    /// Fails if the child cannot be pinned or the name is invalid.
+    pub fn child(&self, name: &[u8]) -> Result<Self, PlatformError> {
+        if name.is_empty()
+            || matches!(name, b"." | b"..")
+            || name.contains(&b'/')
+            || name.contains(&0)
+        {
+            return Err(filesystem_error(
+                "pin child",
+                &self.path,
+                Field::Entry,
+                Errno::INVAL,
+            ));
+        }
+        let name = OsStr::from_bytes(name);
+        let path = self.path.join(name);
+        Self::pin(&self.fd, name, path.clone()).map_err(|error| disappeared(error, &path))
+    }
+
+    /// # Errors
+    /// Fails if mandatory metadata or the mount ID is unavailable.
+    pub fn stamp(&self) -> Result<Stamp, PlatformError> {
+        self.stamp_of(&self.fd, Field::Entry)
+    }
+
+    fn stamp_of(&self, fd: &File, field: Field) -> Result<Stamp, PlatformError> {
+        let stat = statx(fd, StatxFlags::BASIC_STATS | StatxFlags::MNT_ID).map_err(|err| {
+            filesystem_error("stat required metadata and mount", &self.path, field, err)
+        })?;
+        let mode = u32::from(stat.stx_mode);
+        Ok(Stamp {
+            device: (u64::from(stat.stx_dev_major) << 32) | u64::from(stat.stx_dev_minor),
+            inode: stat.stx_ino,
+            mount: stat.stx_mnt_id,
+            links: u64::from(stat.stx_nlink),
+            kind: match FileType::from_raw_mode(mode) {
+                FileType::Directory => Kind::Directory,
+                FileType::RegularFile => Kind::File,
+                FileType::Symlink => Kind::Symlink,
+                FileType::Fifo => Kind::Special(UnsupportedKind::Fifo),
+                FileType::Socket => Kind::Special(UnsupportedKind::Socket),
+                FileType::CharacterDevice | FileType::BlockDevice => {
+                    Kind::Special(UnsupportedKind::Device)
+                }
+                FileType::Unknown => Kind::Special(UnsupportedKind::Other),
+            },
+            size: stat.stx_size,
+            mode: mode & 0o7777,
+            mtime: Timestamp {
+                seconds: stat.stx_mtime.tv_sec,
+                nanoseconds: stat.stx_mtime.tv_nsec,
+            },
+            ctime: Timestamp {
+                seconds: stat.stx_ctime.tv_sec,
+                nanoseconds: stat.stx_ctime.tv_nsec,
+            },
+            owner: Ownership {
+                uid: stat.stx_uid,
+                gid: stat.stx_gid,
+            },
+        })
+    }
+
+    /// # Errors
+    /// Fails if the directory cannot be opened or enumerated.
+    pub fn names(&self) -> Result<Vec<Vec<u8>>, PlatformError> {
+        let entry_error = |e| filesystem_error("enumerate", &self.path, Field::Entry, e);
+        let readable = fs::openat(&self.fd, ".", DIRECTORY, Mode::empty()).map_err(entry_error)?;
+        let entries = Dir::new(readable).map_err(entry_error)?;
+        let mut names = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(entry_error)?;
+            let name = entry.file_name().to_bytes();
+            if !matches!(name, b"." | b"..") {
+                names.push(name.to_vec());
+            }
+        }
+        names.sort_unstable();
+        Ok(names)
+    }
+
+    /// # Errors
+    /// Fails if the link's bytes cannot be read from its handle.
+    pub fn target(&self) -> Result<Vec<u8>, PlatformError> {
+        fs::readlinkat(&self.fd, "", Vec::new())
+            .map(std::ffi::CString::into_bytes)
+            .map_err(|e| filesystem_error("read symlink", &self.path, Field::Content, e))
+    }
+
+    /// # Errors
+    /// Fails on inaccessible required xattrs on the pinned inode.
+    pub fn xattrs(&self, trusted_visible: bool) -> Result<XattrRead, Vec<PlatformError>> {
+        // Following the procfs magic link jumps directly to the pinned dentry.
+        // A pinned symlink stays a symlink, even if its source name is replaced.
+        xattrs::read_all(
+            xattrs::Target::Pinned(&proc_path(&self.fd)),
+            &self.path,
+            trusted_visible,
+        )
+    }
+
+    /// Returns the optional birth time on the pinned inode.
+    #[must_use]
+    pub fn birth_time(&self) -> Option<Timestamp> {
+        statx(&self.fd, StatxFlags::BTIME)
+            .ok()
+            .map(|stat| Timestamp {
+                seconds: stat.stx_btime.tv_sec,
+                nanoseconds: stat.stx_btime.tv_nsec,
+            })
+    }
+
+    /// # Errors
+    /// Fails on an unreadable file, a changed inode, or a reader error.
+    pub fn stream(
+        &self,
+        before: &Stamp,
+        consume: &mut dyn FnMut(&mut dyn Read) -> io::Result<()>,
+    ) -> Result<(), PlatformError> {
+        let content_error = |e| filesystem_error("read payload", &self.path, Field::Content, e);
+        if before.kind != Kind::File || self.stamp()? != *before {
+            return Err(PlatformError::ChangedEntry {
+                path: self.path.clone(),
+            });
+        }
+        let mut file = fs::open(
+            proc_path(&self.fd),
+            OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map(File::from)
+        .map_err(|e| content_error(e.into()))?;
+        let check = |file: &File| {
+            if self.stamp_of(file, Field::Content)? == *before {
+                Ok(())
+            } else {
+                Err(PlatformError::ChangedEntry {
+                    path: self.path.clone(),
+                })
+            }
+        };
+        check(&file)?;
+        let result = consume(&mut file);
+        check(&file)?;
+        result.map_err(content_error)
+    }
+}
+
+fn statx(fd: &File, flags: StatxFlags) -> Result<fs::Statx, Errno> {
+    let stat = fs::statx(
+        fd,
+        "",
+        AtFlags::EMPTY_PATH | AtFlags::SYMLINK_NOFOLLOW,
+        flags,
+    )?;
+    if stat.stx_mask & flags.bits() == flags.bits() {
+        Ok(stat)
+    } else {
+        Err(Errno::OPNOTSUPP)
+    }
+}
+
+fn disappeared(error: PlatformError, path: &Path) -> PlatformError {
+    if matches!(&error, PlatformError::Filesystem { source, .. } if source.kind() == io::ErrorKind::NotFound)
+    {
+        PlatformError::ChangedEntry {
+            path: path.to_owned(),
+        }
+    } else {
+        error
+    }
+}
+
+/// Private attempt storage. Drop removes only the directory created here.
+#[derive(Debug)]
+pub struct Stage(PathBuf);
+
+impl Stage {
+    /// # Errors
+    /// Fails if the staging parent cannot be checked or is inside the source.
+    pub fn check_parent(parent: &Path, source: &Node) -> Result<(), PlatformError> {
+        let fd = copy::directory(parent, PIN | OFlags::DIRECTORY)?;
+        copy::ensure_outside_source(&source.fd, &fd, &source.path, parent)
+    }
+
+    /// # Errors
+    /// Fails if the parent cannot hold a new private directory.
+    pub fn new(parent: &Path) -> Result<Self, PlatformError> {
+        let fd = copy::directory(parent, PIN | OFlags::DIRECTORY)?;
+        let stage_error = |e| filesystem_error("create staging", parent, Field::Content, e);
+        for _ in 0..8 {
+            let mut random = [0; 16];
+            super::random_bytes(&mut random)?;
+            let name = format!(".dirt-capture-{:032x}", u128::from_ne_bytes(random));
+            match fs::mkdirat(&fd, &name, Mode::RWXU) {
+                Ok(()) => return Ok(Self(parent.join(name))),
+                Err(Errno::EXIST) => {}
+                Err(error) => return Err(stage_error(error)),
+            }
+        }
+        Err(stage_error(Errno::EXIST))
+    }
+
+    /// # Errors
+    /// Fails if free-space information is unavailable or overflows.
+    pub fn available(&self) -> io::Result<u64> {
+        let stat = fs::statvfs(&self.0)?;
+        stat.f_bavail
+            .checked_mul(stat.f_frsize)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        let _ = std_fs::remove_dir_all(&self.0);
+    }
+}

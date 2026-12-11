@@ -14,6 +14,7 @@ use rustix::{
 use crate::{Field, PlatformError, filesystem_error};
 
 mod copy;
+pub(crate) mod source;
 mod xattrs;
 
 // A trailing slash makes Linux resolve a symlink as a directory before a

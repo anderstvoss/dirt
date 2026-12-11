@@ -10,10 +10,10 @@ use dirt_core::manifest::Timestamp;
 
 use crate::{
     Error, Exit, PasswordSource, SnapshotId,
-    acquire::Scratch,
     allowlist::{self, Snapshot},
     json::{self, Value},
     namespace::{self, Mount},
+    scratch::Scratch,
     time,
 };
 

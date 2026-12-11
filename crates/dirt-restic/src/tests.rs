@@ -558,7 +558,8 @@ fn opaque_staging_materialization_and_offline_recovery() {
     let store = lab.0.join("store");
     fs::create_dir(&store).unwrap();
     let data = store.join("data");
-    layout::stage(&source, &data, &blobs).unwrap();
+    let capture = scan_fixture(&source, &lab.0);
+    layout::stage(&capture.spool, &data, &blobs).unwrap();
     layout::neutralize(&data).unwrap();
     let hex = blobs.keys().next().unwrap();
     let blob = layout::blob_path(&data, hex).unwrap();
@@ -626,12 +627,45 @@ fn opaque_staging_materialization_and_offline_recovery() {
             .unwrap()
             .is_match()
     );
+}
 
+fn scan_fixture(source: &Path, parent: &Path) -> dirt_capture::Scanned {
+    dirt_capture::scan(
+        &dirt_capture::LinuxLive,
+        source,
+        parent,
+        &dirt_capture::Options::default(),
+        &dirt_platform::OsClock,
+        &dirt_platform::OsRandom,
+        &mut dirt_platform::OsNameResolver::default(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn spool_blobs_must_exist_and_match_their_digest() {
+    let lab = Scratch::new(&env::temp_dir()).unwrap();
+    let (source, manifest) = materialization_fixture(&lab.0);
+    let capture = scan_fixture(&source, &lab.0);
+    let blobs = layout::blobs(&manifest).unwrap();
     let invalid = lab.0.join("incorrect");
-    fs::write(source.join("duplicate"), b"bad payload!").unwrap();
+    let digest = manifest
+        .entries()
+        .iter()
+        .find_map(|entry| match &entry.kind {
+            EntryKind::RegularFile { size, digest } if *size != 0 => Some(digest),
+            _ => None,
+        })
+        .unwrap();
+    fs::write(capture.spool.blob_path(digest).unwrap(), b"bad payload!").unwrap();
     assert!(matches!(
-        layout::stage(&source, &invalid, &blobs),
+        layout::stage(&capture.spool, &invalid, &blobs),
         Err(Error::BlobDigest { .. })
+    ));
+    fs::remove_file(capture.spool.blob_path(digest).unwrap()).unwrap();
+    assert!(matches!(
+        layout::stage(&capture.spool, &lab.0.join("missing"), &blobs),
+        Err(Error::MissingSpoolBlob(_))
     ));
 }
 

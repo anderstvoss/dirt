@@ -52,6 +52,7 @@ fn unix_timestamp(time: SystemTime) -> Timestamp {
 }
 
 /// Identity and time for a new capture, sampled before acquiring its source.
+#[derive(Clone, Copy, Debug)]
 pub struct CaptureStart {
     id: CaptureId,
     captured: Timestamp,
@@ -69,6 +70,16 @@ impl CaptureStart {
             id,
             captured: clock.now(),
         })
+    }
+
+    #[must_use]
+    pub fn id(&self) -> CaptureId {
+        self.id
+    }
+
+    #[must_use]
+    pub fn captured(&self) -> Timestamp {
+        self.captured
     }
 
     /// Build the record once the manifest's full-state digest is known.

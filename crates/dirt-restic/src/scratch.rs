@@ -6,33 +6,6 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-/// Materializes a source view in a private staging directory owned by the caller.
-pub trait Acquisition {
-    /// Copies the source into a new directory at `destination`.
-    ///
-    /// # Errors
-    ///
-    /// Returns a typed platform error if acquisition fails.
-    fn stage(
-        &self,
-        source: &Path,
-        destination: &Path,
-    ) -> Result<dirt_platform::CopyReport, dirt_platform::PlatformError>;
-}
-
-/// Descriptor-relative Linux copy with reflink and sparse extent preservation.
-pub struct LinuxCopy;
-
-impl Acquisition for LinuxCopy {
-    fn stage(
-        &self,
-        source: &Path,
-        destination: &Path,
-    ) -> Result<dirt_platform::CopyReport, dirt_platform::PlatformError> {
-        dirt_platform::copy_tree(source, destination)
-    }
-}
-
 pub(crate) struct Scratch(pub PathBuf);
 
 impl Scratch {

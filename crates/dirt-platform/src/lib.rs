@@ -19,6 +19,7 @@ mod linux;
 #[cfg(target_os = "linux")]
 pub mod materialize;
 mod names;
+pub mod source;
 
 pub use clock::{CaptureStart, Clock, OsClock};
 #[cfg(target_os = "linux")]
@@ -59,6 +60,7 @@ pub enum PlatformError {
     ChangedEntry {
         path: PathBuf,
     },
+    CaptureWatchOverflow,
     SpecialFile {
         path: PathBuf,
     },
@@ -95,6 +97,10 @@ impl fmt::Display for PlatformError {
             Self::ChangedEntry { path } => {
                 write!(out, "entry changed while copying {}", escaped_path(path))
             }
+            Self::CaptureWatchOverflow => write!(
+                out,
+                "source change event queue overflowed or could not be drained"
+            ),
             Self::SpecialFile { path } => {
                 write!(out, "cannot stage special file {}", escaped_path(path))
             }

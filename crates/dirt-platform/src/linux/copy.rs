@@ -24,7 +24,7 @@ const DIRECTORY: OFlags = OFlags::RDONLY
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
 
-fn directory(path: &Path) -> Result<File, PlatformError> {
+pub(super) fn directory(path: &Path, flags: OFlags) -> Result<File, PlatformError> {
     let mut descriptor = None;
     for component in path.components() {
         let name = match component {
@@ -41,8 +41,8 @@ fn directory(path: &Path) -> Result<File, PlatformError> {
             }
         };
         let opened = match &descriptor {
-            Some(parent) => fs::openat(parent, name, DIRECTORY, Mode::empty()),
-            None => fs::openat(CWD, name, DIRECTORY, Mode::empty()),
+            Some(parent) => fs::openat(parent, name, flags, Mode::empty()),
+            None => fs::openat(CWD, name, flags, Mode::empty()),
         };
         descriptor = Some(File::from(opened.map_err(|error| {
             filesystem_error("open directory", path, Field::Entry, error)
@@ -116,7 +116,7 @@ impl Frame {
 }
 
 pub(crate) fn copy_tree(source: &Path, destination: &Path) -> Result<CopyReport, PlatformError> {
-    let source_dir = directory(source)?;
+    let source_dir = directory(source, DIRECTORY)?;
     let parent = destination
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -129,7 +129,7 @@ pub(crate) fn copy_tree(source: &Path, destination: &Path) -> Result<CopyReport,
             io::Error::from(io::ErrorKind::InvalidInput),
         )
     })?;
-    let parent = directory(parent)?;
+    let parent = directory(parent, DIRECTORY)?;
     ensure_outside_source(&source_dir, &parent, source, destination)?;
     let destination_dir = create_directory(&parent, name, destination)?;
     let destination_root = destination_dir.try_clone().map_err(|error| {
@@ -181,7 +181,7 @@ pub(crate) fn copy_tree(source: &Path, destination: &Path) -> Result<CopyReport,
     Ok(copier.report)
 }
 
-fn ensure_outside_source(
+pub(super) fn ensure_outside_source(
     source: &File,
     parent: &File,
     source_path: &Path,
@@ -611,8 +611,8 @@ mod tests {
         std::fs::write(source.join("entry"), b"inside").unwrap();
         std::fs::write(lab.0.join("outside"), b"outside").unwrap();
         let frame = Frame::new(
-            directory(&source).unwrap(),
-            directory(&destination).unwrap(),
+            directory(&source, DIRECTORY).unwrap(),
+            directory(&destination, DIRECTORY).unwrap(),
             PathBuf::new(),
             &source,
         )
@@ -630,7 +630,7 @@ mod tests {
         let mut copier = Copier {
             report: CopyReport::default(),
             links: BTreeMap::new(),
-            destination_root: directory(&destination).unwrap(),
+            destination_root: directory(&destination, DIRECTORY).unwrap(),
             trusted_visible: trusted_xattrs_visible(),
             unprivileged: true,
         };
@@ -686,8 +686,8 @@ mod tests {
         input.write_all_at(b"first", 1024 * 1024).unwrap();
         input.write_all_at(b"second", 2 * 1024 * 1024).unwrap();
         let frame = Frame::new(
-            directory(&source).unwrap(),
-            directory(&destination).unwrap(),
+            directory(&source, DIRECTORY).unwrap(),
+            directory(&destination, DIRECTORY).unwrap(),
             PathBuf::new(),
             &source,
         )
