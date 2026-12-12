@@ -42,7 +42,12 @@ impl Lab {
     }
 
     fn open(&self) -> (Local<'static>, RecoveryReport) {
-        Local::open(&self.0.join("state"), BTreeMap::new(), RESUME).unwrap()
+        let (local, report) = Local::open(&self.0.join("state"), BTreeMap::new(), RESUME).unwrap();
+        if busy(&report) {
+            let report = recover_after_inherited_lock(&local, RESUME);
+            return (local, report);
+        }
+        (local, report)
     }
 
     fn capture(&self, local: &Local<'_>) -> CaptureRecord {
@@ -285,10 +290,11 @@ fn capture_crash_matrix_and_stable_retry() {
             let RecoveryAction::CaptureRetryable(start) = entry.action else {
                 panic!("{point}: {entry:?}")
             };
-            let second = local.recover(RESUME).unwrap();
+            let second = recover_after_inherited_lock(&local, RESUME);
             assert!(
                 matches!(second.operations[0].action, RecoveryAction::CaptureRetryable(s)
-                if s.id() == start.id() && s.captured() == start.captured())
+                if s.id() == start.id() && s.captured() == start.captured()),
+                "{point}: {second:?}"
             );
             let record = local
                 .retry_capture(
@@ -314,10 +320,15 @@ fn capture_crash_matrix_and_stable_retry() {
             .verify_capture_payload(&local.store.get_capture(id).unwrap())
             .unwrap();
         assert!(
-            local.recover(RESUME).unwrap().operations.is_empty(),
+            recover_after_inherited_lock(&local, RESUME)
+                .operations
+                .is_empty(),
             "{point}"
         );
-        assert!(!local.recover(RESUME).unwrap().catalog_rebuilt, "{point}");
+        assert!(
+            !recover_after_inherited_lock(&local, RESUME).catalog_rebuilt,
+            "{point}"
+        );
     }
 }
 
@@ -335,7 +346,10 @@ fn torn_tail_is_reported_and_complete_corruption_is_rejected() {
         length - valid.len() as u64
     );
     assert_eq!(fs::read(lab.journal()).unwrap(), valid);
-    assert_eq!(local.recover(RESUME).unwrap().ignored_tail_bytes, 0);
+    assert_eq!(
+        recover_after_inherited_lock(&local, RESUME).ignored_tail_bytes,
+        0
+    );
     assert_eq!(local.store.record_ids().unwrap(), [record.id()]);
 
     let mut corrupt = valid;
@@ -389,7 +403,7 @@ fn catalog_repair_and_compaction_survive_atomic_replace_boundaries() {
         } else {
             fs::remove_file(&catalog).unwrap();
         }
-        assert!(local.recover(RESUME).unwrap().catalog_rebuilt);
+        assert!(recover_after_inherited_lock(&local, RESUME).catalog_rebuilt);
         assert_eq!(fs::read(&catalog).unwrap(), canonical);
     }
     lab.crash("capture", "acquired");
@@ -457,18 +471,22 @@ impl AcquiredView for NoSpaceView {
 
 // A sibling test thread can fork while a lock is open. Its close-on-exec copy
 // may briefly survive the parent's drop. Only retry an explicit busy result.
+/// A child process spawned by a concurrent test thread holds copies of this
+/// process's descriptors, including advisory lock descriptors, until it execs.
+/// Recovery correctly reports such an operation as busy, so tests retry for a
+/// bounded time before asserting recovery state.
+fn busy(report: &RecoveryReport) -> bool {
+    report
+        .operations
+        .iter()
+        .any(|entry| matches!(entry.action, RecoveryAction::Busy))
+}
+
 fn recover_after_inherited_lock(local: &Local<'_>, mode: RecoveryMode) -> RecoveryReport {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     loop {
         let report = local.recover(mode).unwrap();
-        if !matches!(
-            report.operations.as_slice(),
-            [RecoveryEntry {
-                action: RecoveryAction::Busy,
-                ..
-            }]
-        ) || std::time::Instant::now() >= deadline
-        {
+        if !busy(&report) || std::time::Instant::now() >= deadline {
             return report;
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -554,7 +572,7 @@ fn restic_publish_crash_matrix_resumes_same_snapshots() {
             },
             "{point}"
         );
-        let report = local.recover(RESUME).unwrap();
+        let report = recover_after_inherited_lock(&local, RESUME);
         if point == "done" {
             assert!(report.operations.is_empty());
         } else {
@@ -579,7 +597,11 @@ fn restic_publish_crash_matrix_resumes_same_snapshots() {
             local.publication_status(id, destination()).unwrap(),
             PublicationStatus::Available
         );
-        assert!(local.recover(RESUME).unwrap().operations.is_empty());
+        assert!(
+            recover_after_inherited_lock(&local, RESUME)
+                .operations
+                .is_empty()
+        );
         lab.assert_work_empty();
     }
     verify_destination_indexes(&lab, &local, &backend);
@@ -651,13 +673,13 @@ fn restic_orphan_forget_requires_exact_authorization_and_preserves_other_data() 
     let id = lab.capture(&local).id();
     fs::write(lab.0.join("capture-id"), id.to_string()).unwrap();
     lab.crash("publish", "native-complete");
-    let report = local.recover(ORPHANS).unwrap();
+    let report = recover_after_inherited_lock(&local, ORPHANS);
     let entry = &report.operations[0];
     let RecoveryAction::Orphan(snapshot) = &entry.action else {
         panic!("{report:?}")
     };
     assert!(
-        matches!(&local.recover(ORPHANS).unwrap().operations[0].action, RecoveryAction::Orphan(id) if id == snapshot)
+        matches!(&recover_after_inherited_lock(&local, ORPHANS).operations[0].action, RecoveryAction::Orphan(id) if id == snapshot)
     );
     assert!(matches!(
         local.forget_unpublished(entry.operation, &foreign),
@@ -665,7 +687,7 @@ fn restic_orphan_forget_requires_exact_authorization_and_preserves_other_data() 
     ));
     lab.crash("forget", "native-forget");
     assert!(
-        matches!(&local.recover(ORPHANS).unwrap().operations[0].action, RecoveryAction::OrphanForgotten(id) if id == snapshot)
+        matches!(&recover_after_inherited_lock(&local, ORPHANS).operations[0].action, RecoveryAction::OrphanForgotten(id) if id == snapshot)
     );
     assert_eq!(
         local.publication_status(id, destination()).unwrap(),
@@ -708,7 +730,7 @@ fn restic_restore_crash_matrix_only_installs_verified_output() {
             fs::create_dir(&path).unwrap();
             fs::write(path.join("unmanaged"), b"keep").unwrap();
         }
-        let report = local.recover(RESUME).unwrap();
+        let report = recover_after_inherited_lock(&local, RESUME);
         if moved {
             assert_eq!(fs::read(path.join("file")).unwrap(), PAYLOAD, "{point}");
             if point != "done" {
@@ -728,7 +750,11 @@ fn restic_restore_crash_matrix_only_installs_verified_output() {
             assert_eq!(fs::read(path.join("unmanaged")).unwrap(), b"keep");
             assert!(!path.join("file").exists());
         }
-        assert!(local.recover(RESUME).unwrap().operations.is_empty());
+        assert!(
+            recover_after_inherited_lock(&local, RESUME)
+                .operations
+                .is_empty()
+        );
         assert!(!fs::read_dir(&lab.0).unwrap().any(|e| {
             e.unwrap()
                 .file_name()
@@ -769,7 +795,7 @@ exec "$DIRT_TEST_RESTIC" "$@"
             exit: dirt_restic::Exit::Incomplete, ..
         })
     ));
-    let report = local.recover(RESUME).unwrap();
+    let report = recover_after_inherited_lock(&local, RESUME);
     let entry = &report.operations[0];
     let RecoveryAction::Orphan(snapshot) = &entry.action else {
         panic!("{report:?}")
@@ -816,7 +842,7 @@ fn publication_intent_alone_has_no_backend_objects_and_can_resume() {
     let capture = lab.capture(&local).id();
     fs::write(lab.0.join("capture-id"), capture.to_string()).unwrap();
     lab.crash("publish", "intent");
-    let report = local.recover(ORPHANS).unwrap();
+    let report = recover_after_inherited_lock(&local, ORPHANS);
     assert!(matches!(
         report.operations[0].action,
         RecoveryAction::PublicationPending
@@ -829,7 +855,7 @@ fn publication_intent_alone_has_no_backend_objects_and_can_resume() {
         successful(lab.native_restic().args(["snapshots", "--json"])).trim(),
         "[]"
     );
-    let resumed = local.recover(RESUME).unwrap();
+    let resumed = recover_after_inherited_lock(&local, RESUME);
     assert_eq!(
         resumed.operations[0].operation,
         report.operations[0].operation
@@ -842,7 +868,11 @@ fn publication_intent_alone_has_no_backend_objects_and_can_resume() {
         local.publication_status(capture, destination()).unwrap(),
         PublicationStatus::Available
     );
-    assert!(local.recover(RESUME).unwrap().operations.is_empty());
+    assert!(
+        recover_after_inherited_lock(&local, RESUME)
+            .operations
+            .is_empty()
+    );
 }
 
 fn require_or_skip(requirement: &str, reason: &str) {
@@ -1122,7 +1152,9 @@ fn verify_git_publication_crash(
     let recovered = recover_after_inherited_lock(&local, RESUME);
     assert_git_recovered_once(point, &recovered);
     assert!(
-        local.recover(RESUME).unwrap().operations.is_empty(),
+        recover_after_inherited_lock(&local, RESUME)
+            .operations
+            .is_empty(),
         "{point}"
     );
     assert_eq!(
@@ -1296,7 +1328,11 @@ fn git_orphan_requires_authorization_and_reports_stale_ref_lock() {
     assert!(!lock.exists() && other.exists());
     local.delete_git_orphan(*operation, oid).unwrap();
     assert!(main.missing_pairs().unwrap().is_empty());
-    assert!(local.recover(RESUME).unwrap().operations.is_empty());
+    assert!(
+        recover_after_inherited_lock(&local, RESUME)
+            .operations
+            .is_empty()
+    );
 }
 
 #[test]
