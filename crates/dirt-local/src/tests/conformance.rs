@@ -14,6 +14,11 @@ use dirt_core::{
 
 use super::*;
 
+struct NativePair {
+    complete: Option<String>,
+    marker: Option<String>,
+}
+
 trait Backend {
     fn attach<'a>(&'a self, id: RepositoryId, destinations: &mut Destinations<'a>);
 
@@ -33,6 +38,10 @@ trait Backend {
         repository: RepositoryId,
         path: &Path,
     ) -> Result<Report, Error>;
+
+    fn native_pair(&self, local: &Local<'_>, record: &CaptureRecord) -> NativePair;
+
+    fn verify_index(&self, _: &Lab, _: &Local<'_>) {}
 
     fn records(&self, dataset: Option<DatasetId>) -> Vec<CaptureRecord>;
     fn catalog(&self, dataset: DatasetId) -> Catalog;
@@ -148,6 +157,14 @@ impl Backend for dirt_git::Repository {
         local.restore_git(record.dataset(), record.id(), repository, path, &OsRandom)
     }
 
+    fn native_pair(&self, _: &Local<'_>, record: &CaptureRecord) -> NativePair {
+        let pair = self.capture_refs(record.dataset(), record.id()).unwrap();
+        NativePair {
+            complete: pair.complete.map(|oid| oid.as_str().to_owned()),
+            marker: pair.record.map(|oid| oid.as_str().to_owned()),
+        }
+    }
+
     fn records(&self, dataset: Option<DatasetId>) -> Vec<CaptureRecord> {
         self.list_records(dataset).unwrap()
     }
@@ -225,6 +242,36 @@ impl Backend for Repository {
         path: &Path,
     ) -> Result<Report, Error> {
         local.restore(record.id(), repository, path, &OsRandom)
+    }
+
+    fn native_pair(&self, local: &Local<'_>, record: &CaptureRecord) -> NativePair {
+        let log = Journal::lock(&local.root).unwrap().read().unwrap();
+        let (repository, tokens) = log
+            .operations
+            .values()
+            .find_map(|op| {
+                if op.capture == record.id()
+                    && let Intent::Publish {
+                        repository, tokens, ..
+                    } = &op.intent
+                {
+                    return Some((repository, tokens));
+                }
+                None
+            })
+            .unwrap();
+        let (complete, marker) = self
+            .transaction_snapshots(repository, record.id(), record.dataset(), tokens)
+            .unwrap()
+            .value;
+        NativePair {
+            complete: complete.map(|id| id.as_str().to_owned()),
+            marker: marker.map(|id| id.as_str().to_owned()),
+        }
+    }
+
+    fn verify_index(&self, lab: &Lab, local: &Local<'_>) {
+        verify_destination_indexes(lab, local, self);
     }
 
     fn records(&self, dataset: Option<DatasetId>) -> Vec<CaptureRecord> {
@@ -666,6 +713,12 @@ fn publish_matrix(fixture: &Fixture, lab: &Lab, backend: &dyn Backend, local: &L
             select(lab, &record);
             fixture.crash(lab, "publish", point);
             assert_eq!(status(local, &record, destination()), expected, "{point}");
+            let before = backend.native_pair(local, &record);
+            assert_eq!(
+                before.complete.is_some(),
+                expected != PublicationStatus::Failed,
+                "{point}"
+            );
             let report = recover_after_inherited_lock(local, RESUME);
             if point == "done" {
                 assert!(report.operations.is_empty(), "{report:?}");
@@ -685,10 +738,17 @@ fn publish_matrix(fixture: &Fixture, lab: &Lab, backend: &dyn Backend, local: &L
                 PublicationStatus::Available,
                 "{point}"
             );
+            let after = backend.native_pair(local, &record);
             assert!(
-                backend.records(Some(record.dataset())).contains(&record),
+                after.complete.is_some() && after.marker.is_some(),
                 "{point}"
             );
+            if before.complete.is_some() {
+                assert_eq!(before.complete, after.complete, "{point}");
+            }
+            if before.marker.is_some() {
+                assert_eq!(before.marker, after.marker, "{point}");
+            }
             assert_eq!(
                 local.read_capture(record.id()).unwrap().record,
                 record,
@@ -776,6 +836,7 @@ fn interruption_matrix(fixture: &Fixture) {
     let local = open(&lab, [(destination(), backend.as_ref())]);
     publish_matrix(fixture, &lab, backend.as_ref(), &local);
     restore_matrix(fixture, &lab, &local);
+    backend.verify_index(&lab, &local);
 }
 
 #[test]
