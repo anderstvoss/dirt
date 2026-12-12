@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 #![cfg(target_os = "linux")]
 
+mod git;
 mod journal;
 mod transfer;
 
@@ -28,6 +29,7 @@ use dirt_platform::{
 };
 use dirt_restic::{Repository, SnapshotId};
 use dirt_store::{Capture, Store, StoreError};
+pub use git::{GitDestination, Publication, PublicationBackend};
 
 use journal::{Intent, Journal, Operation, Phase};
 
@@ -69,6 +71,7 @@ pub enum Error {
     Catalog(CatalogError),
     Encode(EncodeError),
     Restic(Box<dirt_restic::OperationError>),
+    Git(Box<dirt_git::Error>),
     CorruptJournal { line: usize },
     TornJournal,
     UnknownOperation(OperationId),
@@ -105,6 +108,12 @@ impl From<dirt_restic::OperationError> for Error {
     }
 }
 
+impl From<dirt_git::Error> for Error {
+    fn from(error: dirt_git::Error) -> Self {
+        Self::Git(Box::new(error))
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -116,6 +125,7 @@ impl fmt::Display for Error {
             Self::Catalog(e) => e.fmt(out),
             Self::Encode(e) => e.fmt(out),
             Self::Restic(e) => e.fmt(out),
+            Self::Git(e) => e.fmt(out),
             Self::CorruptJournal { line } => write!(out, "corrupt journal at complete line {line}"),
             Self::TornJournal => out.write_str("journal has a torn tail requiring recovery"),
             Self::UnknownOperation(id) => write!(out, "unknown operation {id}"),
@@ -155,6 +165,7 @@ impl std::error::Error for Error {
             Self::Catalog(e) => Some(e),
             Self::Encode(e) => Some(e),
             Self::Restic(e) => Some(e),
+            Self::Git(e) => Some(e),
             _ => None,
         }
     }
@@ -186,6 +197,8 @@ pub enum RecoveryAction {
     PublicationRejected,
     Orphan(SnapshotId),
     OrphanForgotten(SnapshotId),
+    GitOrphan(dirt_git::Oid),
+    GitOrphanDeleted(dirt_git::Oid),
     RestoreCancelled,
     RestoreCompleted(dirt_restic::tree::Report),
     Failed(Error),
@@ -219,6 +232,7 @@ pub struct Local<'a> {
     root: PathBuf,
     store: Store,
     backends: BTreeMap<RepositoryId, &'a Repository>,
+    git_backends: BTreeMap<RepositoryId, GitDestination<'a>>,
 }
 
 impl<'a> Local<'a> {
@@ -232,6 +246,22 @@ impl<'a> Local<'a> {
         backends: BTreeMap<RepositoryId, &'a Repository>,
         mode: RecoveryMode,
     ) -> Result<(Self, RecoveryReport), Error> {
+        Self::open_with_git(root, backends, BTreeMap::new(), mode)
+    }
+
+    /// Opens local state with Restic and Git publication destinations.
+    ///
+    /// # Errors
+    /// Returns a state, configuration, journal or catalog error.
+    pub fn open_with_git(
+        root: &Path,
+        backends: BTreeMap<RepositoryId, &'a Repository>,
+        git_backends: BTreeMap<RepositoryId, GitDestination<'a>>,
+        mode: RecoveryMode,
+    ) -> Result<(Self, RecoveryReport), Error> {
+        if let Some(duplicate) = git_backends.keys().find(|id| backends.contains_key(id)) {
+            return Err(Error::DestinationBinding(*duplicate));
+        }
         let root = std::env::current_dir()?.join(root);
         ensure_private_dir(&root)?;
         let root = root.canonicalize()?;
@@ -243,6 +273,7 @@ impl<'a> Local<'a> {
             root,
             store,
             backends,
+            git_backends,
         };
         let report = installation.recover(mode)?;
         Ok((installation, report))
@@ -458,6 +489,7 @@ impl<'a> Local<'a> {
         let action = match op.intent.clone() {
             Intent::Capture { start, .. } => self.recover_capture(&mut op, start),
             Intent::Publish { .. } => self.recover_publish(&mut op, lock, mode),
+            Intent::GitPublish { .. } => self.recover_git(&mut op, mode),
             Intent::Restore { .. } => self.recover_restore(&mut op, lock),
         }?;
         Ok(Some(action))
@@ -552,7 +584,9 @@ impl<'a> Local<'a> {
     fn operation_lock(&self, op: &Operation, blocking: bool) -> Result<File, Error> {
         let key = match &op.intent {
             Intent::Capture { .. } => format!("capture-{}", op.dataset),
-            Intent::Publish { destination, .. } => format!("publish-{destination}-{}", op.capture),
+            Intent::Publish { destination, .. } | Intent::GitPublish { destination, .. } => {
+                format!("publish-{destination}-{}", op.capture)
+            }
             Intent::Restore { destination, .. } => format!(
                 "restore-{}",
                 journal::checksum(destination.as_os_str().as_encoded_bytes())

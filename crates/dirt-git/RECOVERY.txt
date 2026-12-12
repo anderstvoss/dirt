@@ -1,0 +1,15 @@
+dirt Git recovery, layout 2
+
+Select one complete ref under refs/dirt/datasets/<dataset>/captures/<capture>.
+Create an empty private scratch directory and extract that ref using Git:
+
+    git --git-dir=/path/to/bare archive --format=tar "$ref" |
+        tar -xf - -C "$scratch"
+
+Run with only your trusted repository and use its complete capture ref.
+Save the Python below as recover.py and run:
+
+    python3 recover.py --restored "$scratch" /path/to/new/destination
+
+The manifest supplies the original paths and metadata. The script verifies
+the record, metadata bundles and payload digests before reconstructing the tree.

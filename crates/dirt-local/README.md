@@ -1,8 +1,8 @@
 # Local operations
 
-`dirt-local` coordinates Linux capture, Restic publication and restore. A
+`dirt-local` coordinates Linux capture, Restic and Git publication, and Restic restore. A
 caller supplies a dedicated private state directory under an existing parent
-and maps local `RepositoryId` values to configured Restic handles. Use the same
+and maps local `RepositoryId` values to configured backend handles. Use the same
 state directory and destination IDs across cooperating processes. The
 coordinator stores destination index files and their native repository bindings
 in this state directory. Repository credentials and acquisition options belong
@@ -13,7 +13,8 @@ to the caller.
 | Operation | Journal phases in order | Commit |
 | --- | --- | --- |
 | Capture | Intent with `CaptureStart` → acquired and spooled → validated → store published → done | Install the capture directory with its verified record, metadata parts and file data. |
-| Publish | Intent with two independent Restic host tokens → complete snapshot with ID → verified → record snapshot with ID → indexed → done | A verified record snapshot commits the native pair. Local availability requires the destination index and journal completion. |
+| Restic publish | Intent with two independent Restic host tokens → complete snapshot with ID → verified → record snapshot with ID → indexed → done | A verified record snapshot commits the native pair. Local availability requires the destination index and journal completion. |
+| Git publish | Intent with repository and remote bindings → complete OID → capture ref → verified → record ref → verified transfer per remote → indexed → done | A verified record ref marks native publication. The local index and done phase certify completion across configured remotes. |
 | Restore | Intent with explicit destination → native data restored into staging → materialized and verified → moved → done | Atomically rename the staged tree into place and sync both affected directories. |
 
 One shared UTF-8 journal lets compaction replace the complete log atomically.
@@ -50,6 +51,12 @@ authorization before invoking Restic. There is no prune. Each destination can
 be available, partial or failed independently. A missing backend registration
 or a backend verification failure is a typed recovery result.
 
+Git entries carry journal version 2. Existing v1 operations retain their
+original grammar and replay. The Git driver recovers immutable refs under
+`refs/dirt/` using the journal's exact capture ID. The coordinator can return
+the complete OID for authorized orphan deletion. Network and direct replication
+use the same per-remote completion phase. See [the Git adapter](../dirt-git/README.md).
+
 Restores use a private sibling directory, marked with a local user xattr.
 Only that staging entry carries the ownership marker. Linux no-replace rename
 protects an absent destination. For a destination accepted as empty, the kernel
@@ -78,7 +85,7 @@ directory and filesystem support for the durability operations. Live scanning
 detects mutations without establishing an atomic view. Native repository
 persistence follows the configured backend's write semantics. Tests use actual
 process death on ext4. Physical power-loss testing, other OS support, workspace
-leases, replication and cross-repository transactions are separate work.
+leases and cross-repository transactions are separate work.
 
 ## Validation
 
