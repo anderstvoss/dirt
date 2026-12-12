@@ -3,7 +3,7 @@ name: Linux opt-in tests
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [ci/privileged-tests-gate-proof]
   workflow_dispatch:
 
 permissions:
@@ -149,6 +149,15 @@ jobs:
           export DIRT_TEST_RESTIC="$setup/bin/restic"
           export DIRT_TEST_ROOT_HOME="$setup/scratch/root-home"
           python3 scripts/linux-opt-in.py root "$setup/plan.json"
+
+      - name: Prove the root requirement fails without elevation
+        run: |
+          setup="$RUNNER_TEMP/dirt-opt-in"
+          export TMPDIR="$setup/scratch/tmp"
+          export DIRT_TEST_RESTIC="$setup/bin/restic"
+          export DIRT_TEST_ROOT_HOME="$setup/scratch/root-home"
+          sed 's/"sudo", "--non-interactive", //' scripts/linux-opt-in.py > "$setup/proof.py"
+          python3 "$setup/proof.py" root "$setup/plan.json"
 
       - name: Release ext4 scratch and restore namespace setting (sudo)
         if: always()
