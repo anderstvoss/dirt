@@ -25,29 +25,42 @@ use std::{
 
 use dirt_core::{
     capture::{CaptureError, CaptureMetadata, validate_capture},
-    encoding::{
-        DecodeError, EncodeError, decode_digest, decode_record, digest_parts, encode_record,
-    },
+    encoding::{DecodeError, EncodeError, decode_digest, decode_record, encode_record},
     graph::{CaptureRecord, Catalog, CatalogError},
     hash::HashAlgorithm,
     identity::{CaptureId, DatasetId},
-    part::{Part, PartForm, PartKind, StoredPart},
+    part::Part,
     state::record_digest,
 };
 
-use dirt_capture::PayloadSpool;
-use dirt_platform::{PlatformError, materialize};
+use dirt_capture::{
+    PayloadSpool,
+    level2::{self, CheckedParts},
+};
+use dirt_platform::PlatformError;
+#[cfg(test)]
+use dirt_platform::materialize;
 
 use allowlist::{NativeWrite, Snapshot};
+#[cfg(test)]
+use dirt_core::part::PartKind;
 pub use keys::KeyReport;
 use namespace::Mount;
 use restic::Cli;
 use scratch::Scratch;
-use tree::{Field, PlatformXattrs, Report};
 #[cfg(test)]
-use tree::{UnsupportedXattrs, Xattrs};
+use tree::Xattrs;
+use tree::{PlatformXattrs, Report};
+#[cfg(test)]
+struct UnsupportedXattrs;
+#[cfg(test)]
+impl Xattrs for UnsupportedXattrs {
+    fn read(&self, _: &Path) -> Result<Option<dirt_platform::XattrRead>, PlatformError> {
+        Ok(None)
+    }
+}
 
-const README: &str = include_str!("../RECOVERY.txt");
+const README: &str = level2::RESTIC_README;
 const RECORD: &str = "/meta/record";
 const RECORD_DIGEST: &str = "/meta/record.digest";
 const FILESYSTEM: &str = "/meta/filesystem";
@@ -466,12 +479,7 @@ impl Repository {
         layout::stage(spool, &data, &blobs)?;
 
         let meta = scratch.0.join("meta");
-        write_record(&meta, record, &bytes)?;
-        write_bundle(&meta, filesystem)?;
-        fs::write(meta.join("README"), README)?;
-        if let Some(capture) = capture {
-            write_bundle(&meta, capture)?;
-        }
+        level2::write_complete(&meta, record, &bytes, filesystem, capture, README)?;
         layout::neutralize(&data)?;
         layout::neutralize(&meta)?;
 
@@ -667,62 +675,15 @@ impl Repository {
         durable: bool,
     ) -> Result<Report, Error> {
         let native = root.join("native");
-        let meta = native.join("meta");
-        let record = decode_record_copy(
-            id,
-            fs::read(meta.join("record"))?,
-            &fs::read(meta.join("record.digest"))?,
-        )?;
-        compare_record(id, expected, &record)?;
-        let filesystem = fs::read(meta.join("filesystem"))?;
-        let capture = record
-            .record
-            .capture()
-            .map(|_| fs::read(meta.join("capture")))
-            .transpose()?;
-        let restored = validate_objects(id, &record.record, filesystem, capture)?;
-        if restored.filesystem != checked.filesystem || restored.capture != checked.capture {
-            return Err(metadata_mismatch(id));
-        }
-
-        let manifest = &checked.metadata.manifest;
-        let data = native.join("data");
-        layout::verify_payloads(&data, &layout::blobs(manifest)?)?;
-        let output = root.join("data");
-        let payload = |digest: &dirt_core::digest::ContentDigest| {
-            let (_, hex) = digest_parts(&digest.0).ok()?;
-            layout::blob_path(&data, &hex)
-        };
-        let applications = if durable {
-            materialize::durable_from_manifest(manifest, payload, &output)
-        } else {
-            materialize::from_manifest(manifest, payload, &output)
-        }?;
-        let mut report = tree::verify(&output, manifest, &PlatformXattrs)?;
-        for application in applications {
-            match application.field {
-                dirt_platform::Field::Xattr(name) => report.difference(
-                    &application.path,
-                    Field::XattrApplication {
-                        name,
-                        operation: application.operation,
-                        reason: application.reason,
-                    },
-                ),
-                dirt_platform::Field::Ownership => {
-                    // The verifier reports expected and observed numeric owners.
-                }
-                field => report.difference(
-                    &application.path,
-                    Field::MetadataApplication {
-                        field,
-                        operation: application.operation,
-                        reason: application.reason,
-                    },
-                ),
-            }
-        }
-        Ok(report)
+        level2::materialize_verified(
+            &native.join("meta"),
+            &native.join("data"),
+            &expected.record,
+            checked,
+            &root.join("data"),
+            durable,
+        )
+        .map_err(|error| layout_error(id, error))
     }
 
     fn inventory(&self) -> Result<Vec<Snapshot>, Error> {
@@ -926,11 +887,41 @@ impl Repository {
     }
 }
 
-fn write_record(meta: &Path, record: &CaptureRecord, bytes: &str) -> Result<(), Error> {
-    fs::create_dir(meta)?;
-    fs::write(meta.join("record"), bytes)?;
-    fs::write(meta.join("record.digest"), sidecar(record)?)?;
-    Ok(())
+#[cfg(test)]
+use level2::write_bundle;
+use level2::write_record;
+
+impl From<level2::Error> for Error {
+    fn from(error: level2::Error) -> Self {
+        match error {
+            level2::Error::Io(error) => Self::Io(error),
+            level2::Error::Platform(error) => Self::Platform(error),
+            level2::Error::Encode(error) => Self::Encode(error),
+            level2::Error::Decode(error) => Self::Decode(error),
+            level2::Error::Protocol(message) => Self::Protocol(message),
+            level2::Error::MissingSpoolBlob(digest) => Self::MissingSpoolBlob(digest),
+            level2::Error::BlobSize {
+                digest,
+                expected,
+                actual,
+            } => Self::BlobSize {
+                digest,
+                expected,
+                actual,
+            },
+            level2::Error::BlobDigest { expected, actual } => Self::BlobDigest { expected, actual },
+            level2::Error::InvalidMetadata(field, _) => Self::Protocol(field),
+        }
+    }
+}
+
+fn layout_error(id: &SnapshotId, error: level2::Error) -> Error {
+    match error {
+        level2::Error::InvalidMetadata(field, detail) => {
+            allowlist::bad(id, field, "verified level-2 metadata", &detail)
+        }
+        other => other.into(),
+    }
 }
 
 fn decode_record_copy(id: &SnapshotId, bytes: Vec<u8>, digest: &[u8]) -> Result<RecordCopy, Error> {
@@ -967,19 +958,6 @@ fn compare_record(
     Ok(())
 }
 
-struct CheckedParts {
-    filesystem: Part,
-    capture: Option<Part>,
-    metadata: CaptureMetadata,
-}
-
-fn write_bundle(meta: &Path, part: &Part) -> Result<(), Error> {
-    let StoredPart::Bundle(bytes) = part.store(PartForm::Bundle) else {
-        return Err(Error::Protocol("bundle storage form"));
-    };
-    Ok(fs::write(meta.join(part.kind().name()), bytes)?)
-}
-
 fn metadata_mismatch(id: &SnapshotId) -> Error {
     allowlist::bad(
         id,
@@ -995,28 +973,7 @@ fn validate_objects(
     filesystem: Vec<u8>,
     capture: Option<Vec<u8>>,
 ) -> Result<CheckedParts, Error> {
-    let read = |bytes, kind: PartKind| {
-        StoredPart::Bundle(bytes).decode(kind).map_err(|error| {
-            allowlist::bad(id, kind.name(), "valid metadata bundle", &error.to_string())
-        })
-    };
-    let filesystem = read(filesystem, PartKind::Filesystem)?;
-    let capture = capture
-        .map(|bytes| read(bytes, PartKind::Capture))
-        .transpose()?;
-    let metadata = validate_capture(record, &filesystem, capture.as_ref()).map_err(|error| {
-        allowlist::bad(
-            id,
-            "capture objects",
-            "metadata matching the record",
-            &error.to_string(),
-        )
-    })?;
-    Ok(CheckedParts {
-        filesystem,
-        capture,
-        metadata,
-    })
+    level2::validate_objects(record, filesystem, capture).map_err(|error| layout_error(id, error))
 }
 
 fn tags(id: CaptureId, dataset: DatasetId, role: &str) -> String {
@@ -1084,12 +1041,6 @@ fn check_published(ids: &BTreeSet<CaptureId>, inventory: &[Snapshot]) -> Result<
 
 fn text(bytes: &[u8]) -> Result<&str, Error> {
     std::str::from_utf8(bytes).map_err(|_| Error::Protocol("metadata UTF-8"))
-}
-
-fn sidecar(record: &CaptureRecord) -> Result<String, Error> {
-    let digest = record_digest(record, HashAlgorithm::Sha256)?;
-    let (algorithm, hex) = digest_parts(&digest.0)?;
-    Ok(format!("{algorithm}:{hex}\n"))
 }
 
 fn require_exact(

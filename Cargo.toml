@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/dirt-core", "crates/dirt-store", "crates/dirt-platform", "crates/dirt-restic", "crates/dirt-capture", "crates/dirt-local"]
+members = ["crates/dirt-core", "crates/dirt-store", "crates/dirt-platform", "crates/dirt-restic", "crates/dirt-capture", "crates/dirt-local", "crates/dirt-git"]
 resolver = "3"
 
 [workspace.package]

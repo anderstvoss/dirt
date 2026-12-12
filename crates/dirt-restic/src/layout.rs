@@ -1,93 +1,28 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs, io,
-    path::{Path, PathBuf},
+    fs,
+    path::Path,
 };
 
-use dirt_capture::PayloadSpool;
-use dirt_core::{
-    digest::ContentDigest,
-    encoding::digest_parts,
-    manifest::{EntryKind, Manifest, Timestamp},
-};
+#[cfg(test)]
+pub(crate) use dirt_capture::level2::blob_path;
+pub(crate) use dirt_capture::level2::{Blobs, blobs, expected_meta};
 
-use crate::{Error, SnapshotId, allowlist, json::Value, restic::Cli, tree};
+pub(crate) fn stage(
+    spool: &dirt_capture::PayloadSpool,
+    data: &Path,
+    blobs: &Blobs<'_>,
+) -> Result<(), Error> {
+    Ok(dirt_capture::level2::stage(spool, data, blobs)?)
+}
+use dirt_core::manifest::Timestamp;
+
+use crate::{Error, SnapshotId, allowlist, json::Value, restic::Cli};
 
 pub(crate) const EPOCH: Timestamp = Timestamp {
     seconds: 0,
     nanoseconds: 0,
 };
-
-pub(crate) struct Blob<'a> {
-    digest: &'a ContentDigest,
-    size: u64,
-}
-
-pub(crate) type Blobs<'a> = BTreeMap<String, Blob<'a>>;
-
-pub(crate) fn blobs(manifest: &Manifest) -> Result<Blobs<'_>, Error> {
-    let mut result = Blobs::new();
-    for entry in manifest.entries() {
-        if let EntryKind::RegularFile { size, digest } = &entry.kind {
-            if *size == 0 {
-                continue;
-            }
-            let (_, hex) = digest_parts(&digest.0)?;
-            let blob = result.entry(hex.clone()).or_insert(Blob {
-                digest,
-                size: *size,
-            });
-            if blob.size != *size {
-                return Err(Error::BlobSize {
-                    digest: hex,
-                    expected: blob.size,
-                    actual: *size,
-                });
-            }
-        }
-    }
-    Ok(result)
-}
-
-pub(crate) fn blob_path(data: &Path, hex: &str) -> Option<PathBuf> {
-    SnapshotId::parse(hex)?;
-    Some(data.join(hex.get(..2)?).join(hex))
-}
-
-pub(crate) fn expected_meta(capture: bool, complete: bool) -> BTreeSet<String> {
-    let mut names: BTreeSet<_> = ["record", "record.digest"].map(str::to_owned).into();
-    if complete {
-        names.extend(["README", "filesystem"].map(str::to_owned));
-        if capture {
-            names.insert("capture".to_owned());
-        }
-    }
-    names
-}
-
-pub(crate) fn stage(spool: &PayloadSpool, data: &Path, blobs: &Blobs<'_>) -> Result<(), Error> {
-    let mut current_shard = None;
-    fs::create_dir(data)?;
-    for (hex, blob) in blobs {
-        let path = blob_path(data, hex).ok_or(Error::Protocol("blob name"))?;
-        let shard = path.parent().ok_or(Error::Protocol("blob shard"))?;
-        if current_shard.as_deref() != Some(shard) {
-            fs::create_dir(shard)?;
-            current_shard = Some(shard.to_path_buf());
-        }
-        let missing = || Error::MissingSpoolBlob(blob.digest.to_string());
-        let source = spool.blob_path(blob.digest).ok_or_else(missing)?;
-        match fs::symlink_metadata(&source) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(missing()),
-            result => {
-                result?;
-            }
-        }
-        dirt_platform::copy_payload(&source, &path)?;
-        verify_blob(&path, blob)?;
-    }
-    Ok(())
-}
 
 pub(crate) fn neutralize(path: &Path) -> Result<(), Error> {
     let directory = fs::symlink_metadata(path)?.is_dir();
@@ -102,40 +37,6 @@ pub(crate) fn neutralize(path: &Path) -> Result<(), Error> {
     }
     dirt_platform::set_mode(path, if directory { 0o500 } else { 0o400 })?;
     dirt_platform::set_mtime(path, EPOCH)?;
-    Ok(())
-}
-
-fn verify_blob(path: &Path, blob: &Blob<'_>) -> Result<(), Error> {
-    let metadata = fs::symlink_metadata(path)?;
-    if !metadata.is_file() {
-        return Err(
-            io::Error::new(io::ErrorKind::InvalidData, "blob is not a regular file").into(),
-        );
-    }
-    if metadata.len() != blob.size {
-        return Err(Error::BlobSize {
-            digest: blob.digest.to_string(),
-            expected: blob.size,
-            actual: metadata.len(),
-        });
-    }
-    let actual = tree::file_digest(path, &blob.digest.0)?;
-    if actual != blob.digest.0 {
-        return Err(Error::BlobDigest {
-            expected: blob.digest.to_string(),
-            actual: actual.to_string(),
-        });
-    }
-    Ok(())
-}
-
-pub(crate) fn verify_payloads(data: &Path, blobs: &Blobs<'_>) -> Result<(), Error> {
-    for (hex, blob) in blobs {
-        verify_blob(
-            &blob_path(data, hex).ok_or(Error::Protocol("blob name"))?,
-            blob,
-        )?;
-    }
     Ok(())
 }
 

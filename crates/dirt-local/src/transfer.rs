@@ -56,14 +56,19 @@ impl Local<'_> {
         self.publish_locked(&mut op, &lock)
     }
 
-    fn begin_transfer(&self, op: &Operation) -> Result<(), Error> {
+    pub(super) fn begin_transfer(&self, op: &Operation) -> Result<(), Error> {
         let journal = Journal::lock(&self.root)?;
         if let Some(other) = journal.read()?.operations.values().find(|other| {
             !other.phase().terminal()
                 && match (&op.intent, &other.intent) {
                     (
-                        Intent::Publish { destination, .. },
+                        Intent::Publish { destination, .. }
+                        | Intent::GitPublish { destination, .. },
                         Intent::Publish {
+                            destination: pending,
+                            ..
+                        }
+                        | Intent::GitPublish {
                             destination: pending,
                             ..
                         },
@@ -100,7 +105,7 @@ impl Local<'_> {
         )?)
     }
 
-    fn destination_state(&self, id: RepositoryId) -> PathBuf {
+    pub(super) fn destination_state(&self, id: RepositoryId) -> PathBuf {
         self.root.join("destinations").join(id.to_string())
     }
 
@@ -324,6 +329,9 @@ impl Local<'_> {
         capture: CaptureId,
         destination: RepositoryId,
     ) -> Result<PublicationStatus, Error> {
+        if let Some(backend) = self.git_backends.get(&destination) {
+            return self.git_status(capture, destination, backend);
+        }
         let Some(bound) = self.bound_repository(destination)? else {
             return Ok(PublicationStatus::Failed);
         };

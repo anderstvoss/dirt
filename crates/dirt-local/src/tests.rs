@@ -177,6 +177,17 @@ fn child_entry() {
     };
     let lab = std::mem::ManuallyDrop::new(Lab(root.into()));
     let action = env::var("DIRT_LOCAL_TEST_ACTION").unwrap();
+    if action == "git-publish" {
+        let repository = dirt_git::Repository::open(&lab.0.join("main.git")).unwrap();
+        let (local, _) = open_git_lab(&lab, &repository, ORPHANS);
+        let capture = fs::read_to_string(lab.0.join("capture-id"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let _ = local.publish_to(capture, destination(), &OsRandom).unwrap();
+        return;
+    }
+
     if matches!(
         action.as_str(),
         "publish" | "restore" | "forget" | "restore-empty"
@@ -813,4 +824,415 @@ fn require_or_skip(requirement: &str, reason: &str) {
         "required {requirement}: {reason}"
     );
     eprintln!("skipped {reason}");
+}
+
+fn git_remotes(lab: &Lab) -> BTreeMap<RepositoryId, dirt_git::Remote> {
+    ["remote-a.git", "remote-b.git"]
+        .into_iter()
+        .enumerate()
+        .map(|(index, name)| {
+            let id = RepositoryId::from_random_bytes([u8::try_from(index + 10).unwrap(); 16]);
+            let path = lab.0.join(name);
+            let ssh = lab.0.join("ssh-fixture");
+            let mut ssh_command = None;
+            let url = if index == 0 {
+                format!("file://{}", path.display()).into()
+            } else if ssh.exists() {
+                ssh_command = Some(ssh.into_os_string());
+                format!("ssh://fixture@host.invalid{}", path.display()).into()
+            } else {
+                path.into_os_string()
+            };
+            (
+                id,
+                dirt_git::Remote {
+                    url,
+                    ssh_command,
+                    credential_helper: None,
+                },
+            )
+        })
+        .collect()
+}
+
+fn open_git_lab<'a>(
+    lab: &Lab,
+    repository: &'a dirt_git::Repository,
+    mode: RecoveryMode,
+) -> (Local<'a>, RecoveryReport) {
+    let git = GitDestination {
+        repository,
+        remotes: git_remotes(lab),
+    };
+    Local::open_with_git(
+        &lab.0.join("state"),
+        BTreeMap::new(),
+        BTreeMap::from([(destination(), git)]),
+        mode,
+    )
+    .unwrap()
+}
+
+fn add_foreign_ref(repo: &dirt_git::Repository) -> Vec<u8> {
+    let mut git = Command::new("/usr/bin/git");
+    git.env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .envs([
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_AUTHOR_NAME", "foreign"),
+            ("GIT_AUTHOR_EMAIL", "foreign@fixture.invalid"),
+            ("GIT_COMMITTER_NAME", "foreign"),
+            ("GIT_COMMITTER_EMAIL", "foreign@fixture.invalid"),
+            ("GIT_AUTHOR_DATE", "@1700000000 +0000"),
+            ("GIT_COMMITTER_DATE", "@1700000000 +0000"),
+        ])
+        .arg("--git-dir")
+        .arg(repo.path());
+    let mut command = |args: &[&str]| {
+        let result = git.args(args).output().unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        String::from_utf8(result.stdout).unwrap()
+    };
+    let tree = command(&["mktree"]);
+    let mut commit = Command::new("/usr/bin/git");
+    commit
+        .env_clear()
+        .envs(git.get_envs().map(|(key, value)| (key, value.unwrap())))
+        .arg("--git-dir")
+        .arg(repo.path())
+        .args(["commit-tree", tree.trim(), "-m", "synthetic foreign branch"]);
+    let output = commit.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let oid = String::from_utf8(output.stdout).unwrap();
+    let result = Command::new("/usr/bin/git")
+        .arg("--git-dir")
+        .arg(repo.path())
+        .args([
+            "-c",
+            "core.logAllRefUpdates=false",
+            "update-ref",
+            "refs/heads/foreign",
+            oid.trim(),
+        ])
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    oid.into_bytes()
+}
+
+fn check_direct_store_privacy(path: &Path, needles: &[&[u8]]) {
+    if path.is_dir() {
+        for entry in fs::read_dir(path).unwrap() {
+            check_direct_store_privacy(&entry.unwrap().path(), needles);
+        }
+    } else {
+        let bytes = fs::read(path).unwrap();
+        for needle in needles {
+            assert!(
+                !bytes
+                    .windows(needle.len())
+                    .any(|candidate| candidate == *needle),
+                "{}",
+                path.display()
+            );
+        }
+    }
+}
+
+fn git_crash_repos(lab: &Lab) -> [dirt_git::Repository; 3] {
+    ["main.git", "remote-a.git", "remote-b.git"]
+        .map(|name| dirt_git::Repository::init(&lab.0.join(name)).unwrap())
+}
+
+#[test]
+fn git_publication_and_direct_transfer_crash_matrix() {
+    let cases = [
+        ("intent", false, false),
+        ("git-before-blob", false, false),
+        ("git-after-blob", false, false),
+        ("git-native-complete", false, false),
+        ("git-complete", false, false),
+        ("git-before-capture-ref", false, false),
+        ("git-capture-ref-prepared", false, false),
+        ("git-after-capture-ref", true, false),
+        ("git-capture-ref", true, false),
+        ("verified", true, false),
+        ("git-before-record-ref", true, false),
+        ("git-record-ref-prepared", true, false),
+        ("git-after-record-ref", true, true),
+        ("git-record", true, true),
+        ("git-before-remote", true, true),
+        ("git-direct-before-blob", true, true),
+        ("git-direct-after-blob", true, true),
+        ("git-direct-before-capture-ref", true, true),
+        ("git-direct-capture-ref-prepared", true, true),
+        ("git-direct-after-capture-ref", true, true),
+        ("git-direct-verified", true, true),
+        ("git-direct-before-record-ref", true, true),
+        ("git-direct-record-ref-prepared", true, true),
+        ("git-direct-after-record-ref", true, true),
+        ("git-after-remote", true, true),
+        ("git-direct-written", true, true),
+        (
+            "git-direct-written-0b0b0b0b-0b0b-4b0b-8b0b-0b0b0b0b0b0b",
+            true,
+            true,
+        ),
+        ("git-index-write", true, true),
+        ("git-index-sync", true, true),
+        ("git-index-rename", true, true),
+        ("indexed", true, true),
+        ("done", true, true),
+    ];
+    for (point, complete, marked) in cases {
+        verify_git_publication_crash(point, complete, marked);
+    }
+}
+
+fn verify_git_publication_crash(point: &str, complete: bool, marked: bool) {
+    let lab = Lab::new();
+    let [main, remote_a, remote_b] = git_crash_repos(&lab);
+    let network = point.contains("-network-") || point == "git-pushed";
+    if network {
+        configure_git_ssh_fixture(&lab);
+    }
+    let foreign = add_foreign_ref(&remote_a);
+    let (local, _) = open_git_lab(&lab, &main, RESUME);
+    let record = lab.capture(&local);
+    fs::write(lab.0.join("capture-id"), record.id().to_string()).unwrap();
+    let user = b"dirt-synthetic-capture-account";
+    let hostname = successful(&mut Command::new("/usr/bin/hostname"));
+    let mut child = lab.command("git-publish", point);
+    child.env("USER", std::str::from_utf8(user).unwrap());
+    let mut child = child.spawn().unwrap();
+    let pid = child.id().to_string();
+    expect_abort(child.wait().unwrap(), point);
+    let pair = main.capture_refs(record.dataset(), record.id()).unwrap();
+    assert_eq!(pair.complete.is_some(), complete, "{point}");
+    assert_eq!(pair.record.is_some(), marked, "{point}");
+    let wanted = if point == "done" {
+        PublicationStatus::Available
+    } else if complete {
+        PublicationStatus::Partial
+    } else {
+        PublicationStatus::Failed
+    };
+    assert_eq!(
+        local
+            .publication_status(record.id(), destination())
+            .unwrap(),
+        wanted,
+        "{point}"
+    );
+    if network {
+        let remote = remote_b
+            .capture_refs(record.dataset(), record.id())
+            .unwrap();
+        assert_eq!(
+            remote.complete.is_some(),
+            point != "git-before-network-capture"
+        );
+        assert_eq!(
+            remote.record.is_some(),
+            matches!(point, "git-after-network-record" | "git-pushed")
+        );
+        assert_eq!(remote_a.list_records(None).unwrap(), vec![record.clone()]);
+    } else {
+        assert_direct_crash_state(point, &record, &remote_a, &remote_b);
+    }
+    if point == "git-direct-written-0b0b0b0b-0b0b-4b0b-8b0b-0b0b0b0b0b0b" {
+        assert_eq!(remote_a.list_records(None).unwrap(), vec![record.clone()]);
+        assert_eq!(remote_b.list_records(None).unwrap(), vec![record.clone()]);
+    }
+    assert_interrupted_git_store_privacy(
+        &lab.0,
+        [&main, &remote_a, &remote_b],
+        user,
+        hostname.trim(),
+        &pid,
+        point,
+    );
+    let recovered = local.recover(RESUME).unwrap();
+    assert_git_recovered_once(point, &recovered);
+    assert!(
+        local.recover(RESUME).unwrap().operations.is_empty(),
+        "{point}"
+    );
+    assert_eq!(
+        local
+            .publication_status(record.id(), destination())
+            .unwrap(),
+        PublicationStatus::Available,
+        "{point}"
+    );
+    assert_eq!(
+        fs::read(remote_a.path().join("refs/heads/foreign")).unwrap(),
+        foreign,
+        "{point}"
+    );
+    for repo in [&main, &remote_a, &remote_b] {
+        assert_eq!(
+            repo.list_records(None).unwrap(),
+            vec![record.clone()],
+            "{point}"
+        );
+        assert!(repo.missing_pairs().unwrap().is_empty(), "{point}");
+    }
+    lab.assert_work_empty();
+}
+
+fn assert_git_recovered_once(point: &str, recovered: &RecoveryReport) {
+    assert_eq!(
+        recovered.operations.len(),
+        usize::from(point != "done"),
+        "{point}: {recovered:?}"
+    );
+    for entry in &recovered.operations {
+        assert!(
+            matches!(entry.action, RecoveryAction::PublicationCompleted),
+            "{point}: {entry:?}"
+        );
+    }
+}
+
+fn configure_git_ssh_fixture(lab: &Lab) {
+    let ssh = lab.0.join("ssh-fixture");
+    fs::write(
+        &ssh,
+        br#"#!/bin/sh
+unset GIT_CONFIG_PARAMETERS
+while [ "$#" -gt 1 ]; do shift; done
+exec /bin/sh -c "$1"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(ssh, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn assert_interrupted_git_store_privacy(
+    root: &Path,
+    repos: [&dirt_git::Repository; 3],
+    user: &[u8],
+    hostname: &str,
+    pid: &str,
+    point: &str,
+) {
+    for repo in repos {
+        let needle = format!("receive-pack {pid} on ");
+        check_direct_store_privacy(
+            repo.path(),
+            &[
+                user,
+                hostname.as_bytes(),
+                root.as_os_str().as_encoded_bytes(),
+                needle.as_bytes(),
+                b"fetch-pack ",
+                b"receive-pack ",
+            ],
+        );
+        assert!(!repo.path().join("FETCH_HEAD").exists(), "{point}");
+    }
+}
+
+fn assert_direct_crash_state(
+    point: &str,
+    record: &CaptureRecord,
+    remote_a: &dirt_git::Repository,
+    remote_b: &dirt_git::Repository,
+) {
+    if point.starts_with("git-direct-written-") {
+        return;
+    }
+    if point.starts_with("git-direct-")
+        || point == "git-after-remote"
+        || point == "git-direct-written"
+    {
+        let interrupted = remote_a
+            .capture_refs(record.dataset(), record.id())
+            .unwrap();
+        let direct_complete = [
+            "git-direct-after-capture-ref",
+            "git-direct-verified",
+            "git-direct-before-record-ref",
+            "git-direct-record-ref-prepared",
+            "git-direct-after-record-ref",
+            "git-after-remote",
+            "git-direct-written",
+        ]
+        .contains(&point);
+        let direct_record = [
+            "git-direct-after-record-ref",
+            "git-after-remote",
+            "git-direct-written",
+        ]
+        .contains(&point);
+        assert_eq!(interrupted.complete.is_some(), direct_complete, "{point}");
+        assert_eq!(interrupted.record.is_some(), direct_record, "{point}");
+        assert!(remote_b.list_records(None).unwrap().is_empty(), "{point}");
+    }
+}
+
+#[test]
+fn git_orphan_requires_authorization_and_reports_stale_ref_lock() {
+    let lab = Lab::new();
+    let [main, _, _] = git_crash_repos(&lab);
+    let (local, _) = open_git_lab(&lab, &main, RESUME);
+    let record = lab.capture(&local);
+    fs::write(lab.0.join("capture-id"), record.id().to_string()).unwrap();
+    lab.crash("git-publish", "git-after-capture-ref");
+    let report = local.recover(ORPHANS).unwrap();
+    let [
+        RecoveryEntry {
+            operation,
+            action: RecoveryAction::GitOrphan(oid),
+            ..
+        },
+    ] = report.operations.as_slice()
+    else {
+        panic!("{report:?}");
+    };
+    let invalid = dirt_git::Oid::parse(&"1".repeat(40)).unwrap();
+    assert!(matches!(
+        local.delete_git_orphan(*operation, &invalid),
+        Err(Error::NoOwnedOrphan(_))
+    ));
+    let lock = main.path().join(format!(
+        "refs/dirt/datasets/{}/captures/{}.lock",
+        record.dataset(),
+        record.id()
+    ));
+    fs::write(&lock, b"synthetic stale lock").unwrap();
+    let report = local.recover(RESUME).unwrap();
+    assert!(
+        matches!(report.operations.as_slice(),[RecoveryEntry { action: RecoveryAction::Failed(Error::Git(error)), .. }] if matches!(**error, dirt_git::Error::StaleLock(_)))
+    );
+    let other = lock.with_file_name("unrelated.lock");
+    fs::write(&other, b"foreign lock fixture").unwrap();
+    main.clear_stale_locks(record.dataset(), record.id())
+        .unwrap();
+    assert!(!lock.exists() && other.exists());
+    local.delete_git_orphan(*operation, oid).unwrap();
+    assert!(main.missing_pairs().unwrap().is_empty());
+    assert!(local.recover(RESUME).unwrap().operations.is_empty());
+}
+
+#[test]
+fn git_network_replication_crash_matrix() {
+    for point in [
+        "git-before-network-capture",
+        "git-after-network-capture",
+        "git-after-network-record",
+        "git-pushed",
+    ] {
+        verify_git_publication_crash(point, true, true);
+    }
 }

@@ -54,6 +54,22 @@ pub fn lock(path: &Path, blocking: bool) -> io::Result<File> {
         .mode(0o600)
         .custom_flags(OFlags::NOFOLLOW.bits().cast_signed())
         .open(path)?;
+    lock_file(file, blocking)
+}
+
+/// Locks an existing directory without creating a lock file inside it.
+///
+/// # Errors
+/// Returns an open or locking error. A busy nonblocking lock returns `WouldBlock`.
+pub fn lock_dir(path: &Path, blocking: bool) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags((OFlags::NOFOLLOW | OFlags::DIRECTORY).bits().cast_signed())
+        .open(path)?;
+    lock_file(file, blocking)
+}
+
+fn lock_file(file: File, blocking: bool) -> io::Result<File> {
     let operation = if blocking {
         FlockOperation::LockExclusive
     } else {

@@ -22,7 +22,7 @@ A dirt instance manages external native repositories through adapters. Separate 
 
 Many datasets may share a repository; multiple repositories (including on the same drive) may serve a dataset. Desired placement is many-to-many per capture, independent of verified actual availability. Pending captures inherit predecessor's desired selection by default, configurable before capture; root defaults configurable. No implicit redirection to unauthorized targets. Require durable complete storage for success; define multi-destination partial-success semantics in #15. Dataset defaults are conveniences, not constraints. Local removal must not rewrite history.
 
-Backend compatibility planning encodes/decodes the abstract state losslessly within the supported profile; physical layout is an efficiency decision. Independent Git refs and root commits remain a candidate (#16). Retaining F must not require ancestor A's unique data. Git object staging for remote pushes may be substantial. Support repository reconstruction of its captures and known ancestry without original local catalog. Shared native credentials are not per-dataset authorization; distinguish dedicated, shared managed namespace and foreign read-only/import access; avoid maintenance of unmanaged data. Local or remote storage endpoints do not require a dirt process at the physical storage host. Cross-backend conversion is experimental/follow-up, not required for 1.0.
+Backend compatibility planning encodes/decodes the abstract state losslessly within the supported profile; physical layout is an efficiency decision. The Git adapter uses independent refs and root commits (#16 and #65). Retaining F must not require ancestor A's unique data. Git object staging for remote pushes may be substantial. Support repository reconstruction of its captures and known ancestry without original local catalog. Shared native credentials are not per-dataset authorization; distinguish dedicated, shared managed namespace and foreign read-only/import access; avoid maintenance of unmanaged data. Local or remote storage endpoints do not require a dirt process at the physical storage host. Cross-backend conversion is experimental/follow-up, not required for 1.0.
 
 The Linux Restic adapter implements the level-2 paired layout approved in
 #51. Complete snapshots use digest-sharded opaque blobs under `/data` and
@@ -37,6 +37,16 @@ manifest into an explicit destination using the platform crate. Decision 19
 accepts Restic's runtime window and staging ctime, inode and device ID as
 residual metadata. See the [adapter documentation](crates/dirt-restic/README.md).
 
+The Linux Git adapter stores the same level-2 payload and metadata files in
+a parentless commit with neutral tree modes. The capture ID and dataset live in
+two exact refs. A separate record-only commit marks verified publication and
+enables catalog rebuild without file contents. Its record and the complete
+commit's metadata cross-check the native headers and tree. Local and mounted
+stores use direct isolated Git plumbing. SSH and HTTPS pushes are fetched into
+a fresh bare repository for verification. An interrupted network receive may
+retain a Git pack lock file with the server's hostname and PID, an accepted
+receiver-side residual. See the [Git adapter documentation](crates/dirt-git/README.md).
+
 ## Source acquisition and filesystem contract
 
 Use a backend-neutral acquisition layer with interchangeable validated live reads, linked/staged views, native filesystem snapshots and cooperative application preparation. Distinguish source consistency from binary fidelity: live-read checks cannot prove atomicity, a filesystem snapshot is not automatically application-consistent, and unsaved process memory is outside scope. Capture exact bytes, reject detected inconsistent or unreadable required files, do not publish incomplete native snapshots. All selected backends consume the same acquired state or verified equivalent staged data. Acquire metadata from original source view, not staging filesystem. Stream and hash where practical; no mandatory full copy or unbounded RAM. Provide stable path access for path-oriented engines as needed. Backend staging and source preparation are separate concerns.
@@ -46,7 +56,7 @@ provider contract and a Linux live read. It checks pinned entry metadata,
 directory membership, mount IDs and local change events. A retry uses a
 fresh view and private spool under the original capture ID and time. The
 scanner hashes and spools from one read. Restic verifies that spool against
-the manifest and publishes from it. The scanner records the successful
+the manifest and publishes from it. Git consumes the same spool. The scanner records the successful
 attempt's times, number of attempts, declared exclusions and limits in
 `provenance`. The in-memory report also holds failed attempts and diagnostics.
 
@@ -72,7 +82,10 @@ existing snapshot tags and the independent host tokens reserved at intent.
 A caller can resume publication or request an orphan report. Forgetting requires
 explicit authorization for an exact owned unpublished snapshot. Restores use
 verified sibling staging and atomically install into an absent or empty
-destination. Process-abort validation covers Linux on ext4.
+destination. Git adds a versioned journal intent with the complete commit OID,
+capture ref, verification, marker ref and per-remote replication steps before
+its index and completion. The Restic journal format remains readable.
+Process-abort validation covers Linux on ext4.
 
 ## Future synchronization and availability
 

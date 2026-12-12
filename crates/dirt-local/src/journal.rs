@@ -13,6 +13,7 @@ use dirt_core::{
     identity::{CaptureId, DatasetId, RepositoryId},
     manifest::Timestamp,
 };
+use dirt_git::Oid;
 use dirt_platform::{CaptureStart, durable};
 use dirt_restic::{PublicationTokens, SnapshotId};
 
@@ -29,6 +30,11 @@ pub(crate) enum Intent {
         repository: SnapshotId,
         tokens: PublicationTokens,
     },
+    GitPublish {
+        destination: RepositoryId,
+        repository: String,
+        remotes: BTreeMap<RepositoryId, String>,
+    },
     Restore {
         destination: PathBuf,
         repository: SnapshotId,
@@ -42,6 +48,7 @@ impl Intent {
         match self {
             Self::Capture { .. } => "capture",
             Self::Publish { .. } => "publish",
+            Self::GitPublish { .. } => "git-publish",
             Self::Restore { .. } => "restore",
         }
     }
@@ -49,12 +56,14 @@ impl Intent {
     fn identifier(&self) -> String {
         match self {
             Self::Capture { .. } => "-".into(),
-            Self::Publish { destination, .. } => destination.to_string(),
+            Self::Publish { destination, .. } | Self::GitPublish { destination, .. } => {
+                destination.to_string()
+            }
             Self::Restore { destination, .. } => hex(destination.as_os_str().as_encoded_bytes()),
         }
     }
 
-    fn fields(&self) -> String {
+    pub(super) fn fields(&self) -> String {
         match self {
             Self::Capture { start, source } => {
                 let time = start.captured();
@@ -70,6 +79,20 @@ impl Intent {
             } => {
                 let (complete, record) = tokens.as_pair();
                 format!("{} {complete} {record}", repository.as_str())
+            }
+            Self::GitPublish {
+                repository,
+                remotes,
+                ..
+            } => {
+                let mut fields = repository.clone();
+                for (id, binding) in remotes {
+                    fields.push(' ');
+                    fields.push_str(&id.to_string());
+                    fields.push(' ');
+                    fields.push_str(binding);
+                }
+                fields
             }
             Self::Restore {
                 repository,
@@ -87,6 +110,36 @@ impl Intent {
     }
 
     fn parse(kind: &str, destination: &str, capture: CaptureId, details: &[&str]) -> Option<Self> {
+        if kind == "git-publish" {
+            let (repository, tail) = details.split_first()?;
+            SnapshotId::parse(repository.strip_prefix("sha256:")?)?;
+            let mut remotes = BTreeMap::new();
+            let pairs = tail.chunks_exact(2);
+            if !pairs.remainder().is_empty() {
+                return None;
+            }
+            for fields in pairs {
+                let [id, binding] = fields else {
+                    return None;
+                };
+                let (_, fingerprint) = binding.split_once(':')?;
+                if !(binding.starts_with("direct:") || binding.starts_with("network:")) {
+                    return None;
+                }
+                SnapshotId::parse(fingerprint.strip_prefix("sha256:")?)?;
+                if remotes
+                    .insert(id.parse().ok()?, (*binding).to_owned())
+                    .is_some()
+                {
+                    return None;
+                }
+            }
+            return Some(Self::GitPublish {
+                destination: destination.parse().ok()?,
+                repository: (*repository).to_owned(),
+                remotes,
+            });
+        }
         let &[first, second, third] = details else {
             return None;
         };
@@ -128,6 +181,12 @@ pub(crate) enum Phase {
     Validated,
     StorePublished,
     Complete(SnapshotId),
+    GitComplete(Oid),
+    GitCaptureRef,
+    GitRecord(Oid),
+    GitPushed(RepositoryId),
+    GitDirect(RepositoryId),
+    GitDelete(Oid),
     Verified,
     Record(SnapshotId),
     Indexed,
@@ -144,26 +203,33 @@ pub(crate) enum Phase {
 }
 
 impl Phase {
-    fn fields(&self) -> (&'static str, &str) {
+    fn fields(&self) -> (&'static str, std::borrow::Cow<'_, str>) {
+        use std::borrow::Cow::Borrowed;
         match self {
-            Self::Intent => ("intent", "-"),
-            Self::Acquired => ("acquired", "-"),
-            Self::Validated => ("validated", "-"),
-            Self::StorePublished => ("store-published", "-"),
-            Self::Complete(id) => ("complete", id.as_str()),
-            Self::Verified => ("verified", "-"),
-            Self::Record(id) => ("record", id.as_str()),
-            Self::Indexed => ("indexed", "-"),
-            Self::Restored => ("restored", "-"),
-            Self::Materialized => ("materialized", "-"),
-            Self::Moved => ("moved", "-"),
-            Self::RolledBack => ("rolled-back", "-"),
-            Self::RestoreAborting => ("restore-aborting", "-"),
-            Self::Cancelled => ("cancelled", "-"),
-            Self::RejectedBackup => ("rejected-backup", "-"),
-            Self::Forget(id) => ("forget", id.as_str()),
-            Self::Forgotten => ("forgotten", "-"),
-            Self::Done => ("done", "-"),
+            Self::Intent => ("intent", Borrowed("-")),
+            Self::Acquired => ("acquired", Borrowed("-")),
+            Self::Validated => ("validated", Borrowed("-")),
+            Self::StorePublished => ("store-published", Borrowed("-")),
+            Self::Complete(id) => ("complete", Borrowed(id.as_str())),
+            Self::GitComplete(id) => ("git-complete", Borrowed(id.as_str())),
+            Self::GitCaptureRef => ("git-capture-ref", Borrowed("-")),
+            Self::GitRecord(id) => ("git-record", Borrowed(id.as_str())),
+            Self::GitPushed(id) => ("git-pushed", id.to_string().into()),
+            Self::GitDirect(id) => ("git-direct-written", id.to_string().into()),
+            Self::GitDelete(id) => ("git-delete", Borrowed(id.as_str())),
+            Self::Verified => ("verified", Borrowed("-")),
+            Self::Record(id) => ("record", Borrowed(id.as_str())),
+            Self::Indexed => ("indexed", Borrowed("-")),
+            Self::Restored => ("restored", Borrowed("-")),
+            Self::Materialized => ("materialized", Borrowed("-")),
+            Self::Moved => ("moved", Borrowed("-")),
+            Self::RolledBack => ("rolled-back", Borrowed("-")),
+            Self::RestoreAborting => ("restore-aborting", Borrowed("-")),
+            Self::Cancelled => ("cancelled", Borrowed("-")),
+            Self::RejectedBackup => ("rejected-backup", Borrowed("-")),
+            Self::Forget(id) => ("forget", Borrowed(id.as_str())),
+            Self::Forgotten => ("forgotten", Borrowed("-")),
+            Self::Done => ("done", Borrowed("-")),
         }
     }
 
@@ -174,6 +240,12 @@ impl Phase {
             ("validated", "-") => Self::Validated,
             ("store-published", "-") => Self::StorePublished,
             ("complete", id) => Self::Complete(SnapshotId::parse(id)?),
+            ("git-complete", id) => Self::GitComplete(Oid::parse(id)?),
+            ("git-capture-ref", "-") => Self::GitCaptureRef,
+            ("git-record", id) => Self::GitRecord(Oid::parse(id)?),
+            ("git-pushed", id) => Self::GitPushed(id.parse().ok()?),
+            ("git-direct-written", id) => Self::GitDirect(id.parse().ok()?),
+            ("git-delete", id) => Self::GitDelete(Oid::parse(id)?),
             ("verified", "-") => Self::Verified,
             ("record", id) => Self::Record(SnapshotId::parse(id)?),
             ("indexed", "-") => Self::Indexed,
@@ -237,6 +309,57 @@ impl Operation {
         (complete, record)
     }
 
+    pub(super) fn git_complete(&self) -> Option<&Oid> {
+        self.phases.iter().find_map(|phase| match phase {
+            Phase::GitComplete(id) => Some(id),
+            _ => None,
+        })
+    }
+
+    pub(super) fn git_record(&self) -> Option<&Oid> {
+        self.phases.iter().find_map(|phase| match phase {
+            Phase::GitRecord(id) => Some(id),
+            _ => None,
+        })
+    }
+
+    pub(super) fn pushed(&self, id: RepositoryId) -> bool {
+        self.phases.contains(&Phase::GitPushed(id)) || self.phases.contains(&Phase::GitDirect(id))
+    }
+
+    fn git_transition(&self, next: &Phase, remotes: &BTreeMap<RepositoryId, String>) -> bool {
+        use Phase::{
+            Done, Forgotten, GitCaptureRef, GitComplete, GitDelete, GitDirect, GitPushed,
+            GitRecord, Indexed, Intent, Verified,
+        };
+        match (self.phase(), next) {
+            (Intent, GitComplete(_))
+            | (GitComplete(_), GitCaptureRef)
+            | (GitCaptureRef, Verified)
+            | (Verified, GitRecord(_))
+            | (Indexed, Done)
+            | (GitDelete(_), Forgotten) => true,
+            (GitRecord(_) | GitDirect(_) | GitPushed(_), GitDirect(id) | GitPushed(id)) => {
+                let kind = if matches!(next, GitDirect(_)) {
+                    "direct:"
+                } else {
+                    "network:"
+                };
+                remotes.keys().find(|remote| !self.pushed(**remote)) == Some(id)
+                    && remotes
+                        .get(id)
+                        .is_some_and(|binding| binding.starts_with(kind))
+            }
+            (GitRecord(_) | GitDirect(_) | GitPushed(_), Indexed) => {
+                remotes.keys().all(|id| self.pushed(*id))
+            }
+            (Intent | GitComplete(_) | GitCaptureRef | Verified, GitDelete(id)) => {
+                self.git_complete().is_none_or(|complete| complete == id)
+            }
+            _ => false,
+        }
+    }
+
     fn transition(&self, next: &Phase) -> bool {
         use Phase::{
             Acquired, Cancelled, Complete, Done, Forget, Forgotten, Indexed, Intent, Materialized,
@@ -265,6 +388,7 @@ impl Operation {
                     | (Intent | Complete(_) | Verified | RejectedBackup, Forget(_))
                     | (Forget(_), Forgotten)
             ),
+            self::Intent::GitPublish { remotes, .. } => self.git_transition(next, remotes),
             self::Intent::Restore { .. } => matches!(
                 (self.phase(), next),
                 (Intent, Restored)
@@ -280,7 +404,12 @@ impl Operation {
     fn encode(&self, sequence: usize, phase: &Phase) -> String {
         let (phase, details) = phase.fields();
         let payload = format!(
-            "1 {} {sequence} {} {} {} {} {phase} {details} {}",
+            "{} {} {sequence} {} {} {} {} {phase} {details} {}",
+            if matches!(self.intent, Intent::GitPublish { .. }) {
+                "2"
+            } else {
+                "1"
+            },
             self.id,
             self.intent.kind(),
             self.capture,
@@ -294,7 +423,7 @@ impl Operation {
     fn decode(payload: &str) -> Option<(Self, usize, Phase)> {
         let fields: Vec<_> = payload.split(' ').collect();
         let [
-            "1",
+            version,
             id,
             sequence,
             kind,
@@ -312,6 +441,12 @@ impl Operation {
         let sequence = sequence.parse().ok()?;
         let capture = capture.parse().ok()?;
         let dataset = dataset.parse().ok()?;
+        if !matches!(
+            (*version, *kind),
+            ("2", "git-publish") | ("1", "capture" | "publish" | "restore")
+        ) {
+            return None;
+        }
         let intent = Intent::parse(kind, destination, capture, extra)?;
         let phase = Phase::parse(name, details)?;
         Some((Self::new(id, capture, dataset, intent), sequence, phase))

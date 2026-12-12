@@ -21,11 +21,22 @@ name = "dirt-core"
 version = "0.0.0"
 
 [[package]]
+name = "dirt-git"
+version = "0.0.0"
+dependencies = [
+ "dirt-capture",
+ "dirt-core",
+ "dirt-platform",
+ "dirt-store",
+]
+
+[[package]]
 name = "dirt-local"
 version = "0.0.0"
 dependencies = [
  "dirt-capture",
  "dirt-core",
+ "dirt-git",
  "dirt-platform",
  "dirt-restic",
  "dirt-store",

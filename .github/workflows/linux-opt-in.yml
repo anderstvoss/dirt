@@ -72,6 +72,7 @@ jobs:
           EXPECTED_RUST_HOST: ${{ matrix.rust-host }}
         run: |
           rustc --version --verbose | grep -Fx "host: $EXPECTED_RUST_HOST"
+          /usr/bin/git --version
 
       - name: Download checksum-pinned Restic
         env:
@@ -122,7 +123,7 @@ jobs:
 
       - name: Run ordinary-user Rust and Python tests
         env:
-          DIRT_TEST_REQUIRE: linux,ordinary,ext4,userns,group,restic,xattr,gnu-time
+          DIRT_TEST_REQUIRE: linux,ordinary,ext4,userns,group,restic,xattr,gnu-time,git
         run: |
           ulimit -c 0
           setup="$RUNNER_TEMP/dirt-opt-in"
