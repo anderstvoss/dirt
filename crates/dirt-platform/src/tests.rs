@@ -73,7 +73,7 @@ fn xattrs_are_raw_and_never_follow_the_final_symlink() {
             Err(PlatformError::Filesystem { source, .. })
                 if source.raw_os_error() == Some(rustix::io::Errno::OPNOTSUPP.raw_os_error()) =>
             {
-                eprintln!("skipped xattr fixture: filesystem returned ENOTSUP");
+                require_or_skip("xattr", "xattr fixture: filesystem returned ENOTSUP");
                 assert!(
                     read_xattrs(&file)
                         .unwrap()
@@ -255,7 +255,10 @@ fn trailing_separator_cannot_redirect_no_follow_operations_to_a_directory() {
         Err(PlatformError::Filesystem { source, .. })
             if source.raw_os_error() == Some(rustix::io::Errno::OPNOTSUPP.raw_os_error()) =>
         {
-            eprintln!("skipped trailing-slash xattr assertions: filesystem returned ENOTSUP");
+            require_or_skip(
+                "xattr",
+                "trailing-slash xattr assertions: filesystem returned ENOTSUP",
+            );
         }
         Err(error) => panic!("{error}"),
     }
@@ -365,4 +368,13 @@ fn tree_copy_preserves_read_only_xattrs_and_acl_mask() {
     let report = copy_tree(&source, &output).unwrap();
     assert!(report.differences.is_empty(), "{:?}", report.differences);
     assert_read_only_metadata(&output, &manifest);
+}
+
+fn require_or_skip(requirement: &str, reason: &str) {
+    let required = std::env::var("DIRT_TEST_REQUIRE").unwrap_or_default();
+    assert!(
+        !required.split(',').any(|item| item == requirement),
+        "required {requirement}: {reason}"
+    );
+    eprintln!("skipped {reason}");
 }

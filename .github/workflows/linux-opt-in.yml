@@ -1,0 +1,159 @@
+name: Linux opt-in tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-opt-in-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  linux-opt-in:
+    name: Linux opt-in and privileged tests (${{ matrix.arch }})
+    if: ${{ !github.event.repository.private }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: amd64
+            rust-host: x86_64-unknown-linux-gnu
+            restic-sha256: 0ccd9fa7885074a24603b051e01bf9bd8b5e45d6a1791e9d9887e9e9372107f7
+          - os: ubuntu-24.04-arm
+            arch: arm64
+            rust-host: aarch64-unknown-linux-gnu
+            restic-sha256: 1188daded239bccb5952a01d2ad33e77a0d3dc34f9d9fc1e7fdda618d44938ef
+    env:
+      RESTIC_VERSION: "0.20.0"
+
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            codeload.github.com:443
+            objects.githubusercontent.com:443
+            raw.githubusercontent.com:443
+            uploads.github.com:443
+            static.rust-lang.org:443
+            static.crates.io:443
+            index.crates.io:443
+            crates.io:443
+            *.actions.githubusercontent.com:443
+            *.blob.core.windows.net:443
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: "1.95.0"
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Confirm native Rust toolchain
+        env:
+          EXPECTED_RUST_HOST: ${{ matrix.rust-host }}
+        run: |
+          rustc --version --verbose | grep -Fx "host: $EXPECTED_RUST_HOST"
+
+      - name: Download checksum-pinned Restic
+        env:
+          ARCH: ${{ matrix.arch }}
+          SHA256: ${{ matrix.restic-sha256 }}
+        run: |
+          setup="$RUNNER_TEMP/dirt-opt-in"
+          mkdir -m 0700 "$setup" "$setup/bin"
+          asset="restic_${RESTIC_VERSION}_linux_${ARCH}.bz2"
+          url=$(curl --fail --silent --show-error --location --retry 3 \
+            --proto '=https' --proto-redir '=https' --output "$setup/$asset" \
+            --write-out '%{url_effective}' \
+            "https://github.com/restic/restic/releases/download/v$RESTIC_VERSION/$asset")
+          # Log only the redirect host. GitHub signs the asset URL's query.
+          host=${url#https://}
+          printf 'Restic download host: %s\n' "${host%%/*}"
+          (cd "$setup" && printf '%s  %s\n' "$SHA256" "$asset" | sha256sum --check)
+          bzip2 --decompress --stdout "$setup/$asset" > "$setup/bin/restic"
+          chmod 0755 "$setup/bin/restic"
+          "$setup/bin/restic" version
+
+      - name: Set up Linux namespaces and secondary group (sudo)
+        run: |
+          setup="$RUNNER_TEMP/dirt-opt-in"
+          # Ubuntu's AppArmor restriction blocks Restic's private user/mount
+          # namespaces and the scanner's real bind-mount fixture. Change this
+          # only on the disposable runner and restore it in cleanup.
+          if test -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns; then
+            sysctl -n kernel.apparmor_restrict_unprivileged_userns > "$setup/apparmor.before"
+            sudo --non-interactive sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          sudo --non-interactive groupadd dirt-ci-fixture
+          sudo --non-interactive usermod -aG dirt-ci-fixture "$(id -un)"
+
+      - name: Set up loop-mounted ext4 scratch (sudo)
+        run: |
+          setup="$RUNNER_TEMP/dirt-opt-in"
+          mkdir "$setup/scratch"
+          truncate --size 2G "$setup/scratch.img"
+          mkfs.ext4 -q -F "$setup/scratch.img"
+          sudo --non-interactive mount -o loop,nodev,nosuid "$setup/scratch.img" "$setup/scratch"
+          sudo --non-interactive chown "$(id -u):$(id -g)" "$setup/scratch"
+          mkdir -m 0700 "$setup/scratch/tmp"
+          sudo --non-interactive install -d -m 0700 -o root -g root "$setup/scratch/root-home"
+
+      - name: Build test executables as runner user
+        run: python3 scripts/linux-opt-in.py build "$RUNNER_TEMP/dirt-opt-in/plan.json"
+
+      - name: Run ordinary-user Rust and Python tests
+        env:
+          DIRT_TEST_REQUIRE: linux,ordinary,ext4,userns,group,restic,xattr,gnu-time
+        run: |
+          ulimit -c 0
+          setup="$RUNNER_TEMP/dirt-opt-in"
+          export TMPDIR="$setup/scratch/tmp"
+          export DIRT_TEST_RESTIC="$setup/bin/restic"
+          export PATH="$setup/bin:$PATH"
+          export DIRT_TEST_SECONDARY_GID
+          DIRT_TEST_SECONDARY_GID=$(getent group dirt-ci-fixture | cut -d: -f3)
+          test -n "$DIRT_TEST_SECONDARY_GID"
+          # Start a fresh process with the extra group, then restore the
+          # login primary group. The test fixture needs a secondary group.
+          sg dirt-ci-fixture -c 'exec sg "$(id -gn "$(id -un)")" -c "exec python3 scripts/linux-opt-in.py unprivileged \"\$RUNNER_TEMP/dirt-opt-in/plan.json\""'
+
+      - name: Run exact privileged xattr cases as real root (sudo)
+        run: |
+          ulimit -c 0
+          setup="$RUNNER_TEMP/dirt-opt-in"
+          export TMPDIR="$setup/scratch/tmp"
+          export DIRT_TEST_RESTIC="$setup/bin/restic"
+          export DIRT_TEST_ROOT_HOME="$setup/scratch/root-home"
+          python3 scripts/linux-opt-in.py root "$setup/plan.json"
+
+      - name: Release ext4 scratch and restore namespace setting (sudo)
+        if: always()
+        run: |
+          setup="$RUNNER_TEMP/dirt-opt-in"
+          status=0
+          if mountpoint -q "$setup/scratch"; then
+            sudo --non-interactive umount "$setup/scratch" || status=1
+          fi
+          if test -f "$setup/apparmor.before"; then
+            previous=$(cat "$setup/apparmor.before")
+            sudo --non-interactive sysctl -q -w "kernel.apparmor_restrict_unprivileged_userns=$previous" || status=1
+          fi
+          exit "$status"
