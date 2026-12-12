@@ -16,6 +16,13 @@ from recovery import guarded_release
 from run import measure
 
 
+def require_or_skip(test, available, requirement, reason):
+    if not available:
+        if requirement in os.environ.get("DIRT_TEST_REQUIRE", "").split(","):
+            test.fail(f"required {requirement}: {reason}")
+        test.skipTest(reason)
+
+
 class StateDigest(unittest.TestCase):
     def test_canonical_order_and_allocation_are_independent(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -30,8 +37,8 @@ class StateDigest(unittest.TestCase):
             self.assertEqual(state_digest(original, metadata=False), state_digest(changed, metadata=False))
             self.assertNotEqual(state_digest(original, metadata=True), state_digest(changed, metadata=True))
 
-    @unittest.skipUnless(sys.platform == "linux", "uses Linux byte filenames and xattrs")
     def test_invalid_utf8_filename_is_distinct(self):
+        require_or_skip(self, sys.platform == "linux", "linux", "uses Linux byte filenames and xattrs")
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             raw = root / os.fsdecode(b"\xff")
@@ -41,8 +48,11 @@ class StateDigest(unittest.TestCase):
             self.assertNotEqual(digest, state_digest(inventory(root), metadata=False))
 
 
-@unittest.skipUnless(sys.platform == "linux" and which("time"), "requires Linux and GNU Time")
 class CommandMeasurement(unittest.TestCase):
+    def setUp(self):
+        require_or_skip(self, sys.platform == "linux", "linux", "requires Linux and GNU Time")
+        require_or_skip(self, which("time"), "gnu-time", "requires Linux and GNU Time")
+
     def test_binary_input_and_nonzero_status(self):
         with tempfile.TemporaryDirectory() as temp:
             env = {"DIRT_LAB_TIME": which("time"), "LC_ALL": "C"}

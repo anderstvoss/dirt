@@ -574,12 +574,15 @@ fn unavailable_namespace_fails_closed_for_writes_and_reads() {
 
 fn secondary_group(primary: u32) -> u32 {
     let groups = successful(Command::new("id").arg("-G"));
-    String::from_utf8(groups.stdout)
-        .unwrap()
+    let groups = String::from_utf8(groups.stdout).unwrap();
+    let fixture = env::var("DIRT_TEST_SECONDARY_GID")
+        .ok()
+        .map(|gid| gid.parse::<u32>().expect("invalid fixture group ID"));
+    groups
         .split_whitespace()
         .map(|id| id.parse::<u32>().unwrap())
-        .find(|&gid| gid != primary)
-        .expect("a secondary group is needed")
+        .find(|&gid| gid != primary && fixture.is_none_or(|expected| expected == gid))
+        .expect("the fixture requires membership in a secondary group")
 }
 
 #[test]
@@ -958,7 +961,10 @@ fn manifest_round_trips_raw_xattr_names_and_named_acls() {
     fs::write(&file, b"fixture").unwrap();
     let uid = fs::metadata(&file).unwrap().uid();
     if uid == 0 {
-        eprintln!("skipped named-ACL namespace fixture: requires an ordinary user");
+        require_or_skip(
+            "ordinary",
+            "named-ACL namespace fixture: requires an ordinary user",
+        );
         return;
     }
     let foreign = if uid == 12345 { 12346 } else { 12345 };
@@ -1037,7 +1043,10 @@ fn unavailable_xattr_is_reported_with_its_name() {
     let path = data.join("file");
     fs::write(&path, b"fixture").unwrap();
     if fs::metadata(&path).unwrap().uid() == 0 {
-        eprintln!("skipped trusted xattr denial fixture: requires an ordinary user");
+        require_or_skip(
+            "ordinary",
+            "trusted xattr denial fixture: requires an ordinary user",
+        );
         return;
     }
     let name = b"trusted.fixture".to_vec();
@@ -1087,9 +1096,12 @@ fn real_root() -> bool {
 
 fn privileged_xattr_round_trip(name: &[u8], fixture: impl FnOnce(&Path) -> Vec<u8>) {
     if !real_root() {
-        eprintln!(
-            "skipped {}: requires real root outside a user namespace",
-            String::from_utf8_lossy(name)
+        require_or_skip(
+            "root",
+            &format!(
+                "{}: requires real root outside a user namespace",
+                String::from_utf8_lossy(name)
+            ),
         );
         return;
     }
@@ -1670,4 +1682,13 @@ fn scanner_store_publish_restore_and_rescan_agree() {
             .unwrap()[b"system.posix_acl_access".as_slice()],
         acl
     );
+}
+
+fn require_or_skip(requirement: &str, reason: &str) {
+    let required = std::env::var("DIRT_TEST_REQUIRE").unwrap_or_default();
+    assert!(
+        !required.split(',').any(|item| item == requirement),
+        "required {requirement}: {reason}"
+    );
+    eprintln!("skipped {reason}");
 }
