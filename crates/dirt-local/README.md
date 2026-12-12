@@ -77,8 +77,12 @@ are per explicit filesystem destination, so different destinations can proceed
 concurrently. All are kernel advisory `flock` locks. Keep the lock files in
 place. The kernel releases the lock when the last associated descriptor closes.
 Native subprocesses inherit the operation lock, so recovery skips an operation
-while its surviving subprocess still holds it. A consumer should inspect
-`RecoveryReport` even when `open` succeeds.
+while its surviving subprocess still holds it. In a multithreaded caller,
+another thread can fork while a lock descriptor is open. The forked child can
+keep the lock alive after the parent closes its descriptor, until the child
+execs and closes its close-on-exec copy or exits. `Busy` can therefore be
+transient. Inspect the `RecoveryReport` even when `open` succeeds and run
+recovery again later for busy operations.
 
 The Linux implementation assumes trusted callers, a private installation
 directory and filesystem support for the durability operations. Live scanning
@@ -90,9 +94,10 @@ leases and cross-repository transactions are separate work.
 ## Validation
 
 The ordinary Rust tests run the capture, journal, catalog, compaction, lock,
-storage exhaustion and permission cases. Native publication and restore crash
-matrices require a Restic 0.20.0 binary, ext4 scratch outside the checkout and
-working private Linux namespaces.
+storage exhaustion and permission cases. The inherited-lock fixture uses
+Python 3 to synchronize the fork and exec with recovery. Native publication
+and restore crash matrices require a Restic 0.20.0 binary, ext4 scratch outside
+the checkout and working private Linux namespaces.
 
 ```sh
 cargo test --locked -p dirt-local

@@ -1,11 +1,12 @@
 use std::{
     collections::BTreeSet,
     env,
+    io::{BufRead as _, BufReader},
     os::unix::{
         fs::{MetadataExt as _, PermissionsExt as _},
         process::ExitStatusExt as _,
     },
-    process::{Child, Command, ExitStatus},
+    process::{Child, Command, ExitStatus, Stdio},
 };
 
 use dirt_capture::{AcquiredView, Capabilities, FailedCapture, LinuxLive, RelativePath};
@@ -210,6 +211,7 @@ fn child_entry() {
         "capture" => {
             lab.capture(&local);
         }
+        "inherited-lock" => assert_recovery_waits_for_exec(&lab, &local),
         "catalog" => local.rebuild().unwrap(),
         "compact" => local.compact().unwrap(),
         _ => panic!("unknown child action {action}"),
@@ -276,7 +278,21 @@ fn capture_crash_matrix_and_stable_retry() {
     ] {
         let lab = Lab::new();
         lab.crash("capture", point);
+        let op = interrupted_capture(&lab);
+        let Intent::Capture { start, .. } = op.intent else {
+            panic!("{point}: expected a capture intent, got {op:?}");
+        };
+        if committed {
+            // Recovery has to use the installed capture, even with its source gone.
+            fs::remove_dir_all(lab.0.join("source")).unwrap();
+        }
         let (local, recovered) = lab.open();
+        let expected = match (committed, point) {
+            (false, _) => Some(RecoveryAction::CaptureRetryable(start)),
+            (true, "done") => None,
+            (true, _) => Some(RecoveryAction::CaptureCompleted),
+        };
+        assert_capture_recovery(point, &op, &recovered, expected.as_ref());
         assert_eq!(
             local.store.record_ids().unwrap().len(),
             usize::from(committed),
@@ -284,52 +300,144 @@ fn capture_crash_matrix_and_stable_retry() {
         );
         lab.assert_work_empty();
         if !committed {
-            let [entry] = recovered.operations.as_slice() else {
-                panic!("{point}: {recovered:?}")
-            };
-            let RecoveryAction::CaptureRetryable(start) = entry.action else {
-                panic!("{point}: {entry:?}")
-            };
+            let rolled_back = local.find(op.id).unwrap();
             let second = recover_after_inherited_lock(&local, RESUME);
-            assert!(
-                matches!(second.operations[0].action, RecoveryAction::CaptureRetryable(s)
-                if s.id() == start.id() && s.captured() == start.captured()),
-                "{point}: {second:?}"
+            assert_capture_recovery(
+                point,
+                &rolled_back,
+                &second,
+                Some(&RecoveryAction::CaptureRetryable(start)),
+            );
+            assert_eq!(
+                rolled_back.phase(),
+                &Phase::RolledBack,
+                "{point}: operation {}, recovery report {second:#?}",
+                op.id
             );
             let record = local
                 .retry_capture(
-                    entry.operation,
+                    op.id,
                     acquisition(&LinuxLive, &Later, &mut OsNameResolver::default()),
                 )
                 .unwrap();
-            assert_eq!(record.id(), start.id());
-            assert_eq!(record.captured(), start.captured());
-        } else if point != "done" {
-            assert!(
-                matches!(
-                    recovered.operations[0].action,
-                    RecoveryAction::CaptureCompleted
-                ),
-                "{point}"
+            assert_eq!(record.id(), start.id(), "{point}: explicit retry");
+            assert_eq!(
+                record.captured(),
+                start.captured(),
+                "{point}: explicit retry"
             );
         }
         let [id] = local.store.record_ids().unwrap()[..] else {
             panic!("{point}")
         };
-        local
-            .verify_capture_payload(&local.store.get_capture(id).unwrap())
-            .unwrap();
+        let capture = local.read_capture(id).unwrap();
+        assert_eq!(capture.record.id(), start.id(), "{point}");
+        assert_eq!(capture.record.captured(), start.captured(), "{point}");
+        let done = local.find(op.id).unwrap();
+        let after_commit = recover_after_inherited_lock(&local, RESUME);
+        assert_capture_recovery(point, &done, &after_commit, None);
+        let rechecked = recover_after_inherited_lock(&local, RESUME);
         assert!(
-            recover_after_inherited_lock(&local, RESUME)
-                .operations
-                .is_empty(),
-            "{point}"
+            !rechecked.catalog_rebuilt,
+            "{point}: operation {}, phase {:?}, expected no catalog rebuild (capture start {start:?}), recovery report {rechecked:#?}",
+            op.id,
+            done.phase(),
         );
-        assert!(
-            !recover_after_inherited_lock(&local, RESUME).catalog_rebuilt,
-            "{point}"
-        );
+        assert_capture_recovery(point, &done, &rechecked, None);
     }
+}
+
+fn interrupted_capture(lab: &Lab) -> Operation {
+    let operations = Journal::lock(&lab.0.join("state"))
+        .unwrap()
+        .read()
+        .unwrap()
+        .operations;
+    assert_eq!(operations.len(), 1, "{operations:#?}");
+    operations.into_values().next().unwrap()
+}
+
+fn assert_capture_recovery(
+    point: &str,
+    op: &Operation,
+    report: &RecoveryReport,
+    expected: Option<&RecoveryAction>,
+) {
+    let matches = match (report.operations.as_slice(), expected) {
+        ([], None) => true,
+        ([entry], Some(action)) if entry.operation == op.id && entry.capture == op.capture => {
+            match (&entry.action, action) {
+                (
+                    RecoveryAction::CaptureRetryable(actual),
+                    RecoveryAction::CaptureRetryable(expected),
+                ) => actual.id() == expected.id() && actual.captured() == expected.captured(),
+                (RecoveryAction::CaptureCompleted, RecoveryAction::CaptureCompleted)
+                | (RecoveryAction::Busy, RecoveryAction::Busy) => true,
+                _ => false,
+            }
+        }
+        _ => false,
+    };
+    assert!(
+        matches,
+        "{point}: operation {}, journal phase before recovery {:?}, expected {expected:?}, actual recovery report {report:#?}",
+        op.id,
+        op.phase(),
+    );
+}
+
+#[test]
+fn recovery_is_busy_until_inherited_capture_lock_closes_on_exec() {
+    let lab = Lab::new();
+    lab.crash("capture", "intent");
+    // Other harness threads could fork and keep additional copies of the
+    // descriptor. Run the controlled scenario in its own test process.
+    let status = lab.spawn("inherited-lock", "").wait().unwrap();
+    assert!(status.success(), "inherited-lock child: {status}");
+}
+
+fn assert_recovery_waits_for_exec(lab: &Lab, local: &Local<'_>) {
+    let op = interrupted_capture(lab);
+    let Intent::Capture { start, .. } = op.intent else {
+        panic!("expected a capture intent, got {op:?}");
+    };
+    assert_eq!(op.phase(), &Phase::RolledBack);
+    let lock = local.operation_lock(&op, true).unwrap();
+
+    // Pass the locked open file description to the Python fixture on stdout.
+    // It sets close-on-exec before forking and then drops its own copy. The
+    // forked child waits for our signal before exec, and stays alive after exec.
+    let mut fixture = Command::new("python3")
+        .args(["-I", "-S", "-c", include_str!("tests/inherited_lock.py")])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(lock))
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut control = fixture.stdin.take().unwrap();
+    let mut status = BufReader::new(fixture.stderr.take().unwrap());
+    let mut line = String::new();
+    status.read_line(&mut line).unwrap();
+    assert_eq!(line, "forked\n");
+
+    let report = local.recover(RESUME).unwrap();
+    assert_capture_recovery("before exec", &op, &report, Some(&RecoveryAction::Busy));
+    assert_eq!(local.find(op.id).unwrap().phase(), &Phase::RolledBack);
+
+    control.write_all(b"x").unwrap();
+    line.clear();
+    status.read_line(&mut line).unwrap();
+    assert_eq!(line, "execed\n");
+    let report = local.recover(RESUME).unwrap();
+    assert_capture_recovery(
+        "after exec",
+        &op,
+        &report,
+        Some(&RecoveryAction::CaptureRetryable(start)),
+    );
+
+    drop(control);
+    assert!(fixture.wait().unwrap().success());
 }
 
 #[test]
@@ -469,12 +577,6 @@ impl AcquiredView for NoSpaceView {
     }
 }
 
-// A sibling test thread can fork while a lock is open. Its close-on-exec copy
-// may briefly survive the parent's drop. Only retry an explicit busy result.
-/// A child process spawned by a concurrent test thread holds copies of this
-/// process's descriptors, including advisory lock descriptors, until it execs.
-/// Recovery correctly reports such an operation as busy, so tests retry for a
-/// bounded time before asserting recovery state.
 fn busy(report: &RecoveryReport) -> bool {
     report
         .operations
@@ -482,6 +584,9 @@ fn busy(report: &RecoveryReport) -> bool {
         .any(|entry| matches!(entry.action, RecoveryAction::Busy))
 }
 
+// A concurrent test's fork can inherit a capture lock. flock belongs to the
+// open file description, so the child's close-on-exec copy can keep it locked
+// after the parent closes its copy. Retry only Busy and keep the test bounded.
 fn recover_after_inherited_lock(local: &Local<'_>, mode: RecoveryMode) -> RecoveryReport {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     loop {
