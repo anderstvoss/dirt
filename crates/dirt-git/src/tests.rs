@@ -157,24 +157,6 @@ fn file_remote(path: &Path) -> Remote {
     }
 }
 
-fn scan_bytes(path: &Path, banned: &[&[u8]]) {
-    if path.is_dir() {
-        for entry in fs::read_dir(path).unwrap() {
-            let entry = entry.unwrap();
-            scan_bytes(&entry.path(), banned);
-        }
-    } else {
-        let bytes = fs::read(path).unwrap();
-        assert!(
-            banned
-                .iter()
-                .all(|needle| !bytes.windows(needle.len()).any(|part| part == *needle)),
-            "{}",
-            path.display()
-        );
-    }
-}
-
 #[test]
 fn direct_transfer_and_independent_recovery() {
     let lab = lab();
@@ -345,17 +327,7 @@ fn verify_privacy(repo: &Repository, root: &Path) {
         b"receive-pack ".as_slice(),
         b"fetch-pack ".as_slice(),
     ];
-    scan_bytes(repo.path(), banned);
-    for oid in all_objects(repo) {
-        let kind = git(repo, &["cat-file", "-t", &oid]);
-        let kind = std::str::from_utf8(&kind).unwrap().trim();
-        let object = git(repo, &["cat-file", kind, &oid]);
-        assert!(
-            banned
-                .iter()
-                .all(|needle| !object.windows(needle.len()).any(|part| part == *needle))
-        );
-    }
+    test_support::scan_store(repo, banned).unwrap();
 }
 
 fn allocated_tree(root: &Path) -> u64 {
@@ -602,10 +574,7 @@ fn account_fixture_child() {
 #[test]
 #[ignore = "requires unprivileged user and UTS namespaces"]
 fn captures_and_restores_under_distinct_namespace_accounts() {
-    let namespace = Command::new("/usr/bin/unshare")
-        .args(["--user", "--map-root-user", "--uts", "true"])
-        .output();
-    if !namespace.is_ok_and(|result| result.status.success()) {
+    if !test_support::uts_available() {
         let strict = std::env::var("DIRT_TEST_REQUIRE").unwrap_or_default();
         assert!(
             !strict.split(',').any(|item| item == "userns"),
@@ -619,15 +588,19 @@ fn captures_and_restores_under_distinct_namespace_accounts() {
     let primary = Repository::init(&root.join("capture.git")).unwrap();
     let target = Repository::init(&root.join("target.git")).unwrap();
     let test = std::env::current_exe().unwrap();
-    success(Command::new("/usr/bin/unshare")
-        .args(["--user","--map-root-user","--uts","/bin/sh","-c",
-            r#"hostname dirt-synthetic-capture-host && exec unshare --user --map-user=1501 --map-group=1501 "$1" --exact tests::account_fixture_child --nocapture"#,
-            "dirt-account-fixture"])
+    let mut capture = Command::new("/usr/bin/unshare");
+    capture
+        .args(["--user", "--map-user=1501", "--map-group=1501"])
         .arg(&test)
-        .env("USER","dirt-synthetic-capturer")
-        .env("LOGNAME","dirt-synthetic-capturer")
-        .env("DIRT_GIT_ACCOUNT_FIXTURE",root)
-        .output().unwrap());
+        .args(["--exact", "tests::account_fixture_child", "--nocapture"])
+        .env("USER", "dirt-synthetic-capturer")
+        .env("LOGNAME", "dirt-synthetic-capturer")
+        .env("DIRT_GIT_ACCOUNT_FIXTURE", root);
+    success(
+        test_support::in_uts(&capture, "dirt-synthetic-capture-host")
+            .output()
+            .unwrap(),
+    );
     success(
         Command::new(&test)
             .args(["--exact", "tests::account_fixture_child", "--nocapture"])
@@ -649,19 +622,7 @@ fn captures_and_restores_under_distinct_namespace_accounts() {
         b"fetch-pack ",
     ];
     for repo in [&primary, &target] {
-        scan_bytes(repo.path(), banned);
-        for oid in all_objects(repo) {
-            let kind = git(repo, &["cat-file", "-t", &oid]);
-            let payload = git(
-                repo,
-                &["cat-file", std::str::from_utf8(&kind).unwrap().trim(), &oid],
-            );
-            assert!(
-                banned
-                    .iter()
-                    .all(|needle| !payload.windows(needle.len()).any(|bytes| bytes == *needle))
-            );
-        }
+        test_support::scan_store(repo, banned).unwrap();
     }
 }
 
@@ -703,3 +664,67 @@ fn capture_profile_rejects_a_fifo_before_git_writes() {
 }
 
 mod transports;
+
+#[test]
+fn privacy_scan_detects_decoded_loose_and_packed_objects_and_delimited_side_files() {
+    let lab = lab();
+    let repo = Repository::init(&lab.0.join("store.git")).unwrap();
+    let identity = b"dirt-synthetic-privacy-needle";
+    let oid = Oid::line(
+        &repo
+            .git
+            .run(
+                "hash-object",
+                &["-w", "--no-filters", "--stdin"],
+                Some(b"root vm\0dirt-synthetic-privacy-needle\n"),
+                None,
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    let oid = oid.as_str();
+    test_support::scan_store(&repo, &[b"vm", b"root"]).unwrap();
+    let assert_object_leak = || {
+        let error = test_support::scan_store(&repo, &[identity]).unwrap_err();
+        assert!(
+            error.to_string().contains(&format!("Git blob {oid}")),
+            "{error}"
+        );
+    };
+    assert_object_leak();
+
+    let pack = repo.path().join("objects/pack");
+    let keep = pack.join(format!("pack-{oid}.keep"));
+    fs::write(&keep, b"vm-fixture root.example\n").unwrap();
+    test_support::scan_store(&repo, &[b"vm", b"root"]).unwrap();
+    for needle in [b"vm".as_slice(), b"root".as_slice()] {
+        fs::write(&keep, [b"synthetic on ".as_slice(), needle, b"\n"].concat()).unwrap();
+        let error = test_support::scan_store(&repo, &[needle]).unwrap_err();
+        assert!(error.to_string().contains(".keep"), "{error}");
+    }
+    fs::remove_file(keep).unwrap();
+    let side_file = pack.join("fixture.rev");
+    fs::write(&side_file, b"synthetic on vm\n").unwrap();
+    let error = test_support::scan_store(&repo, &[b"vm"]).unwrap_err();
+    assert!(error.to_string().contains("fixture.rev"), "{error}");
+    fs::remove_file(side_file).unwrap();
+
+    let basename = pack.join("pack");
+    let object_input = format!("{oid}\n");
+    let packed = Oid::line(
+        &repo
+            .git
+            .run(
+                "pack-objects",
+                &[basename.to_str().unwrap()],
+                Some(object_input.as_bytes()),
+                None,
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(pack.join(format!("pack-{}.pack", packed.as_str())).exists());
+    fs::remove_file(repo.path().join("objects").join(&oid[..2]).join(&oid[2..])).unwrap();
+    assert_object_leak();
+    test_support::scan_store(&repo, &[b"vm", b"root"]).unwrap();
+}

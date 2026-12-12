@@ -14,5 +14,8 @@ dirt-git = { path = "../dirt-git", version = "=0.0.0" }
 dirt-restic = { path = "../dirt-restic", version = "=0.0.0" }
 dirt-store = { path = "../dirt-store", version = "=0.0.0" }
 
+[dev-dependencies]
+dirt-git = { path = "../dirt-git", version = "=0.0.0", features = ["test-support"] }
+
 [lints]
 workspace = true

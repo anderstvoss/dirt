@@ -7,6 +7,10 @@ mod objects;
 mod refs;
 mod remote;
 
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod test_support;
+
 use std::{
     fmt, fs, io,
     path::{Path, PathBuf},

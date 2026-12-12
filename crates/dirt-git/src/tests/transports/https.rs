@@ -8,21 +8,10 @@ fn serve(root: &Path) -> (Server, u16) {
     let port = root.join("https-port");
     let fixture = root.join("smart_https.py");
     fs::write(&fixture, include_str!("../smart_https.py")).unwrap();
+    let mut python = Command::new(PYTHON);
+    python.arg(fixture).arg(root);
     let mut server = Server::start(
-        Command::new(UNSHARE)
-            .args([
-                "--user",
-                "--map-root-user",
-                "--uts",
-                "/bin/sh",
-                "-c",
-                r#"hostname "$1" && shift && exec "$@""#,
-                "dirt-https",
-                SERVER_HOST,
-                PYTHON,
-            ])
-            .arg(fixture)
-            .arg(root),
+        &mut test_support::in_uts(&python, SERVER_HOST),
         root.join("https-server.log"),
     );
     let mut bound = None;
@@ -161,17 +150,12 @@ fn verify_interrupted_receive(
             .any(|path| path.extension().is_some_and(|kind| kind == "pack"))
     );
     assert!(all_objects(target).contains(reference.as_str()));
-    assert!(
-        !fs::read(keep[0])
-            .unwrap()
-            .windows(client.len())
-            .any(|bytes| bytes == client)
-    );
     let token = fs::read(root.join("fixture-token")).unwrap();
-    scan_bytes(
-        target.path(),
+    test_support::scan_store(
+        target,
         &[client, &token, root.as_os_str().as_encoded_bytes()],
-    );
+    )
+    .unwrap();
 }
 
 #[test]

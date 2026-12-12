@@ -10,6 +10,7 @@ use std::{
 
 use dirt_capture::{AcquiredView, Capabilities, FailedCapture, LinuxLive, RelativePath};
 use dirt_core::manifest::Timestamp;
+use dirt_git::test_support;
 use dirt_platform::{OsClock, OsNameResolver, OsRandom, source::Stage};
 use dirt_restic::{Location, PasswordSource};
 
@@ -56,7 +57,11 @@ impl Lab {
     }
 
     fn command(&self, action: &str, point: &str) -> Command {
-        let mut child = Command::new("/proc/self/exe");
+        self.command_at(Path::new("/proc/self/exe"), action, point)
+    }
+
+    fn command_at(&self, executable: &Path, action: &str, point: &str) -> Command {
+        let mut child = Command::new(executable);
         child
             .args(["--exact", "tests::child_entry", "--nocapture"])
             .env("DIRT_LOCAL_TEST_ROOT", &self.0)
@@ -952,21 +957,50 @@ fn add_foreign_ref(repo: &dirt_git::Repository) -> Vec<u8> {
     oid.into_bytes()
 }
 
-fn check_direct_store_privacy(path: &Path, needles: &[&[u8]]) {
-    if path.is_dir() {
-        for entry in fs::read_dir(path).unwrap() {
-            check_direct_store_privacy(&entry.unwrap().path(), needles);
+const CAPTURE_ACCOUNT: &str = "dirt-synthetic-capture-account";
+
+struct CrashIdentity {
+    user: String,
+    hostname: String,
+    private: Option<PrivateCrashHost>,
+}
+
+struct PrivateCrashHost {
+    hostname: String,
+    fixture: Lab,
+}
+
+impl PrivateCrashHost {
+    fn new() -> Self {
+        let fixture = Lab::new();
+        // The namespace wrapper cannot resolve /proc/self/exe to the test
+        // harness. Copy its current executable once, independent of relinks.
+        fs::copy("/proc/self/exe", fixture.0.join("test-child")).unwrap();
+        Self {
+            hostname: format!("dirt-crash-{}", new_capture_id(&OsRandom).unwrap()),
+            fixture,
         }
-    } else {
-        let bytes = fs::read(path).unwrap();
-        for needle in needles {
+    }
+}
+
+impl CrashIdentity {
+    fn new() -> Self {
+        let private = test_support::uts_available();
+        if !private {
+            let requirements = env::var("DIRT_TEST_REQUIRE").unwrap_or_default();
             assert!(
-                !bytes
-                    .windows(needle.len())
-                    .any(|candidate| candidate == *needle),
-                "{}",
-                path.display()
+                !requirements.split(',').any(|name| name == "userns"),
+                "required private UTS namespaces are unavailable"
             );
+        }
+        Self {
+            user: successful(Command::new("/usr/bin/id").arg("-un"))
+                .trim()
+                .into(),
+            hostname: successful(&mut Command::new("/usr/bin/hostname"))
+                .trim()
+                .into(),
+            private: private.then(PrivateCrashHost::new),
         }
     }
 }
@@ -1016,12 +1050,18 @@ fn git_publication_and_direct_transfer_crash_matrix() {
         ("indexed", true, true),
         ("done", true, true),
     ];
+    let identity = CrashIdentity::new();
     for (point, complete, marked) in cases {
-        verify_git_publication_crash(point, complete, marked);
+        verify_git_publication_crash(point, complete, marked, &identity);
     }
 }
 
-fn verify_git_publication_crash(point: &str, complete: bool, marked: bool) {
+fn verify_git_publication_crash(
+    point: &str,
+    complete: bool,
+    marked: bool,
+    identity: &CrashIdentity,
+) {
     let lab = Lab::new();
     let [main, remote_a, remote_b] = git_crash_repos(&lab);
     let network = point.contains("-network-") || point == "git-pushed";
@@ -1032,11 +1072,7 @@ fn verify_git_publication_crash(point: &str, complete: bool, marked: bool) {
     let (local, _) = open_git_lab(&lab, &main, RESUME);
     let record = lab.capture(&local);
     fs::write(lab.0.join("capture-id"), record.id().to_string()).unwrap();
-    let user = b"dirt-synthetic-capture-account";
-    let hostname = successful(&mut Command::new("/usr/bin/hostname"));
-    let mut child = lab.command("git-publish", point);
-    child.env("USER", std::str::from_utf8(user).unwrap());
-    let mut child = child.spawn().unwrap();
+    let mut child = spawn_git_crash(&lab, point, identity.private.as_ref());
     let pid = child.id().to_string();
     expect_abort(child.wait().unwrap(), point);
     let pair = main.capture_refs(record.dataset(), record.id()).unwrap();
@@ -1079,8 +1115,7 @@ fn verify_git_publication_crash(point: &str, complete: bool, marked: bool) {
     assert_interrupted_git_store_privacy(
         &lab.0,
         [&main, &remote_a, &remote_b],
-        user,
-        hostname.trim(),
+        identity,
         &pid,
         point,
     );
@@ -1111,6 +1146,21 @@ fn verify_git_publication_crash(point: &str, complete: bool, marked: bool) {
         assert!(repo.missing_pairs().unwrap().is_empty(), "{point}");
     }
     lab.assert_work_empty();
+}
+
+fn spawn_git_crash(lab: &Lab, point: &str, private: Option<&PrivateCrashHost>) -> Child {
+    let mut child = match private {
+        Some(host) => lab.command_at(&host.fixture.0.join("test-child"), "git-publish", point),
+        None => lab.command("git-publish", point),
+    };
+    child
+        .env("USER", CAPTURE_ACCOUNT)
+        .env("LOGNAME", CAPTURE_ACCOUNT);
+    match private {
+        Some(host) => test_support::in_uts(&child, &host.hostname).spawn(),
+        None => child.spawn(),
+    }
+    .unwrap()
 }
 
 fn assert_git_recovered_once(point: &str, recovered: &RecoveryReport) {
@@ -1144,24 +1194,25 @@ exec /bin/sh -c "$1"
 fn assert_interrupted_git_store_privacy(
     root: &Path,
     repos: [&dirt_git::Repository; 3],
-    user: &[u8],
-    hostname: &str,
+    identity: &CrashIdentity,
     pid: &str,
     point: &str,
 ) {
+    let needle = format!("receive-pack {pid} on ");
+    let mut needles: Vec<&[u8]> = vec![
+        CAPTURE_ACCOUNT.as_bytes(),
+        identity.user.as_bytes(),
+        identity.hostname.as_bytes(),
+        root.as_os_str().as_encoded_bytes(),
+        needle.as_bytes(),
+        b"fetch-pack ",
+        b"receive-pack ",
+    ];
+    if let Some(host) = &identity.private {
+        needles.push(host.hostname.as_bytes());
+    }
     for repo in repos {
-        let needle = format!("receive-pack {pid} on ");
-        check_direct_store_privacy(
-            repo.path(),
-            &[
-                user,
-                hostname.as_bytes(),
-                root.as_os_str().as_encoded_bytes(),
-                needle.as_bytes(),
-                b"fetch-pack ",
-                b"receive-pack ",
-            ],
-        );
+        test_support::scan_store(repo, &needles).unwrap_or_else(|error| panic!("{point}: {error}"));
         assert!(!repo.path().join("FETCH_HEAD").exists(), "{point}");
     }
 }
@@ -1250,12 +1301,13 @@ fn git_orphan_requires_authorization_and_reports_stale_ref_lock() {
 
 #[test]
 fn git_network_replication_crash_matrix() {
+    let identity = CrashIdentity::new();
     for point in [
         "git-before-network-capture",
         "git-after-network-capture",
         "git-after-network-record",
         "git-pushed",
     ] {
-        verify_git_publication_crash(point, true, true);
+        verify_git_publication_crash(point, true, true, &identity);
     }
 }

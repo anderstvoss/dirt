@@ -76,6 +76,12 @@ server PID and hostname in its surviving .keep file. `DIRT_TEST_REQUIRE`
 accepts `ssh` and `https`. To use an archive-extracted OpenSSH server, set
 DIRT_TEST_SSHD to its absolute binary path.
 
+The privacy tests scan objects after decoding them through Git, including
+packed objects. They read side files such as reflogs and pack .keep files
+directly. Names shorter than eight bytes are checked as delimited tokens in
+text side files. Crash tests use a random synthetic UTS hostname on runners
+with private namespace support.
+
 ## Publication and recovery
 
 | Durable local phase | Required evidence |
