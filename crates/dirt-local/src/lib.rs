@@ -1,4 +1,4 @@
-//! Durable single-installation capture, Restic publication and restore.
+//! Durable single-installation capture, publication and restore.
 #![forbid(unsafe_code)]
 #![cfg(target_os = "linux")]
 

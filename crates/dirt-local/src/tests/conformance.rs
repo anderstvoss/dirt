@@ -1,0 +1,869 @@
+use std::{
+    ffi::OsStr,
+    io::Seek as _,
+    os::unix::{
+        ffi::OsStrExt as _,
+        fs::{FileTypeExt as _, symlink},
+    },
+};
+
+use dirt_capture::verify_tree::{self, Field, PlatformXattrs, Report, Verification};
+use dirt_core::{
+    encoding::decode_manifest, manifest::EntryPath, part::Part, state::full_state_digest,
+};
+
+use super::*;
+
+trait Backend {
+    fn attach<'a>(&'a self, id: RepositoryId, destinations: &mut Destinations<'a>);
+
+    fn restore(
+        &self,
+        local: &Local<'_>,
+        record: &CaptureRecord,
+        path: &Path,
+    ) -> Result<Report, Error> {
+        self.restore_to(local, record, destination(), path)
+    }
+
+    fn restore_to(
+        &self,
+        local: &Local<'_>,
+        record: &CaptureRecord,
+        repository: RepositoryId,
+        path: &Path,
+    ) -> Result<Report, Error>;
+
+    fn records(&self, dataset: Option<DatasetId>) -> Vec<CaptureRecord>;
+    fn catalog(&self, dataset: DatasetId) -> Catalog;
+    fn lose_complete(&self, lab: &Lab, record: &CaptureRecord, publication: Publication);
+    fn foreign(&self, lab: &Lab) -> String;
+    fn authorize_cleanup(
+        &self,
+        lab: &Lab,
+        local: &Local<'_>,
+        entry: &RecoveryEntry,
+        again: &RecoveryEntry,
+        foreign: &str,
+    );
+}
+
+#[derive(Default)]
+struct Destinations<'a> {
+    git: BTreeMap<RepositoryId, GitDestination<'a>>,
+    restic: BTreeMap<RepositoryId, &'a Repository>,
+}
+
+struct Fixture {
+    name: &'static str,
+    init: fn(&Lab) -> Box<dyn Backend>,
+    reopen: fn(&Lab) -> Box<dyn Backend>,
+    before_native: &'static [&'static str],
+    after_native: &'static [&'static str],
+    orphan_phase: &'static str,
+    accepts_empty: bool,
+    journals_missing_pair: bool,
+}
+
+impl Fixture {
+    fn crash(&self, lab: &Lab, operation: &str, point: &str) {
+        lab.crash(&format!("{}:{operation}", self.name), point);
+    }
+}
+
+const GIT: Fixture = Fixture {
+    name: "git",
+    init: |lab| Box::new(dirt_git::Repository::init(&lab.0.join("main.git")).unwrap()),
+    reopen: |lab| Box::new(dirt_git::Repository::open(&lab.0.join("main.git")).unwrap()),
+    before_native: &[
+        "intent",
+        "git-before-blob",
+        "git-after-blob",
+        "git-native-complete",
+        "git-complete",
+        "git-before-capture-ref",
+        "git-capture-ref-prepared",
+    ],
+    after_native: &[
+        "git-after-capture-ref",
+        "git-capture-ref",
+        "verified",
+        "git-before-record-ref",
+        "git-record-ref-prepared",
+        "git-after-record-ref",
+        "git-record",
+        "git-index-write",
+        "git-index-sync",
+        "git-index-rename",
+        "indexed",
+    ],
+    orphan_phase: "git-after-capture-ref",
+    accepts_empty: false,
+    journals_missing_pair: true,
+};
+
+const RESTIC: Fixture = Fixture {
+    name: "restic",
+    init: |lab| Box::new(lab.new_restic()),
+    reopen: |lab| Box::new(lab.restic()),
+    before_native: &["intent"],
+    after_native: &[
+        "native-complete",
+        "complete",
+        "verified",
+        "native-pending-record",
+        "native-record",
+        "record",
+        "index-write",
+        "index-sync",
+        "index-rename",
+        "native-index",
+        "indexed",
+    ],
+    orphan_phase: "native-complete",
+    accepts_empty: true,
+    journals_missing_pair: false,
+};
+
+const FIXTURES: &[Fixture] = &[GIT, RESTIC];
+
+impl Backend for dirt_git::Repository {
+    fn attach<'a>(&'a self, id: RepositoryId, destinations: &mut Destinations<'a>) {
+        destinations.git.insert(
+            id,
+            GitDestination {
+                repository: self,
+                remotes: BTreeMap::new(),
+            },
+        );
+    }
+
+    fn restore_to(
+        &self,
+        local: &Local<'_>,
+        record: &CaptureRecord,
+        repository: RepositoryId,
+        path: &Path,
+    ) -> Result<Report, Error> {
+        local.restore_git(record.dataset(), record.id(), repository, path, &OsRandom)
+    }
+
+    fn records(&self, dataset: Option<DatasetId>) -> Vec<CaptureRecord> {
+        self.list_records(dataset).unwrap()
+    }
+
+    fn catalog(&self, dataset: DatasetId) -> Catalog {
+        self.rebuild_catalog(dataset).unwrap()
+    }
+
+    fn lose_complete(&self, _: &Lab, record: &CaptureRecord, publication: Publication) {
+        let Publication::Git(locators) = publication else {
+            panic!("expected Git locators")
+        };
+        successful(
+            Command::new("/usr/bin/git")
+                .arg("--git-dir")
+                .arg(self.path())
+                .args(["update-ref", "-d"])
+                .arg(format!(
+                    "refs/dirt/datasets/{}/captures/{}",
+                    record.dataset(),
+                    record.id()
+                ))
+                .arg(locators.complete.as_str()),
+        );
+        let missing = self.missing_pairs().unwrap();
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].capture, record.id());
+        assert_eq!(missing[0].dataset, record.dataset());
+        assert_eq!(missing[0].record.as_ref(), Some(&locators.record));
+        assert!(missing[0].complete.is_none());
+    }
+
+    fn foreign(&self, _: &Lab) -> String {
+        String::from_utf8(add_foreign_ref(self)).unwrap()
+    }
+
+    fn authorize_cleanup(
+        &self,
+        _: &Lab,
+        local: &Local<'_>,
+        entry: &RecoveryEntry,
+        again: &RecoveryEntry,
+        foreign: &str,
+    ) {
+        let (RecoveryAction::GitOrphan(oid), RecoveryAction::GitOrphan(reported)) =
+            (&entry.action, &again.action)
+        else {
+            panic!("{entry:?}, {again:?}")
+        };
+        assert_eq!(oid, reported);
+        let unauthorized = dirt_git::Oid::parse(foreign.trim()).unwrap();
+        assert!(matches!(
+            local.delete_git_orphan(entry.operation, &unauthorized),
+            Err(Error::NoOwnedOrphan(_))
+        ));
+        local.delete_git_orphan(entry.operation, oid).unwrap();
+        assert!(self.missing_pairs().unwrap().is_empty());
+        assert_eq!(
+            fs::read_to_string(self.path().join("refs/heads/foreign")).unwrap(),
+            foreign
+        );
+    }
+}
+
+impl Backend for Repository {
+    fn attach<'a>(&'a self, id: RepositoryId, destinations: &mut Destinations<'a>) {
+        destinations.restic.insert(id, self);
+    }
+
+    fn restore_to(
+        &self,
+        local: &Local<'_>,
+        record: &CaptureRecord,
+        repository: RepositoryId,
+        path: &Path,
+    ) -> Result<Report, Error> {
+        local.restore(record.id(), repository, path, &OsRandom)
+    }
+
+    fn records(&self, dataset: Option<DatasetId>) -> Vec<CaptureRecord> {
+        self.list_records(dataset).unwrap().value
+    }
+
+    fn catalog(&self, dataset: DatasetId) -> Catalog {
+        self.rebuild_catalog(dataset).unwrap().value
+    }
+
+    fn lose_complete(&self, lab: &Lab, _: &CaptureRecord, publication: Publication) {
+        let Publication::Restic(locators) = publication else {
+            panic!("expected Restic locators")
+        };
+        successful(
+            lab.native_restic()
+                .args(["forget", locators.complete.as_str()]),
+        );
+    }
+
+    fn foreign(&self, lab: &Lab) -> String {
+        successful(
+            lab.native_restic()
+                .args(["backup", "--tag", "conformance-foreign", "source"]),
+        );
+        foreign_snapshots(lab)
+    }
+
+    fn authorize_cleanup(
+        &self,
+        lab: &Lab,
+        local: &Local<'_>,
+        entry: &RecoveryEntry,
+        again: &RecoveryEntry,
+        foreign: &str,
+    ) {
+        let (RecoveryAction::Orphan(snapshot), RecoveryAction::Orphan(reported)) =
+            (&entry.action, &again.action)
+        else {
+            panic!("{entry:?}, {again:?}")
+        };
+        assert_eq!(snapshot, reported);
+        let id = foreign
+            .split_once("\"id\":\"")
+            .unwrap()
+            .1
+            .split_once('"')
+            .unwrap()
+            .0;
+        let unauthorized = SnapshotId::parse(id).unwrap();
+        assert!(matches!(
+            local.forget_unpublished(entry.operation, &unauthorized),
+            Err(Error::NoOwnedOrphan(_))
+        ));
+        local.forget_unpublished(entry.operation, snapshot).unwrap();
+        assert_eq!(foreign_snapshots(lab), foreign);
+    }
+}
+
+fn second() -> RepositoryId {
+    RepositoryId::from_random_bytes([3; 16])
+}
+
+fn other_dataset() -> DatasetId {
+    DatasetId::from_random_bytes([4; 16])
+}
+
+fn open<'a>(
+    lab: &Lab,
+    backends: impl IntoIterator<Item = (RepositoryId, &'a dyn Backend)>,
+) -> Local<'a> {
+    let mut destinations = Destinations::default();
+    for (id, backend) in backends {
+        backend.attach(id, &mut destinations);
+    }
+    Local::open_with_git(
+        &lab.0.join("state"),
+        destinations.restic,
+        destinations.git,
+        ORPHANS,
+    )
+    .unwrap()
+    .0
+}
+
+pub(super) fn child(lab: &Lab, kind: &str, operation: &str) {
+    let fixture = FIXTURES
+        .iter()
+        .find(|fixture| fixture.name == kind)
+        .unwrap();
+    let backend = (fixture.reopen)(lab);
+    let local = open(lab, [(destination(), backend.as_ref())]);
+    let id = fs::read_to_string(lab.0.join("capture-id"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let record = local.read_capture(id).unwrap().record;
+    match operation {
+        "publish" => {
+            local.publish_to(id, destination(), &OsRandom).unwrap();
+        }
+        "restore" => {
+            backend
+                .restore(&local, &record, &lab.0.join("restored"))
+                .unwrap();
+        }
+        _ => panic!("unknown conformance operation {operation}"),
+    }
+}
+
+fn select(lab: &Lab, record: &CaptureRecord) {
+    fs::write(lab.0.join("capture-id"), record.id().to_string()).unwrap();
+}
+
+fn status(local: &Local<'_>, record: &CaptureRecord, id: RepositoryId) -> PublicationStatus {
+    local.publication_status(record.id(), id).unwrap()
+}
+
+fn populated_source(lab: &Lab) {
+    let source = lab.0.join("source");
+    fs::create_dir(source.join("empty")).unwrap();
+    fs::set_permissions(source.join("empty"), fs::Permissions::from_mode(0o750)).unwrap();
+    fs::create_dir_all(source.join("nested/.git")).unwrap();
+    fs::write(source.join("nested/.git/config"), b"opaque fixture bytes\n").unwrap();
+    fs::write(source.join(OsStr::from_bytes(b"raw-\xff")), [0, 128, 255]).unwrap();
+    fs::hard_link(source.join("file"), source.join("hardlink")).unwrap();
+    symlink("file", source.join("symlink")).unwrap();
+    fs::set_permissions(source.join("file"), fs::Permissions::from_mode(0o640)).unwrap();
+    dirt_platform::set_xattr(&source.join("file"), b"user.fixture", b"\xff\0value").unwrap();
+    successful(
+        Command::new("/usr/bin/mkfifo")
+            .args(["-m", "620"])
+            .arg(source.join("fifo")),
+    );
+    let mut sparse = File::create(source.join("sparse")).unwrap();
+    sparse.write_all(b"start").unwrap();
+    sparse.seek(io::SeekFrom::Start(16 * 1024 * 1024)).unwrap();
+    sparse.write_all(b"end").unwrap();
+}
+
+fn verify_tree(local: &Local<'_>, record: &CaptureRecord, path: &Path) {
+    let stored = local.read_capture(record.id()).unwrap();
+    assert_eq!(&stored.record, record);
+    let report = verify_tree::verify(path, &stored.metadata.manifest, &PlatformXattrs).unwrap();
+    assert!(report.is_match(), "{report:?}");
+}
+
+fn round_trip(fixture: &Fixture) {
+    let lab = Lab::new();
+    let other = Lab::new();
+    let primary = (fixture.init)(&lab);
+    let secondary = (fixture.init)(&other);
+    let local = open(
+        &lab,
+        [
+            (destination(), primary.as_ref()),
+            (second(), secondary.as_ref()),
+        ],
+    );
+
+    populated_source(&lab);
+    let record = lab.capture(&local);
+    let independent = local
+        .capture(
+            other_dataset(),
+            &other.0.join("source"),
+            &OsRandom,
+            acquisition(&LinuxLive, &OsClock, &mut OsNameResolver::default()),
+        )
+        .unwrap();
+    assert_eq!(
+        status(&local, &record, destination()),
+        PublicationStatus::Failed
+    );
+    let first = local
+        .publish_to(record.id(), destination(), &OsRandom)
+        .unwrap();
+    assert_eq!(
+        status(&local, &record, destination()),
+        PublicationStatus::Available
+    );
+    assert_eq!(status(&local, &record, second()), PublicationStatus::Failed);
+    local.publish_to(record.id(), second(), &OsRandom).unwrap();
+    local
+        .publish_to(independent.id(), destination(), &OsRandom)
+        .unwrap();
+    assert_eq!(
+        status(&local, &independent, second()),
+        PublicationStatus::Failed
+    );
+    assert_eq!(primary.records(Some(dataset())), vec![record.clone()]);
+    assert_eq!(
+        primary.records(Some(other_dataset())),
+        vec![independent.clone()]
+    );
+    assert_eq!(secondary.records(None), vec![record.clone()]);
+
+    let output = lab.0.join("output");
+    assert!(
+        primary
+            .restore(&local, &record, &output)
+            .unwrap()
+            .is_match()
+    );
+    verify_tree(&local, &record, &output);
+    assert!(
+        matches!(primary.restore(&local, &record, &output), Err(Error::DestinationOccupied(path)) if path == output)
+    );
+    verify_tree(&local, &record, &output);
+
+    primary.lose_complete(&lab, &record, first);
+    assert_eq!(
+        status(&local, &record, destination()),
+        PublicationStatus::Partial
+    );
+    assert_eq!(
+        status(&local, &record, second()),
+        PublicationStatus::Available
+    );
+    assert_eq!(
+        status(&local, &independent, destination()),
+        PublicationStatus::Available
+    );
+    assert_eq!(
+        primary.catalog(dataset()).record(record.id()),
+        Some(&record)
+    );
+    assert_eq!(
+        primary.catalog(other_dataset()).record(independent.id()),
+        Some(&independent)
+    );
+    assert_missing_restore(fixture, &lab, primary.as_ref(), &local, &record);
+    let fresh = Lab::new();
+    let from_repository = open(&fresh, [(second(), secondary.as_ref())]);
+    let surviving = lab.0.join("surviving-copy");
+    assert!(
+        secondary
+            .restore_to(&from_repository, &record, second(), &surviving)
+            .unwrap()
+            .is_match()
+    );
+    verify_tree(&local, &record, &surviving);
+    durable::remove_stage(&local.store.payload_dir(record.id())).unwrap();
+    local.rebuild().unwrap();
+    assert_eq!(
+        local.catalog(dataset()).unwrap().record(record.id()),
+        Some(&record)
+    );
+    assert!(local.read_capture(record.id()).is_err());
+    recover_clean(&local, &lab);
+    recover_clean(&from_repository, &fresh);
+}
+
+fn assert_missing_restore(
+    fixture: &Fixture,
+    lab: &Lab,
+    backend: &dyn Backend,
+    local: &Local<'_>,
+    record: &CaptureRecord,
+) {
+    let absent = lab.0.join("missing-pair-output");
+    assert!(backend.restore(local, record, &absent).is_err());
+    assert!(!absent.exists());
+    let recovery = recover_after_inherited_lock(local, RESUME);
+    if fixture.journals_missing_pair {
+        let [entry] = recovery.operations.as_slice() else {
+            panic!("{recovery:?}")
+        };
+        assert_eq!(entry.capture, record.id());
+        assert!(matches!(entry.action, RecoveryAction::RestoreCancelled));
+    } else {
+        assert!(recovery.operations.is_empty(), "{recovery:?}");
+    }
+}
+
+fn foreign_snapshots(lab: &Lab) -> String {
+    successful(
+        lab.native_restic()
+            .args(["snapshots", "--json", "--tag", "conformance-foreign"]),
+    )
+}
+
+fn orphan_cleanup(fixture: &Fixture) {
+    let lab = Lab::new();
+    let other = Lab::new();
+    let primary = (fixture.init)(&lab);
+    let secondary = (fixture.init)(&other);
+    let local = open(
+        &lab,
+        [
+            (destination(), primary.as_ref()),
+            (second(), secondary.as_ref()),
+        ],
+    );
+    let foreign = primary.foreign(&lab);
+    let independent = local
+        .capture(
+            other_dataset(),
+            &other.0.join("source"),
+            &OsRandom,
+            acquisition(&LinuxLive, &OsClock, &mut OsNameResolver::default()),
+        )
+        .unwrap();
+    local
+        .publish_to(independent.id(), destination(), &OsRandom)
+        .unwrap();
+    let record = lab.capture(&local);
+    local.publish_to(record.id(), second(), &OsRandom).unwrap();
+    select(&lab, &record);
+    fixture.crash(&lab, "publish", fixture.orphan_phase);
+
+    assert_eq!(
+        status(&local, &record, destination()),
+        PublicationStatus::Partial
+    );
+    assert_eq!(
+        status(&local, &record, second()),
+        PublicationStatus::Available
+    );
+    let report = recover_after_inherited_lock(&local, ORPHANS);
+    let [entry] = report.operations.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(entry.capture, record.id());
+    assert_eq!(entry.dataset, record.dataset());
+    let again = recover_after_inherited_lock(&local, ORPHANS);
+    let [again] = again.operations.as_slice() else {
+        panic!("{again:?}")
+    };
+    assert_eq!(entry.operation, again.operation);
+    primary.authorize_cleanup(&lab, &local, entry, again, &foreign);
+    assert_eq!(
+        status(&local, &record, destination()),
+        PublicationStatus::Failed
+    );
+    assert_eq!(
+        status(&local, &record, second()),
+        PublicationStatus::Available
+    );
+    assert_eq!(
+        status(&local, &independent, destination()),
+        PublicationStatus::Available
+    );
+    assert_eq!(primary.records(None), vec![independent]);
+    assert_eq!(secondary.records(None), vec![record]);
+    recover_clean(&local, &lab);
+}
+
+fn device_denial(fixture: &Fixture) {
+    let lab = Lab::new();
+    if fs::metadata(&lab.0).unwrap().uid() == 0 {
+        require_or_skip("ordinary", "device denial requires an ordinary user");
+        return;
+    }
+    let backend = (fixture.init)(&lab);
+    let local = open(&lab, [(destination(), backend.as_ref())]);
+    let manifest = decode_manifest("dirt-manifest 1\nfifo p mode=640\nnode%20%FF c 1:3\n").unwrap();
+    let filesystem = Part::filesystem(&manifest, None).unwrap();
+    let record = CaptureRecord::try_new(
+        new_capture_id(&OsRandom).unwrap(),
+        dataset(),
+        OsClock.now(),
+        vec![],
+        full_state_digest(&manifest, HASH).unwrap(),
+        filesystem.digest(HASH),
+    )
+    .unwrap();
+    local.store.put_capture(&record, &filesystem, None).unwrap();
+    durable::private_dir(&local.store.payload_dir(record.id())).unwrap();
+    local
+        .publish_to(record.id(), destination(), &OsRandom)
+        .unwrap();
+    let direct = backend
+        .restore(&local, &record, &lab.0.join("direct"))
+        .unwrap();
+    assert_device_denial(&direct);
+
+    select(&lab, &record);
+    fixture.crash(&lab, "restore", "restore-rename");
+    let recovered = recover_after_inherited_lock(&local, RESUME);
+    let [entry] = recovered.operations.as_slice() else {
+        panic!("{recovered:?}")
+    };
+    assert_eq!(entry.capture, record.id());
+    let RecoveryAction::RestoreCompleted(report) = &entry.action else {
+        panic!("{entry:?}")
+    };
+    assert_device_denial(report);
+    assert!(
+        fs::symlink_metadata(lab.0.join("restored/fifo"))
+            .unwrap()
+            .file_type()
+            .is_fifo()
+    );
+    recover_clean(&local, &lab);
+}
+
+fn assert_device_denial(report: &Report) {
+    assert_eq!(report.verification(), Verification::Partial);
+    assert_eq!(report.differences.len(), 1);
+    assert_eq!(report.differences[0].field, Field::DeviceNotRestored);
+    assert_eq!(
+        report.differences[0].path,
+        EntryPath::new(vec![b"node \xff".to_vec()]).unwrap()
+    );
+}
+
+fn recover_clean(local: &Local<'_>, lab: &Lab) {
+    let report = recover_after_inherited_lock(local, RESUME);
+    assert!(report.operations.is_empty(), "{report:?}");
+    lab.assert_work_empty();
+    assert!(!fs::read_dir(&lab.0).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(b".dirt-stage-")
+    }));
+}
+
+fn publish_matrix(fixture: &Fixture, lab: &Lab, backend: &dyn Backend, local: &Local<'_>) {
+    let mut dataset_seed = 10;
+
+    for (points, expected) in [
+        (fixture.before_native, PublicationStatus::Failed),
+        (fixture.after_native, PublicationStatus::Partial),
+        (&["done"][..], PublicationStatus::Available),
+    ] {
+        for &point in points {
+            let record = local
+                .capture(
+                    DatasetId::from_random_bytes([dataset_seed; 16]),
+                    &lab.0.join("source"),
+                    &OsRandom,
+                    acquisition(&LinuxLive, &OsClock, &mut OsNameResolver::default()),
+                )
+                .unwrap();
+            dataset_seed += 1;
+            select(lab, &record);
+            fixture.crash(lab, "publish", point);
+            assert_eq!(status(local, &record, destination()), expected, "{point}");
+            let report = recover_after_inherited_lock(local, RESUME);
+            if point == "done" {
+                assert!(report.operations.is_empty(), "{report:?}");
+            } else {
+                let [entry] = report.operations.as_slice() else {
+                    panic!("{point}: {report:?}")
+                };
+                assert_eq!(entry.capture, record.id(), "{point}");
+                assert_eq!(entry.dataset, record.dataset(), "{point}");
+                assert!(
+                    matches!(entry.action, RecoveryAction::PublicationCompleted),
+                    "{point}: {entry:?}"
+                );
+            }
+            assert_eq!(
+                status(local, &record, destination()),
+                PublicationStatus::Available,
+                "{point}"
+            );
+            assert!(
+                backend.records(Some(record.dataset())).contains(&record),
+                "{point}"
+            );
+            assert_eq!(
+                local.read_capture(record.id()).unwrap().record,
+                record,
+                "{point}"
+            );
+            recover_clean(local, lab);
+        }
+    }
+}
+
+fn restore_matrix(fixture: &Fixture, lab: &Lab, local: &Local<'_>) {
+    let record = lab.capture(local);
+    local
+        .publish_to(record.id(), destination(), &OsRandom)
+        .unwrap();
+    select(lab, &record);
+    let output = lab.0.join("restored");
+    for point in [
+        "intent",
+        "restore-mkdir",
+        "restore-reserved",
+        "restored",
+        "materialized",
+        "restore-rename",
+        "moved",
+        "restore-clean",
+        "done",
+    ] {
+        let moved = matches!(point, "restore-rename" | "moved" | "restore-clean" | "done");
+        // Exercise the pre-existing Restic empty-target path in the same matrix.
+        let replace_empty = moved && fixture.accepts_empty;
+        if replace_empty {
+            fs::create_dir(&output).unwrap();
+        }
+        fixture.crash(lab, "restore", point);
+        if moved {
+            verify_tree(local, &record, &output);
+        } else {
+            assert!(!output.exists(), "{point}");
+            fs::create_dir(&output).unwrap();
+            fs::write(output.join("unmanaged"), b"keep").unwrap();
+        }
+        let report = recover_after_inherited_lock(local, RESUME);
+        if point == "done" {
+            assert!(report.operations.is_empty(), "{report:?}");
+        } else {
+            let [entry] = report.operations.as_slice() else {
+                panic!("{point}: {report:?}")
+            };
+            assert_eq!(entry.capture, record.id(), "{point}");
+            if moved {
+                assert!(
+                    matches!(&entry.action, RecoveryAction::RestoreCompleted(report) if report.is_match()),
+                    "{point}: {entry:?}"
+                );
+            } else {
+                assert!(
+                    matches!(entry.action, RecoveryAction::RestoreCancelled),
+                    "{point}: {entry:?}"
+                );
+            }
+        }
+        if moved {
+            verify_tree(local, &record, &output);
+        } else {
+            assert_eq!(
+                fs::read(output.join("unmanaged")).unwrap(),
+                b"keep",
+                "{point}"
+            );
+            assert!(!output.join("file").exists(), "{point}");
+        }
+        assert_eq!(
+            status(local, &record, destination()),
+            PublicationStatus::Available
+        );
+        recover_clean(local, lab);
+        durable::remove_stage(&output).unwrap();
+    }
+}
+
+fn interruption_matrix(fixture: &Fixture) {
+    let lab = Lab::new();
+    let backend = (fixture.init)(&lab);
+    let local = open(&lab, [(destination(), backend.as_ref())]);
+    publish_matrix(fixture, &lab, backend.as_ref(), &local);
+    restore_matrix(fixture, &lab, &local);
+}
+
+#[test]
+fn git_conformance_interruption_matrix() {
+    interruption_matrix(&GIT);
+}
+
+#[test]
+#[ignore = "requires DIRT_TEST_RESTIC and private Linux namespaces"]
+fn restic_conformance_interruption_matrix() {
+    interruption_matrix(&RESTIC);
+}
+
+#[test]
+fn git_conformance_round_trip_orphans_and_device_denial() {
+    round_trip(&GIT);
+    orphan_cleanup(&GIT);
+    device_denial(&GIT);
+}
+
+#[test]
+#[ignore = "requires DIRT_TEST_RESTIC and private Linux namespaces"]
+fn restic_conformance_round_trip_orphans_and_device_denial() {
+    round_trip(&RESTIC);
+    orphan_cleanup(&RESTIC);
+    device_denial(&RESTIC);
+}
+
+#[test]
+#[ignore = "requires DIRT_TEST_RESTIC and private Linux namespaces"]
+fn git_and_restic_conformance_equivalence() {
+    let lab = Lab::new();
+    let git = (GIT.init)(&lab);
+    let restic = (RESTIC.init)(&lab);
+    let local = open(
+        &lab,
+        [(destination(), git.as_ref()), (second(), restic.as_ref())],
+    );
+    populated_source(&lab);
+    let record = lab.capture(&local);
+    for (id, backend, name) in [
+        (destination(), git.as_ref(), "git-output"),
+        (second(), restic.as_ref(), "restic-output"),
+    ] {
+        local.publish_to(record.id(), id, &OsRandom).unwrap();
+        let output = lab.0.join(name);
+        assert!(
+            backend
+                .restore_to(&local, &record, id, &output)
+                .unwrap()
+                .is_match()
+        );
+        verify_tree(&local, &record, &output);
+        assert_eq!(backend.records(None), vec![record.clone()]);
+    }
+}
+
+#[test]
+fn git_restore_recovery_requires_the_journaled_repository() {
+    let lab = Lab::new();
+    let other = Lab::new();
+    let backend = (GIT.init)(&lab);
+    let wrong_backend = (GIT.init)(&other);
+    let local = open(&lab, [(destination(), backend.as_ref())]);
+    let wrong = open(&lab, [(destination(), wrong_backend.as_ref())]);
+
+    let record = lab.capture(&local);
+    local
+        .publish_to(record.id(), destination(), &OsRandom)
+        .unwrap();
+    select(&lab, &record);
+    GIT.crash(&lab, "restore", "restore-rename");
+
+    let report = recover_after_inherited_lock(&wrong, RESUME);
+    let [entry] = report.operations.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(entry.capture, record.id());
+    assert!(matches!(
+        entry.action,
+        RecoveryAction::Failed(Error::DestinationBinding(id)) if id == destination()
+    ));
+    verify_tree(&local, &record, &lab.0.join("restored"));
+
+    let report = recover_after_inherited_lock(&local, RESUME);
+    let [entry] = report.operations.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert!(matches!(&entry.action, RecoveryAction::RestoreCompleted(report) if report.is_match()));
+    recover_clean(&local, &lab);
+}

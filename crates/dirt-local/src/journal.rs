@@ -37,10 +37,25 @@ pub(crate) enum Intent {
     },
     Restore {
         destination: PathBuf,
-        repository: SnapshotId,
+        repository: RestoreRepository,
         backend: RepositoryId,
         replace_empty: bool,
     },
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum RestoreRepository {
+    Restic(SnapshotId),
+    Git(String),
+}
+
+impl RestoreRepository {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Restic(id) => id.as_str(),
+            Self::Git(binding) => binding,
+        }
+    }
 }
 
 impl Intent {
@@ -49,6 +64,10 @@ impl Intent {
             Self::Capture { .. } => "capture",
             Self::Publish { .. } => "publish",
             Self::GitPublish { .. } => "git-publish",
+            Self::Restore {
+                repository: RestoreRepository::Git(_),
+                ..
+            } => "git-restore",
             Self::Restore { .. } => "restore",
         }
     }
@@ -159,9 +178,17 @@ impl Intent {
                 repository: SnapshotId::parse(first)?,
                 tokens: PublicationTokens::parse(second, third)?,
             }),
-            "restore" => Some(Self::Restore {
+            "restore" | "git-restore" => Some(Self::Restore {
                 destination: path(destination)?,
-                repository: SnapshotId::parse(first)?,
+                repository: if kind == "restore" {
+                    RestoreRepository::Restic(SnapshotId::parse(first)?)
+                } else {
+                    if third != "0" {
+                        return None;
+                    }
+                    SnapshotId::parse(first.strip_prefix("sha256:")?)?;
+                    RestoreRepository::Git(first.to_owned())
+                },
                 backend: second.parse().ok()?,
                 replace_empty: match third {
                     "0" => false,
@@ -434,7 +461,7 @@ impl Operation {
         let (phase, details) = phase.fields();
         let payload = format!(
             "{} {} {sequence} {} {} {} {} {phase} {details} {}",
-            if matches!(self.intent, Intent::GitPublish { .. }) {
+            if matches!(self.intent.kind(), "git-publish" | "git-restore") {
                 "2"
             } else {
                 "1"
@@ -472,7 +499,7 @@ impl Operation {
         let dataset = dataset.parse().ok()?;
         if !matches!(
             (*version, *kind),
-            ("2", "git-publish") | ("1", "capture" | "publish" | "restore")
+            ("2", "git-publish" | "git-restore") | ("1", "capture" | "publish" | "restore")
         ) {
             return None;
         }
@@ -693,5 +720,40 @@ pub(crate) fn discard_replacement(root: &Path, name: &str) -> io::Result<()> {
     match fs::remove_file(root.join(format!(".{name}.new"))) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         result => result,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restore_journal_preserves_v1_and_validates_v2() {
+        const IDS: &str = "00000000-0000-4000-8000-000000000001 0";
+        const CAPTURE_AND_DATASET: &str =
+            "00000000-0000-4000-8000-000000000002 00000000-0000-4000-8000-000000000003";
+        const REPO: &str = "00000000-0000-4000-8000-000000000004";
+        let hash = "a".repeat(64);
+        // Literal v1 payload, including a legacy empty-target restore.
+        let restic = format!(
+            "1 {IDS} restore {CAPTURE_AND_DATASET} 2f746172676574 intent - {hash} {REPO} 1"
+        );
+        let git = format!(
+            "2 {IDS} git-restore {CAPTURE_AND_DATASET} 2f746172676574 intent - sha256:{hash} {REPO} 0"
+        );
+
+        for payload in [&restic, &git] {
+            let (op, sequence, phase) = Operation::decode(payload).unwrap();
+            assert_eq!(phase, Phase::Intent);
+            assert_eq!(sequence, 0);
+            assert!(op.transition(&Phase::Restored));
+            assert_eq!(
+                op.encode(sequence, &phase),
+                format!("{} {payload}\n", checksum(payload.as_bytes()))
+            );
+        }
+        assert!(Operation::decode(&git.replacen("2 ", "1 ", 1)).is_none());
+        assert!(Operation::decode(&restic.replacen("1 ", "2 ", 1)).is_none());
+        assert!(Operation::decode(&format!("{}1", git.strip_suffix('0').unwrap())).is_none());
     }
 }

@@ -1,3 +1,5 @@
+mod conformance;
+
 use std::{
     collections::BTreeSet,
     env,
@@ -188,6 +190,10 @@ fn child_entry() {
     };
     let lab = std::mem::ManuallyDrop::new(Lab(root.into()));
     let action = env::var("DIRT_LOCAL_TEST_ACTION").unwrap();
+    if let Some((backend, operation)) = action.split_once(':') {
+        conformance::child(&lab, backend, operation);
+        return;
+    }
     if action == "git-publish" {
         let repository = dirt_git::Repository::open(&lab.0.join("main.git")).unwrap();
         let (local, _) = open_git_lab(&lab, &repository, ORPHANS);
@@ -199,10 +205,7 @@ fn child_entry() {
         return;
     }
 
-    if matches!(
-        action.as_str(),
-        "publish" | "restore" | "forget" | "restore-empty"
-    ) {
+    if matches!(action.as_str(), "publish" | "forget") {
         child_restic(&lab, &action);
         return;
     }
@@ -228,15 +231,6 @@ fn child_restic(lab: &Lab, action: &str) {
     match action {
         "publish" => {
             local.publish(capture, destination(), &OsRandom).unwrap();
-        }
-        "restore" | "restore-empty" => {
-            let path = lab.0.join("restored");
-            if action == "restore-empty" {
-                assert!(path.is_dir());
-            }
-            local
-                .restore(capture, destination(), &path, &OsRandom)
-                .unwrap();
         }
         "forget" => {
             let entry = &report.operations[0];
@@ -806,120 +800,6 @@ fn restic_orphan_forget_requires_exact_authorization_and_preserves_other_data() 
     );
     assert_eq!(foreign_snapshots(), before);
     lab.assert_work_empty();
-}
-
-#[test]
-#[ignore = "requires DIRT_TEST_RESTIC and an ordinary user without CAP_MKNOD"]
-fn restic_restore_recovers_a_journaled_device_denial_after_rename() {
-    use dirt_core::{
-        encoding::decode_manifest, manifest::EntryPath, part::Part, state::full_state_digest,
-    };
-    use dirt_restic::tree::{Field, Verification};
-
-    let lab = Lab::new();
-    if fs::metadata(&lab.0).unwrap().uid() == 0 {
-        let requirements = env::var("DIRT_TEST_REQUIRE").unwrap_or_default();
-        assert!(!requirements.split(',').any(|item| item == "ordinary"));
-        eprintln!("skipped device denial fixture: requires an ordinary user");
-        return;
-    }
-    let backend = lab.new_restic();
-    let (local, _) = lab.with_restic(&backend, ORPHANS);
-    let manifest = decode_manifest("dirt-manifest 1\nfifo p mode=640\nnode%20%FF c 1:3\n").unwrap();
-    let algorithm = HashAlgorithm::Sha256;
-    let filesystem = Part::filesystem(&manifest, None).unwrap();
-    let id = new_capture_id(&OsRandom).unwrap();
-    let record = CaptureRecord::try_new(
-        id,
-        dataset(),
-        OsClock.now(),
-        vec![],
-        full_state_digest(&manifest, algorithm).unwrap(),
-        filesystem.digest(algorithm),
-    )
-    .unwrap();
-    local.store.put_capture(&record, &filesystem, None).unwrap();
-    durable::private_dir(&local.store.payload_dir(id)).unwrap();
-    local.publish(id, destination(), &OsRandom).unwrap();
-    fs::write(lab.0.join("capture-id"), id.to_string()).unwrap();
-
-    lab.crash("restore", "restore-rename");
-    let report = recover_after_inherited_lock(&local, RESUME);
-    let RecoveryAction::RestoreCompleted(restored) = &report.operations[0].action else {
-        panic!("expected recovered partial restore, got {report:?}");
-    };
-    assert_eq!(restored.verification(), Verification::Partial);
-    assert_eq!(restored.differences.len(), 1);
-    assert_eq!(restored.differences[0].field, Field::DeviceNotRestored);
-    assert_eq!(
-        restored.differences[0].path,
-        EntryPath::new(vec![b"node \xff".to_vec()]).unwrap()
-    );
-    assert!(fs::symlink_metadata(lab.0.join("restored/fifo")).is_ok());
-    lab.assert_work_empty();
-}
-
-#[test]
-#[ignore = "requires DIRT_TEST_RESTIC and private Linux namespaces"]
-fn restic_restore_crash_matrix_only_installs_verified_output() {
-    let lab = Lab::new();
-    let backend = lab.new_restic();
-    let (local, _) = lab.with_restic(&backend, ORPHANS);
-    let id = lab.restorable(&local);
-    fs::write(lab.0.join("capture-id"), id.to_string()).unwrap();
-    let path = lab.0.join("restored");
-    for (point, moved) in [
-        ("intent", false),
-        ("restore-mkdir", false),
-        ("restore-reserved", false),
-        ("restored", false),
-        ("materialized", false),
-        ("restore-rename", true),
-        ("moved", true),
-        ("done", true),
-    ] {
-        if moved {
-            fs::create_dir(&path).unwrap();
-        }
-        lab.crash(if moved { "restore-empty" } else { "restore" }, point);
-        if !moved {
-            fs::create_dir(&path).unwrap();
-            fs::write(path.join("unmanaged"), b"keep").unwrap();
-        }
-        let report = recover_after_inherited_lock(&local, RESUME);
-        if moved {
-            assert_eq!(fs::read(path.join("file")).unwrap(), PAYLOAD, "{point}");
-            if point != "done" {
-                assert!(
-                    matches!(&report.operations[0].action, RecoveryAction::RestoreCompleted(report) if report.is_match()),
-                    "{point}: {report:?}"
-                );
-            }
-        } else {
-            assert!(
-                matches!(
-                    report.operations[0].action,
-                    RecoveryAction::RestoreCancelled
-                ),
-                "{point}: {report:?}"
-            );
-            assert_eq!(fs::read(path.join("unmanaged")).unwrap(), b"keep");
-            assert!(!path.join("file").exists());
-        }
-        assert!(
-            recover_after_inherited_lock(&local, RESUME)
-                .operations
-                .is_empty()
-        );
-        assert!(!fs::read_dir(&lab.0).unwrap().any(|e| {
-            e.unwrap()
-                .file_name()
-                .to_string_lossy()
-                .starts_with(".dirt-stage-")
-        }));
-        lab.assert_work_empty();
-        durable::remove_stage(&path).unwrap();
-    }
 }
 
 #[test]
