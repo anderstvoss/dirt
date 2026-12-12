@@ -83,9 +83,13 @@ impl PublicationBackend for GitDestination<'_> {
 }
 
 impl GitDestination<'_> {
-    fn intent(&self, destination: RepositoryId) -> Result<Intent, Error> {
+    pub(super) fn repository_binding(&self) -> String {
         let (device, inode) = self.repository.identity();
-        let repository = journal::checksum(format!("git {device} {inode}").as_bytes());
+        journal::checksum(format!("git {device} {inode}").as_bytes())
+    }
+
+    fn intent(&self, destination: RepositoryId) -> Result<Intent, Error> {
+        let repository = self.repository_binding();
         let remotes = self
             .remotes
             .iter()
@@ -169,7 +173,10 @@ impl Local<'_> {
         self.publish_git_locked(&mut op)
     }
 
-    fn git_backend(&self, destination: RepositoryId) -> Result<&GitDestination<'_>, Error> {
+    pub(super) fn git_backend(
+        &self,
+        destination: RepositoryId,
+    ) -> Result<&GitDestination<'_>, Error> {
         self.git_backends
             .get(&destination)
             .ok_or(Error::BackendUnavailable(destination))
