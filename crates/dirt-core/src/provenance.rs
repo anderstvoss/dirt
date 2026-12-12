@@ -33,6 +33,7 @@ pub enum DeclaredLimit {
     TrustedXattrsMayBeHidden,
     UnsavedApplicationState,
     XattrsUnsupported(EntryPath),
+    SocketSkipped(EntryPath),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

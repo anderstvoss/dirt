@@ -16,7 +16,10 @@ The complete snapshot has these roots.
 Files have mode 0400, directories 0500, both have epoch mtime and atime
 and owner/group 0 (dirt). The manifest is authoritative for filesystem
 metadata and original paths. It describes directories, empty files, symlinks
-and hardlink groups. Restic stores no captured xattrs in its native tree.
+and hardlink groups. FIFOs and Linux device numbers are manifest entries
+without payloads. Restic stores no captured xattrs in its native tree.
+Unix sockets are listed in provenance and are never recreated. See
+https://github.com/anderstvoss/dirt/issues/72.
 
 Manifest paths use '/' between components. A percent sign encodes a byte
 as %XX in uppercase hex. Invalid UTF-8 bytes, percent, ASCII space, and
@@ -29,10 +32,13 @@ Save the following code as recover.py. Run python3 recover.py SNAPSHOT DEST
 with the full ID, a new destination, and the usual Restic environment
 variables. To work offline from previously restored roots, run
 python3 recover.py --restored TREE DEST. The script verifies the objects
-and blobs and reports metadata applications that the OS refuses.
+and blobs and reports metadata applications that the OS refuses. An EPERM
+from device creation is reported by path as a partial restore while the
+remaining entries are reconstructed.
 
 --- BEGIN PYTHON ---
 import argparse
+import errno
 import hashlib
 import os
 from pathlib import Path
@@ -161,7 +167,14 @@ def entries(manifest):
             target, *tokens = tokens
             check(target.startswith(b"target="), "invalid target")
             content = decoded(target[7:])
-        else:
+        elif kind in (b"c", b"b"):
+            number, *tokens = tokens
+            major, minor = number.split(b":")
+            for value, bound in ((major, 1 << 12), (minor, 1 << 20)):
+                check(re.fullmatch(rb"0|[1-9][0-9]*", value) and int(value) < bound,
+                      "invalid Linux device number")
+            content = os.makedev(int(major), int(minor))
+        elif kind != b"p":
             check(kind == b"f", "invalid entry kind")
             size, token, *tokens = tokens
             check(size.isdigit(), "invalid file size")
@@ -180,6 +193,7 @@ def entries(manifest):
                 check(key in (b"mode", b"owner", b"mtime", b"xattrs", b"hardlink")
                       and key not in fields, "invalid metadata field")
                 fields[key] = {} if key == b"xattrs" else value
+        check(kind == b"f" or b"hardlink" not in fields, "hardlink on non-regular entry")
         yield b"/".join(parts), kind, content, fields
 
 
@@ -250,12 +264,24 @@ def apply(path, kind, fields):
 
 def materialize(tree, output, items):
     links = {}
+    skipped = set()
     for name, kind, content, fields in items:
         path = os.path.join(os.fsencode(output), name)
         if kind == b"d":
             os.mkdir(path, mode=0o700)
         elif kind == b"l":
             os.symlink(content, path)
+        elif kind == b"p":
+            os.mkfifo(path, mode=0o600)
+        elif kind in (b"c", b"b"):
+            mode = stat.S_IFCHR if kind == b"c" else stat.S_IFBLK
+            try:
+                os.mknod(path, mode | 0o600, content)
+            except OSError as error:
+                if error.errno != errno.EPERM:
+                    raise
+                print(f"{name!r}: device not restored (EPERM); partial restore", file=sys.stderr)
+                skipped.add(name)
         else:
             key = fields.get(b"hardlink")
             if key in links:
@@ -275,6 +301,8 @@ def materialize(tree, output, items):
                 links[key] = (path, content, fields.copy())
 
     for name, kind, _, fields in reversed(items):
+        if name in skipped:
+            continue
         key = fields.get(b"hardlink")
         if key in links:
             path, _, union = links.pop(key)

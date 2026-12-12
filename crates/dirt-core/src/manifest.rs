@@ -98,13 +98,23 @@ pub enum EntryKind {
     Symlink {
         target: Vec<u8>,
     },
+    Fifo,
+    Device {
+        kind: DeviceKind,
+        major: u32,
+        minor: u32,
+    },
     Unsupported(UnsupportedKind),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DeviceKind {
+    Character,
+    Block,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UnsupportedKind {
-    Device,
-    Fifo,
     Socket,
     Other,
 }
@@ -112,8 +122,6 @@ pub enum UnsupportedKind {
 impl fmt::Display for UnsupportedKind {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         out.write_str(match self {
-            Self::Device => "device",
-            Self::Fifo => "FIFO",
             Self::Socket => "socket",
             Self::Other => "other",
         })
@@ -178,6 +186,7 @@ pub enum ManifestError {
         path: EntryPath,
         kind: UnsupportedKind,
     },
+    InvalidDeviceNumber(EntryPath),
     HardlinkOnNonRegularFile(EntryPath),
     InconsistentHardlinkGroup {
         first: EntryPath,
@@ -198,6 +207,10 @@ impl fmt::Display for ManifestError {
             Self::UnsupportedKind { path, kind } => {
                 write!(output, "entry {path} has unsupported kind {kind}")
             }
+            Self::InvalidDeviceNumber(path) => write!(
+                output,
+                "entry {path} has a device number outside the Linux range"
+            ),
             Self::HardlinkOnNonRegularFile(path) => {
                 write!(output, "hardlink group on non-regular entry {path}")
             }
@@ -242,7 +255,7 @@ impl ManifestBuilder {
     /// # Errors
     ///
     /// Returns a typed error for duplicate paths, unsupported entry kinds,
-    /// missing or non-directory parents, or invalid hardlink groups.
+    /// missing or non-directory parents, invalid device numbers or invalid hardlink groups.
     pub fn build(mut self) -> Result<Manifest, ManifestError> {
         let entries = &mut self.entries;
         entries.sort_unstable_by(|left, right| left.path.cmp(&right.path));
@@ -260,6 +273,11 @@ impl ManifestBuilder {
                     path: path.clone(),
                     kind,
                 });
+            }
+            if let EntryKind::Device { major, minor, .. } = entry.kind
+                && (major >= (1 << 12) || minor >= (1 << 20))
+            {
+                return Err(ManifestError::InvalidDeviceNumber(path.clone()));
             }
             let (_, parent) = path.name_and_parent();
             if !parent.is_empty() {

@@ -98,6 +98,7 @@ pub enum FailureKind {
     Stage(io::Error),
     Mount { root: u64, entry: u64 },
     Special(UnsupportedKind),
+    SpecialFileHardlinks,
     InvalidName(PathError),
     InvalidManifest(ManifestError),
     NameCollision,
@@ -784,6 +785,14 @@ fn collect(
     let entry_path = EntryPath::new(path.to_vec())
         .map_err(|error| attempt.fail(path, FailureKind::InvalidName(error)))
         .ok()?;
+    if stamp.kind == Kind::Special(UnsupportedKind::Socket) {
+        limits.insert(DeclaredLimit::SocketSkipped(entry_path));
+        return None;
+    }
+    if matches!(stamp.kind, Kind::Fifo | Kind::Device { .. }) && stamp.links > 1 {
+        attempt.fail(path, FailureKind::SpecialFileHardlinks);
+        return None;
+    }
     let xattrs = match node.xattrs(trusted) {
         Ok(read) => {
             let unsupported = read
@@ -829,6 +838,8 @@ fn collect(
                 group,
             )
         }
+        Kind::Fifo => (EntryKind::Fifo, None),
+        Kind::Device { kind, major, minor } => (EntryKind::Device { kind, major, minor }, None),
         Kind::Special(_) => return None,
     };
     Some(Entry {

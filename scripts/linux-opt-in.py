@@ -10,7 +10,11 @@ import sys
 import unittest
 
 
-ROOT_CASES = ("root_trusted_xattr_round_trip", "root_security_capability_round_trip")
+ROOT_CASES = (
+    "root_trusted_xattr_round_trip",
+    "root_security_capability_round_trip",
+    "root_device_round_trip",
+)
 HOSTED_EXCLUSIONS = {
     "root_security_selinux_round_trip": "Ubuntu runner images lack a relabel-capable SELinux policy",
 }

@@ -31,8 +31,13 @@ reading a child's data or entering a directory. A different mount ID
 rejects a same-device bind mount. Unavailable mount IDs fail closed. The
 configuration accepts validated, literal relative paths as exclusions.
 Excluding a directory prunes its subtree before inspection. Captured parent
-directory metadata can still reflect changes to excluded names. Special
-files or unreadable required fields fail with per-path details. Unsupported
+directory metadata can still reflect changes to excluded names. The scanner
+records FIFO and device metadata through pinned handles and rejects those
+kinds when their link count exceeds one. It inventories Unix socket bindings
+for change detection and records each skipped path in capture provenance.
+Unknown entry kinds and unreadable required fields fail with per-path details.
+See [issue #72](https://github.com/anderstvoss/dirt/issues/72) for socket support.
+Unsupported
 xattrs and potentially hidden `trusted.*` attributes are reported as limits.
 
 Local inotify events supplement stamps because Linux can assign the same

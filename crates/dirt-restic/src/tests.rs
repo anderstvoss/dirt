@@ -609,7 +609,8 @@ fn opaque_staging_materialization_and_offline_recovery() {
     let rust_output = lab.0.join("rust");
     let applications =
         materialize::from_manifest(&manifest, |_| Some(blob.clone()), &rust_output).unwrap();
-    assert!(applications.is_empty());
+    assert!(applications.metadata_failures.is_empty());
+    assert!(applications.denied_devices.is_empty());
     assert!(
         tree::verify(&rust_output, &manifest, &PlatformXattrs)
             .unwrap()

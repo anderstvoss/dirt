@@ -50,8 +50,12 @@ pub fn encode_provenance(value: &Provenance) -> Result<String, EncodeError> {
             DeclaredLimit::SparseExtentLayout => "sparse-extent-layout",
             DeclaredLimit::TrustedXattrsMayBeHidden => "trusted-xattrs-may-be-hidden",
             DeclaredLimit::UnsavedApplicationState => "unsaved-application-state",
-            DeclaredLimit::XattrsUnsupported(path) => {
-                out.push_str("xattrs-unsupported ");
+            DeclaredLimit::XattrsUnsupported(path) | DeclaredLimit::SocketSkipped(path) => {
+                out.push_str(if matches!(limit, DeclaredLimit::SocketSkipped(_)) {
+                    "socket-skipped "
+                } else {
+                    "xattrs-unsupported "
+                });
                 write_path(&mut out, path);
                 out.push('\n');
                 continue;
@@ -130,6 +134,9 @@ fn parse_limit(token: &str) -> Parsed<DeclaredLimit> {
         "sparse-extent-layout" => L::SparseExtentLayout,
         "trusted-xattrs-may-be-hidden" => L::TrustedXattrsMayBeHidden,
         "unsaved-application-state" => L::UnsavedApplicationState,
+        _ if let Some(path) = token.strip_prefix("socket-skipped ") => {
+            L::SocketSkipped(parse_path(path)?)
+        }
         _ => L::XattrsUnsupported(parse_path(
             token
                 .strip_prefix("xattrs-unsupported ")

@@ -55,7 +55,7 @@ for expected in sorted(Path("digests").glob("*.txt")):
         if body.startswith(b"dirt-manifest 1\n"):
             header, *entries, empty = body.split(b"\n")
             assert not empty
-            widths = {b"d": 2, b"l": 3, b"f": 4}
+            widths = {b"d": 2, b"l": 3, b"f": 4, b"p": 2, b"c": 3, b"b": 3}
             projected = [header]
             for entry in entries:
                 fields = entry.split(b" ")

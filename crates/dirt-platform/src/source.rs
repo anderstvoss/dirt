@@ -1,6 +1,6 @@
 //! Metadata and handle operations used by source acquisition.
 
-use dirt_core::manifest::{Ownership, Timestamp, UnsupportedKind};
+use dirt_core::manifest::{DeviceKind, Ownership, Timestamp, UnsupportedKind};
 
 #[cfg(target_os = "linux")]
 pub use crate::linux::source::{LinuxRoot, Node, Stage};
@@ -11,6 +11,12 @@ pub enum Kind {
     Directory,
     File,
     Symlink,
+    Fifo,
+    Device {
+        kind: DeviceKind,
+        major: u32,
+        minor: u32,
+    },
     Special(UnsupportedKind),
 }
 

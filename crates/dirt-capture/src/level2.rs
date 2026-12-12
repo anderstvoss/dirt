@@ -25,7 +25,26 @@ use crate::{
     verify_tree::{self, Field, PlatformXattrs, Report},
 };
 
-pub const RESTIC_README: &str = include_str!("../RECOVERY.txt");
+// Preserve the native README blob for captures using the original entry kinds.
+pub const RESTIC_README: &str = include_str!("../RECOVERY-LEGACY.txt");
+const SPECIAL_FILES_README: &str = include_str!("../RECOVERY.txt");
+
+#[must_use]
+pub fn has_special_files(manifest: &Manifest) -> bool {
+    manifest
+        .entries()
+        .iter()
+        .any(|entry| matches!(entry.kind, EntryKind::Fifo | EntryKind::Device { .. }))
+}
+
+#[must_use]
+pub fn recovery_readme(manifest: &Manifest) -> &'static str {
+    if has_special_files(manifest) {
+        SPECIAL_FILES_README
+    } else {
+        RESTIC_README
+    }
+}
 
 #[derive(Debug)]
 pub enum Error {
@@ -301,13 +320,14 @@ fn materialize_payload(
         let (_, hex) = digest_parts(&digest.0).ok()?;
         blob_path(data, &hex)
     };
-    let applications = if durable {
+    let outcome = if durable {
         materialize::durable_from_manifest(manifest, payload, output)
     } else {
         materialize::from_manifest(manifest, payload, output)
     }?;
     let mut report = verify_tree::verify(output, manifest, &PlatformXattrs)?;
-    for application in applications {
+    report.report_denied_devices(manifest, &outcome.denied_devices);
+    for application in outcome.metadata_failures {
         match application.field {
             dirt_platform::Field::Xattr(name) => report.difference(
                 &application.path,

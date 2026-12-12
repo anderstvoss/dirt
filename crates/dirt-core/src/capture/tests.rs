@@ -144,6 +144,27 @@ fn rejects_excluded_directory_and_any_captured_descendants() {
 }
 
 #[test]
+fn rejects_a_manifest_entry_at_a_skipped_socket_path() {
+    let manifest = manifest();
+    let filesystem = Part::filesystem(&manifest, None).unwrap();
+    let mut provenance =
+        decode_provenance(include_str!("../../../../docs/spec/vectors/provenance.txt")).unwrap();
+    provenance.exclusions.clear();
+    let path = manifest.entries()[0].path.clone();
+    provenance
+        .limits
+        .insert(crate::provenance::DeclaredLimit::SocketSkipped(
+            path.clone(),
+        ));
+    let part = Part::capture(&provenance).unwrap();
+    let record = record(&manifest, &filesystem).with_capture(part.digest(ALGORITHM));
+    assert_eq!(
+        validate_capture(&record, &filesystem, Some(&part)),
+        Err(CaptureError::SkippedSocketEntry(path))
+    );
+}
+
+#[test]
 fn rejects_a_birth_time_for_an_absent_entry() {
     let manifest = manifest();
     let path = EntryPath::new(vec![b"a".to_vec(), b"absent".to_vec()]).unwrap();

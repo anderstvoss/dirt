@@ -98,3 +98,8 @@ working private Linux namespaces.
 cargo test --locked -p dirt-local
 DIRT_TEST_RESTIC="$(command -v restic)" cargo test --locked -p dirt-local -- --ignored
 ```
+
+Capture and publication carry FIFO and device entries in the filesystem
+part. A journaled Restic restore records the paths of devices denied by
+`mknodat` before installing the tree. Recovery verifies the installed tree
+and surfaces the same partial result.

@@ -3,8 +3,8 @@ use std::{collections::BTreeMap, fmt::Write as _};
 use crate::{
     digest::ContentDigest,
     manifest::{
-        Entry, EntryKind, EntryMetadata, HardlinkGroup, Manifest, ManifestBuilder, ManifestError,
-        Ownership,
+        DeviceKind, Entry, EntryKind, EntryMetadata, HardlinkGroup, Manifest, ManifestBuilder,
+        ManifestError, Ownership,
     },
 };
 
@@ -44,6 +44,14 @@ fn encode(manifest: &Manifest, include_metadata: bool) -> Result<String, EncodeE
             EntryKind::Symlink { target } => {
                 out.push_str(" l target=");
                 escape(&mut out, target, EscapeSet::Value);
+            }
+            EntryKind::Fifo => out.push_str(" p"),
+            EntryKind::Device { kind, major, minor } => {
+                let token = match kind {
+                    DeviceKind::Character => 'c',
+                    DeviceKind::Block => 'b',
+                };
+                let _ = write!(out, " {token} {major}:{minor}");
             }
             EntryKind::Unsupported(kind) => return Err(EncodeError::UnsupportedKind(*kind)),
         }
@@ -109,6 +117,7 @@ pub fn decode_manifest(text: &str) -> Result<Manifest, DecodeError> {
             | ManifestError::MissingParent { path, .. }
             | ManifestError::ParentNotDirectory { path, .. }
             | ManifestError::UnsupportedKind { path, .. }
+            | ManifestError::InvalidDeviceNumber(path)
             | ManifestError::HardlinkOnNonRegularFile(path)
             | ManifestError::InconsistentHardlinkGroup { other: path, .. } => path,
         };
@@ -145,6 +154,22 @@ fn parse_entry(line: &str) -> Parsed<Entry> {
                 EscapeSet::Value,
             )?,
         },
+        "p" => EntryKind::Fifo,
+        token @ ("c" | "b") => {
+            let (major, minor) = tokens
+                .next()
+                .and_then(|value| value.split_once(':'))
+                .ok_or(Kind::Number)?;
+            EntryKind::Device {
+                kind: if token == "c" {
+                    DeviceKind::Character
+                } else {
+                    DeviceKind::Block
+                },
+                major: number(major)?,
+                minor: number(minor)?,
+            }
+        }
         _ => return Err(Kind::EntryKind),
     };
 

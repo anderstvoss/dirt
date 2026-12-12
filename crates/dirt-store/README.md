@@ -17,3 +17,7 @@ after interruption. Conflicts leave the existing objects in place.
 `put_record` supports tree-only sync. Listing and catalog rebuild read
 published records and their sidecars independently of the metadata parts.
 File payloads are managed by the scanner spool and data backend.
+
+FIFO and device entries are stored as canonical filesystem metadata. The
+capture bundle carries any skipped socket paths in provenance.
+See [issue #72](https://github.com/anderstvoss/dirt/issues/72).

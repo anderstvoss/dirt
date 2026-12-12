@@ -1,0 +1,8 @@
+dirt-provenance 1
+provider linux-live
+consistency live-mutation-detected
+attempts 2
+started 1.234567891
+finished 1.234567899
+limit socket-skipped a
+limit socket-skipped a
