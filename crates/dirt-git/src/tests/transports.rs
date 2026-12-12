@@ -64,8 +64,46 @@ impl Drop for Server {
 }
 
 fn executable(path: &Path, code: &str) {
-    fs::write(path, code).unwrap();
+    // Other test threads spawn commands concurrently. Write in a subprocess
+    // so their forked children cannot inherit an open writer before exec.
+    success(
+        Command::new("/bin/sh")
+            .args(["-c", r#"printf '%s' "$1" > "$2""#, "write-fixture", code])
+            .arg(path)
+            .output()
+            .unwrap(),
+    );
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn starts_fixture_executables_while_other_tests_spawn_commands() {
+    let lab = lab();
+    let program = lab.0.join("wrapper with spaces");
+    let code = format!(
+        "#!/bin/sh\n# {}\nprintf '%s' 'fixture'\n",
+        "x".repeat(32_768)
+    );
+    let start = std::sync::Barrier::new(2);
+    thread::scope(|scope| {
+        // Keep spawning unrelated commands while the executable is written.
+        let start_commands = &start;
+        let commands = scope.spawn(move || {
+            start_commands.wait();
+            for _ in 0..128 {
+                success(Command::new("/bin/true").output().unwrap());
+            }
+        });
+        start.wait();
+        for _ in 0..64 {
+            executable(&program, &code);
+            assert_eq!(
+                success(Command::new(&program).output().unwrap()),
+                b"fixture"
+            );
+        }
+        commands.join().unwrap();
+    });
 }
 
 fn quote(path: &Path) -> String {
