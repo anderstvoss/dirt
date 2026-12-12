@@ -132,12 +132,7 @@ fn rejects_missing_and_non_directory_parents() {
 
 #[test]
 fn rejects_unsupported_kinds_with_path() {
-    for kind in [
-        UnsupportedKind::Device,
-        UnsupportedKind::Fifo,
-        UnsupportedKind::Socket,
-        UnsupportedKind::Other,
-    ] {
+    for kind in [UnsupportedKind::Socket, UnsupportedKind::Other] {
         let unsupported = entry(&[b"special"], EntryKind::Unsupported(kind));
         let path = unsupported.path.clone();
         assert_eq!(
@@ -169,19 +164,28 @@ fn reports_paths_and_invalid_components_with_canonical_escaping() {
 fn reports_unsupported_file_kinds_by_name() {
     let error = build([entry(
         &[b"a b"],
-        EntryKind::Unsupported(UnsupportedKind::Fifo),
+        EntryKind::Unsupported(UnsupportedKind::Socket),
     )])
     .unwrap_err();
-    assert_eq!(error.to_string(), "entry a%20b has unsupported kind FIFO");
+    assert_eq!(error.to_string(), "entry a%20b has unsupported kind socket");
     assert_eq!(
-        crate::encoding::EncodeError::UnsupportedKind(UnsupportedKind::Fifo).to_string(),
-        "unsupported entry kind FIFO"
+        crate::encoding::EncodeError::UnsupportedKind(UnsupportedKind::Socket).to_string(),
+        "unsupported entry kind socket"
     );
 }
 
 #[test]
 fn rejects_hardlinks_on_non_regular_entries() {
-    for kind in [EntryKind::Directory, EntryKind::Symlink { target: vec![] }] {
+    for kind in [
+        EntryKind::Directory,
+        EntryKind::Symlink { target: vec![] },
+        EntryKind::Fifo,
+        EntryKind::Device {
+            kind: DeviceKind::Block,
+            major: 1,
+            minor: 0,
+        },
+    ] {
         let invalid = linked(b"link", kind);
         let path = invalid.path.clone();
         assert_eq!(

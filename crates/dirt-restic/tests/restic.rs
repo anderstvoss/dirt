@@ -320,7 +320,7 @@ fn publish_list_restore_round_trip() {
     );
 }
 
-fn run_recovery(lab: &Lab, complete: &str, recovered: &Path) {
+fn run_recovery(lab: &Lab, complete: &str, recovered: &Path) -> Output {
     let readme = String::from_utf8(lab.run(&["dump", complete, "/meta/README"]).stdout).unwrap();
     let script = readme
         .split_once("--- BEGIN PYTHON ---\n")
@@ -336,7 +336,7 @@ fn run_recovery(lab: &Lab, complete: &str, recovered: &Path) {
             .arg(python)
             .arg(complete)
             .arg(recovered),
-    );
+    )
 }
 
 fn failing_backup(lab: &Lab, role: &str) -> PathBuf {
@@ -1161,6 +1161,118 @@ fn root_security_capability_round_trip() {
 }
 
 #[test]
+#[ignore = "requires DIRT_TEST_RESTIC and real root with CAP_MKNOD"]
+fn root_device_round_trip() {
+    if !real_root() {
+        require_or_skip("root", "device fixture requires real root");
+        return;
+    }
+    let lab = Lab::new();
+    let source = lab.root.join("source");
+    fs::create_dir(&source).unwrap();
+    let device = source.join("device");
+    successful(Command::new("mknod").arg(&device).args(["c", "1", "3"]));
+    dirt_platform::set_mode(&device, 0o640).unwrap();
+    dirt_platform::set_mtime(
+        &device,
+        Timestamp {
+            seconds: 1_700_000_000,
+            nanoseconds: 987_654_321,
+        },
+    )
+    .unwrap();
+    let capture = scanned(&source);
+    assert!(matches!(
+        capture.manifest.entries()[0].kind,
+        EntryKind::Device {
+            kind: dirt_core::manifest::DeviceKind::Character,
+            major: 1,
+            minor: 3
+        }
+    ));
+    let (record, filesystem, provenance) = capture
+        .metadata(DatasetId::from_random_bytes([2; 16]), vec![])
+        .unwrap();
+    let adapter = lab.adapter(&lab.restic);
+    adapter
+        .publish_capture(&capture.spool, &record, &filesystem, Some(&provenance))
+        .unwrap();
+    let output = lab.root.join("output");
+    assert!(
+        adapter
+            .restore_capture(record.id(), &output)
+            .unwrap()
+            .value
+            .is_match()
+    );
+    assert_eq!(scanned(&output).manifest, capture.manifest);
+}
+
+#[test]
+#[ignore = "requires DIRT_TEST_RESTIC and an ordinary user without CAP_MKNOD"]
+fn device_denial_is_reported_by_restic_and_python_recovery() {
+    use dirt_restic::tree::{PlatformXattrs, Verification, verify};
+
+    if real_root() {
+        require_or_skip(
+            "ordinary",
+            "device denial fixture requires an ordinary user",
+        );
+        return;
+    }
+    let lab = Lab::new();
+    let source = lab.root.join("source");
+    fs::create_dir(&source).unwrap();
+    successful(Command::new("mkfifo").arg(source.join("fifo")));
+    let capture = scanned(&source);
+    let mut builder = ManifestBuilder::default();
+    for entry in capture.manifest.entries() {
+        builder.push(entry.clone());
+    }
+    let device = EntryPath::new(vec![b"device node".to_vec()]).unwrap();
+    builder.push(Entry {
+        path: device.clone(),
+        kind: EntryKind::Device {
+            kind: dirt_core::manifest::DeviceKind::Character,
+            major: 1,
+            minor: 3,
+        },
+        metadata: EntryMetadata::default(),
+    });
+    let manifest = builder.build().unwrap();
+    let record = record(&manifest);
+    let adapter = lab.adapter(&lab.restic);
+    let pair = adapter
+        .publish_capture(&capture.spool, &record, &filesystem(&manifest, None), None)
+        .unwrap()
+        .value;
+    let output = lab.root.join("output");
+    let report = adapter.restore_capture(record.id(), &output).unwrap().value;
+    assert_eq!(report.verification(), Verification::Partial);
+    assert_eq!(
+        report.differences,
+        [dirt_restic::tree::Difference {
+            path: device.clone(),
+            field: Field::DeviceNotRestored
+        }]
+    );
+    assert!(!output.join("device node").exists());
+    assert_eq!(scanned(&output).manifest, capture.manifest);
+    let plain = verify(&output, &manifest, &PlatformXattrs).unwrap();
+    assert_eq!(plain.verification(), Verification::Mismatch);
+    assert_eq!(plain.differences[0].field, Field::Missing);
+
+    let recovered = lab.root.join("recovered");
+    let output = run_recovery(&lab, pair.complete.as_str(), &recovered);
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("b'device node': device not restored (EPERM)")
+    );
+    assert!(!recovered.join("device node").exists());
+    assert_eq!(scanned(&recovered).manifest, capture.manifest);
+}
+
+#[test]
 #[ignore = "requires DIRT_TEST_RESTIC, real root and an SELinux policy permitting relabel"]
 fn root_security_selinux_round_trip() {
     privileged_xattr_round_trip(b"security.selinux", |file| {
@@ -1569,6 +1681,10 @@ fn scanner_fixture(source: &Path) -> Vec<u8> {
     sparse.write_all_at(b"synthetic", 2 * 1024 * 1024).unwrap();
     symlink(raw, dir.join("link")).unwrap();
     fs::set_permissions(&dir, Permissions::from_mode(0o500)).unwrap();
+    let fifo = source.join("fifo");
+    successful(Command::new("mkfifo").arg(&fifo));
+    let fifo_acl = named_acl(12345, 4, 4, 0);
+    dirt_platform::set_xattr(&fifo, b"system.posix_acl_access", &fifo_acl).unwrap();
     let time = Timestamp {
         seconds: 1_600_000_003,
         nanoseconds: 456_789_123,
@@ -1579,6 +1695,7 @@ fn scanner_fixture(source: &Path) -> Vec<u8> {
         &dir.join("link"),
         &source.join("empty"),
         &source.join("sparse"),
+        &fifo,
     ] {
         dirt_platform::set_mtime(path, time).unwrap();
     }

@@ -426,7 +426,15 @@ impl Local<'_> {
             })?
             .value;
         durable::sync_dir(&stage)?;
-        self.advance(&mut op, Phase::Materialized)?;
+        let denied = report
+            .differences
+            .iter()
+            .filter_map(|diff| {
+                (diff.field == dirt_restic::tree::Field::DeviceNotRestored)
+                    .then_some(diff.path.clone())
+            })
+            .collect();
+        self.advance(&mut op, Phase::Materialized(denied))?;
         let output = stage.join("data");
         if replace_empty {
             // Linux directory rename refuses nonempty directories, symlinks
@@ -459,7 +467,7 @@ impl Local<'_> {
         };
         let stage = stage_path(&destination, op.id)?;
         let owned = stage_owned(&stage, op.id)?;
-        if op.phase() == &Phase::Materialized {
+        if matches!(op.phase(), Phase::Materialized(_)) {
             // Only the installation rename can consume a verified output.
             // Rollback records RestoreAborting before it removes any staging.
             if !owned {
@@ -473,7 +481,12 @@ impl Local<'_> {
         if op.phase() == &Phase::Moved {
             let scoped = self.scope(op.id, backend, lock)?;
             let report = scoped
-                .verify_restore(&repository, op.capture, &destination)?
+                .verify_restore_with_denied_devices(
+                    &repository,
+                    op.capture,
+                    &destination,
+                    op.denied_devices().ok_or(Error::InvalidTransition(op.id))?,
+                )?
                 .value;
             self.finish_restore(op, &stage)?;
             Ok(RecoveryAction::RestoreCompleted(report))

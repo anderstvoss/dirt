@@ -4,13 +4,16 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, Metadata},
     io::{self, Read},
-    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{FileTypeExt, MetadataExt},
+    },
     path::{Path, PathBuf},
 };
 
 use dirt_core::{
     digest::DigestValue,
-    manifest::{EntryKind, EntryPath, HardlinkGroup, Manifest, Ownership},
+    manifest::{DeviceKind, EntryKind, EntryPath, HardlinkGroup, Manifest, Ownership},
 };
 
 use dirt_platform::{Attributes, Limit, PlatformError, XattrRead};
@@ -34,6 +37,9 @@ impl Xattrs for PlatformXattrs {
 #[derive(Debug, Eq, PartialEq)]
 pub enum Field {
     Missing,
+    /// Linux denied creation of this device with EPERM.
+    DeviceNotRestored,
+    DeviceNumber,
     Extra,
     Kind,
     Size,
@@ -68,6 +74,13 @@ pub struct Difference {
     pub field: Field,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Verification {
+    FullStateMatch,
+    Partial,
+    Mismatch,
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Report {
     pub differences: Vec<Difference>,
@@ -79,6 +92,63 @@ impl Report {
     #[must_use]
     pub fn is_match(&self) -> bool {
         self.differences.is_empty() && self.unverified.is_empty()
+    }
+
+    #[must_use]
+    pub fn verification(&self) -> Verification {
+        if self.is_match() {
+            Verification::FullStateMatch
+        } else if !self.unverified.is_empty()
+            || self.can_install()
+            || self.differences.iter().any(|difference| {
+                matches!(
+                    difference.field,
+                    Field::DeviceNotRestored
+                        | Field::MetadataApplication { .. }
+                        | Field::XattrApplication { .. }
+                )
+            })
+        {
+            Verification::Partial
+        } else {
+            Verification::Mismatch
+        }
+    }
+
+    /// Records device creation denials observed during materialization.
+    pub fn report_denied_devices(&mut self, manifest: &Manifest, paths: &BTreeSet<EntryPath>) {
+        for path in paths {
+            let Some(entry) = manifest
+                .entries()
+                .binary_search_by(|entry| entry.path.cmp(path))
+                .ok()
+                .and_then(|index| manifest.entries().get(index))
+            else {
+                continue;
+            };
+            if !matches!(entry.kind, EntryKind::Device { .. }) {
+                continue;
+            }
+            if let Some(difference) = self
+                .differences
+                .iter_mut()
+                .find(|difference| difference.path == *path && difference.field == Field::Missing)
+            {
+                difference.field = Field::DeviceNotRestored;
+            } else {
+                self.difference(path, Field::DeviceNotRestored);
+            }
+        }
+    }
+
+    /// A complete match or an outcome with only denied device nodes.
+    #[must_use]
+    pub fn matches_except_denied_devices(&self) -> bool {
+        self.unverified.is_empty()
+            && self
+                .differences
+                .iter()
+                .all(|diff| diff.field == Field::DeviceNotRestored)
     }
 
     #[must_use]
@@ -97,7 +167,7 @@ impl Report {
             .collect();
         self.unverified.is_empty()
             && self.differences.iter().all(|diff| match &diff.field {
-                Field::Ownership { .. } => true,
+                Field::Ownership { .. } | Field::DeviceNotRestored => true,
                 Field::Xattr { name } | Field::XattrApplication { name, .. } => {
                     reportable.contains(&(&diff.path, name))
                 }
@@ -243,7 +313,21 @@ fn verify_kind(
                 report.difference(&expected.path, Field::Target);
             }
         }
+        EntryKind::Fifo if actual.file_type().is_fifo() => {}
+        EntryKind::Device { kind, major, minor }
+            if match kind {
+                DeviceKind::Block => actual.file_type().is_block_device(),
+                DeviceKind::Character => actual.file_type().is_char_device(),
+            } =>
+        {
+            if dirt_platform::materialize::device_number(actual.rdev()) != (*major, *minor) {
+                report.difference(&expected.path, Field::DeviceNumber);
+            }
+        }
         _ => report.difference(&expected.path, Field::Kind),
+    }
+    if matches!(expected.kind, EntryKind::Fifo | EntryKind::Device { .. }) && actual.nlink() > 1 {
+        report.difference(&expected.path, Field::Hardlinks);
     }
     Ok(())
 }
@@ -305,16 +389,29 @@ pub fn verify_fields(
         }) {
             report.difference(&entry.path, Field::Mtime);
         }
-        if let (Some(expected), Some(reader)) = (&metadata.xattrs, xattrs) {
-            match reader.read(&path)? {
-                Some(read) => {
-                    report.limits.extend(read.limits);
+        if let Some(expected) = &metadata.xattrs {
+            let observed = xattrs
+                .map(|reader| reader.read(&path))
+                .transpose()?
+                .flatten();
+            let supported = if let Some(read) = observed {
+                let supported = !read
+                    .limits
+                    .iter()
+                    .any(|limit| matches!(limit, Limit::XattrsUnsupported { .. }));
+                report.limits.extend(read.limits);
+                if supported {
                     compare_xattrs(&entry.path, expected, &read.attributes, &mut report);
                 }
-                None => report.unverified.push(Difference {
+                supported
+            } else {
+                false
+            };
+            if !supported {
+                report.unverified.push(Difference {
                     path: entry.path.clone(),
                     field: Field::Xattrs,
-                }),
+                });
             }
         }
     }

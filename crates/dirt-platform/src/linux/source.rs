@@ -9,7 +9,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use dirt_core::manifest::{Ownership, Timestamp, UnsupportedKind};
+use dirt_core::manifest::{DeviceKind, Ownership, Timestamp, UnsupportedKind};
 use rustix::{
     fs::{self, AtFlags, Dir, FileType, Mode, OFlags, StatxFlags, inotify},
     io::Errno,
@@ -307,11 +307,17 @@ impl Node {
                 FileType::Directory => Kind::Directory,
                 FileType::RegularFile => Kind::File,
                 FileType::Symlink => Kind::Symlink,
-                FileType::Fifo => Kind::Special(UnsupportedKind::Fifo),
+                FileType::Fifo => Kind::Fifo,
                 FileType::Socket => Kind::Special(UnsupportedKind::Socket),
-                FileType::CharacterDevice | FileType::BlockDevice => {
-                    Kind::Special(UnsupportedKind::Device)
-                }
+                file_type @ (FileType::CharacterDevice | FileType::BlockDevice) => Kind::Device {
+                    kind: if file_type == FileType::CharacterDevice {
+                        DeviceKind::Character
+                    } else {
+                        DeviceKind::Block
+                    },
+                    major: stat.stx_rdev_major,
+                    minor: stat.stx_rdev_minor,
+                },
                 FileType::Unknown => Kind::Special(UnsupportedKind::Other),
             },
             size: stat.stx_size,

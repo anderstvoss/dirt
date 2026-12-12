@@ -14,3 +14,8 @@ record's references and the known sections' consistency.
 
 See the [encoding specification](../../docs/spec/ENCODING.md) and
 [golden vectors](../../docs/spec/vectors/README.md).
+
+The Linux manifest represents FIFOs and block and character devices without
+file payloads. The content-tree projection keeps their kind and each device's
+major and minor. Capture provenance lists skipped Unix socket paths.
+See [issue #72](https://github.com/anderstvoss/dirt/issues/72).

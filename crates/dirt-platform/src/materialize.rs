@@ -1,7 +1,7 @@
 //! Materialize a validated manifest from a backend's verified file payloads.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fs, io,
     os::unix::{
@@ -11,12 +11,23 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use rustix::{
+    fs::{CWD, FileType, Mode, makedev, mknodat},
+    io::Errno,
+};
+
 use dirt_core::{
     digest::ContentDigest,
-    manifest::{EntryKind, EntryMetadata, EntryPath, Manifest, Ownership},
+    manifest::{DeviceKind, EntryKind, EntryMetadata, EntryPath, Manifest, Ownership},
 };
 
 use crate::{Field, PlatformError, filesystem_error};
+
+/// Decodes the Linux device number returned by stat.
+#[must_use]
+pub fn device_number(raw: u64) -> (u32, u32) {
+    (rustix::fs::major(raw), rustix::fs::minor(raw))
+}
 
 /// Maps a validated manifest path to its native byte representation.
 #[must_use]
@@ -34,6 +45,14 @@ pub struct Application {
     pub reason: io::ErrorKind,
 }
 
+/// Entries and fields that could not be applied during materialization.
+#[derive(Default)]
+pub struct Outcome {
+    pub metadata_failures: Vec<Application>,
+    /// Device paths for which Linux returned EPERM from mknodat.
+    pub denied_devices: BTreeSet<EntryPath>,
+}
+
 /// Builds a tree under a new directory in the caller's private staging area.
 /// The source resolves nonempty files to verified payloads by digest.
 ///
@@ -45,7 +64,7 @@ pub fn from_manifest(
     manifest: &Manifest,
     source: impl Fn(&ContentDigest) -> Option<PathBuf>,
     destination: &Path,
-) -> Result<Vec<Application>, PlatformError> {
+) -> Result<Outcome, PlatformError> {
     build(manifest, source, destination, false)
 }
 
@@ -57,7 +76,7 @@ pub fn durable_from_manifest(
     manifest: &Manifest,
     source: impl Fn(&ContentDigest) -> Option<PathBuf>,
     destination: &Path,
-) -> Result<Vec<Application>, PlatformError> {
+) -> Result<Outcome, PlatformError> {
     build(manifest, source, destination, true)
 }
 
@@ -66,7 +85,7 @@ fn build(
     source: impl Fn(&ContentDigest) -> Option<PathBuf>,
     destination: &Path,
     durable: bool,
-) -> Result<Vec<Application>, PlatformError> {
+) -> Result<Outcome, PlatformError> {
     let mkdir = |path: &Path| {
         fs::DirBuilder::new()
             .mode(0o700)
@@ -75,6 +94,7 @@ fn build(
     };
     mkdir(destination)?;
     let mut links = BTreeMap::new();
+    let mut outcome = Outcome::default();
     for entry in manifest.entries() {
         let local = path_in(destination, &entry.path);
         let error = |failure| filesystem_error("materialize", &local, Field::Entry, failure);
@@ -111,6 +131,15 @@ fn build(
                     group.insert((local, entry.metadata.clone()));
                 }
             }
+            EntryKind::Fifo => {
+                mknodat(CWD, &local, FileType::Fifo, Mode::RUSR | Mode::WUSR, 0)
+                    .map_err(|failure| error(failure.into()))?;
+            }
+            EntryKind::Device { kind, major, minor } => {
+                if !create_device(&local, *kind, *major, *minor)? {
+                    outcome.denied_devices.insert(entry.path.clone());
+                }
+            }
             EntryKind::Unsupported(_) => return Err(PlatformError::SpecialFile { path: local }),
         }
     }
@@ -118,8 +147,10 @@ fn build(
     // Defer directory metadata until after their descendants. Hardlink aliases
     // share one inode and must receive the union of their specified fields.
     let mut group_failures = BTreeMap::new();
-    let mut applications = Vec::new();
     for entry in manifest.entries().iter().rev() {
+        if outcome.denied_devices.contains(&entry.path) {
+            continue;
+        }
         let local = path_in(destination, &entry.path);
         let failures = if let Some(key) = &entry.metadata.hardlink_group {
             if let Some((first, fields)) = links.remove(&key.0) {
@@ -131,31 +162,74 @@ fn build(
                 &local,
                 &entry.metadata,
                 matches!(entry.kind, EntryKind::Symlink { .. }),
-                durable,
+                durable
+                    && matches!(
+                        entry.kind,
+                        EntryKind::Directory | EntryKind::RegularFile { .. }
+                    ),
             )?
         };
-        applications.extend(
-            failures
-                .into_iter()
-                .map(|(field, operation, reason)| Application {
-                    path: entry.path.clone(),
-                    field,
-                    operation,
-                    reason,
-                }),
-        );
+        outcome
+            .metadata_failures
+            .extend(
+                failures
+                    .into_iter()
+                    .map(|(field, operation, reason)| Application {
+                        path: entry.path.clone(),
+                        field,
+                        operation,
+                        reason,
+                    }),
+            );
     }
-    if durable
-        && !manifest
-            .entries()
-            .iter()
-            .any(|entry| entry.path.components().is_empty())
-    {
-        crate::durable::sync_dir(destination).map_err(|error| {
-            filesystem_error("sync materialized root", destination, Field::Entry, error)
-        })?;
+    if durable {
+        sync_root(destination, manifest, &outcome.denied_devices)?;
     }
-    Ok(applications)
+    Ok(outcome)
+}
+
+fn sync_root(
+    root: &Path,
+    manifest: &Manifest,
+    denied_devices: &BTreeSet<EntryPath>,
+) -> Result<(), PlatformError> {
+    let has_special_inode = manifest.entries().iter().any(|entry| match entry.kind {
+        EntryKind::Fifo => true,
+        EntryKind::Device { .. } => !denied_devices.contains(&entry.path),
+        _ => false,
+    });
+    let error = |failure| filesystem_error("sync materialized tree", root, Field::Entry, failure);
+    if has_special_inode {
+        // fsync requires an I/O descriptor. Flush the staging filesystem
+        // through its directory so no FIFO or device has to be opened.
+        let directory = fs::File::open(root).map_err(error)?;
+        rustix::fs::syncfs(directory).map_err(|failure| error(failure.into()))
+    } else {
+        crate::durable::sync_dir(root).map_err(error)
+    }
+}
+
+fn create_device(
+    path: &Path,
+    kind: DeviceKind,
+    major: u32,
+    minor: u32,
+) -> Result<bool, PlatformError> {
+    let file_type = match kind {
+        DeviceKind::Character => FileType::CharacterDevice,
+        DeviceKind::Block => FileType::BlockDevice,
+    };
+    match mknodat(
+        CWD,
+        path,
+        file_type,
+        Mode::RUSR | Mode::WUSR,
+        makedev(major, minor),
+    ) {
+        Ok(()) => Ok(true),
+        Err(Errno::PERM) => Ok(false),
+        Err(error) => Err(filesystem_error("create device", path, Field::Entry, error)),
+    }
 }
 
 fn merge_fields(fields: &mut EntryMetadata, entry: &EntryMetadata) {
@@ -176,7 +250,7 @@ fn apply(
     durable: bool,
 ) -> Result<Vec<Failure>, PlatformError> {
     // Open before applying ownership and mode, which can revoke access.
-    let file = if durable && !is_symlink {
+    let file = if durable {
         Some(
             fs::File::open(path)
                 .map_err(|error| filesystem_error("open for sync", path, Field::Entry, error))?,

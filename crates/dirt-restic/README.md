@@ -35,11 +35,17 @@ the blob inventory with the digest-verified capture objects.
 Restore takes an explicit destination, restores the native trees privately,
 and verifies every blob before assembling the filesystem tree next to the
 destination. The manifest supplies the raw names, links, ownership, modes,
-xattrs and nanosecond mtimes. A successful report can contain ownership and
-xattr application differences that callers must surface. Content differences,
+xattrs and nanosecond mtimes. FIFOs and devices use only the filesystem
+bundle. Device creation can return `EPERM` when the restore lacks
+`CAP_MKNOD`. The restore continues and reports each path as
+`DeviceNotRestored` with `Verification::Partial`. Successful reports can
+also contain ownership and xattr application differences. Content differences,
 unverified required fields, or other metadata differences prevent
 installation. Source xattrs are never written into native Restic nodes.
-The manifest also determines which xattrs are required. The `observations`
+The recovery README for captures with FIFO or device entries includes
+special-file support. Captures using the original entry kinds retain their
+original embedded README bytes. The manifest also determines which xattrs
+are required. The `observations`
 section may contain observed account names and birth times.
 
 Restic restore requests `--sparse`, which can turn long zero runs into

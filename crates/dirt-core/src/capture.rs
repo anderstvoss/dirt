@@ -9,7 +9,7 @@ use crate::{
     manifest::{EntryPath, Manifest},
     observations::{ObservationTable, Observations},
     part::{Part, PartKind},
-    provenance::Provenance,
+    provenance::{DeclaredLimit, Provenance},
     state::full_state_digest,
 };
 
@@ -43,6 +43,7 @@ pub enum CaptureError {
     },
     MissingEntries,
     ExcludedEntry(EntryPath),
+    SkippedSocketEntry(EntryPath),
     UnknownBirthTimePath(EntryPath),
     UnusedUserId(u32),
     UnusedGroupId(u32),
@@ -72,6 +73,9 @@ impl fmt::Display for CaptureError {
             ),
             Self::Section { name, source } => write!(out, "{name} section: {source}"),
             Self::MissingEntries => out.write_str("filesystem part is missing entries"),
+            Self::SkippedSocketEntry(path) => {
+                write!(out, "skipped socket path is present in entries: {path}")
+            }
             Self::ExcludedEntry(path) => write!(out, "excluded path is present in entries: {path}"),
             Self::UnknownBirthTimePath(path) => {
                 write!(out, "birth time refers to missing entry {path}")
@@ -154,14 +158,23 @@ pub fn validate_capture(
             source,
         })?;
     if let Some(provenance) = &provenance {
-        for path in &provenance.exclusions {
+        let exclusions = provenance.exclusions.iter().map(|path| (path, false));
+        let sockets = provenance.limits.iter().filter_map(|limit| match limit {
+            DeclaredLimit::SocketSkipped(path) => Some((path, true)),
+            _ => None,
+        });
+        for (path, socket) in exclusions.chain(sockets) {
             let index = manifest
                 .entries()
                 .partition_point(|entry| entry.path < *path);
             if let Some(entry) = manifest.entries().get(index)
                 && entry.path.components().starts_with(path.components())
             {
-                return Err(CaptureError::ExcludedEntry(entry.path.clone()));
+                return Err(if socket {
+                    CaptureError::SkippedSocketEntry(entry.path.clone())
+                } else {
+                    CaptureError::ExcludedEntry(entry.path.clone())
+                });
             }
         }
     }

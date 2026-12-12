@@ -43,3 +43,10 @@ after its directory binding changes. The symlink target comes from
 and rejects detected changes. Required metadata includes the `statx`
 mount ID to detect same-device mount boundaries. Inotify on directories and
 multiply linked entries supplements ctime for local writes.
+
+Linux acquisition inspects FIFO and device metadata through pinned `O_PATH`
+handles. Materialization creates special entries with `mknodat` and applies
+ownership, xattrs, mode and mtime without opening the node for I/O. It returns
+the manifest paths of devices whose creation returned `EPERM`.
+Durable materialization flushes the staging filesystem through a directory
+handle when it creates a FIFO or device.

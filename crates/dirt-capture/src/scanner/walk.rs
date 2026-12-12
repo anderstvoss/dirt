@@ -3,6 +3,7 @@ use std::{
     vec::IntoIter,
 };
 
+use dirt_core::manifest::UnsupportedKind;
 use dirt_platform::source::{Kind, Stamp};
 
 use crate::{AcquiredView, SourceEntry};
@@ -85,7 +86,7 @@ impl<V: AcquiredView> Walk<'_, V> {
                 );
                 continue;
             }
-            if let Kind::Special(kind) = stamp.kind {
+            if let Kind::Special(kind @ UnsupportedKind::Other) = stamp.kind {
                 self.attempt.fail(&path, FailureKind::Special(kind));
                 continue;
             }

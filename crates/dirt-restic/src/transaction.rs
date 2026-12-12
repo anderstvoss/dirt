@@ -321,7 +321,7 @@ impl Repository {
             self.cli.restore_data(&snapshot, &staging.join("native"))?;
             restored()?;
             let report = Self::materialize_download(&snapshot, &copy, &parts, staging, true)?;
-            if !report.is_match() {
+            if !report.matches_except_denied_devices() {
                 return Err(restore_error(&snapshot, report));
             }
             Ok(report)
@@ -338,11 +338,32 @@ impl Repository {
         id: CaptureId,
         destination: &Path,
     ) -> ResultOf<Report> {
+        self.verify_restore_with_denied_devices(
+            repository,
+            id,
+            destination,
+            &std::collections::BTreeSet::new(),
+        )
+    }
+
+    /// Verifies an installed restore using journaled device creation denials.
+    ///
+    /// # Errors
+    /// Returns an error on repository mismatch, read or verification failure.
+    pub fn verify_restore_with_denied_devices(
+        &self,
+        repository: &SnapshotId,
+        id: CaptureId,
+        destination: &Path,
+        denied: &std::collections::BTreeSet<dirt_core::manifest::EntryPath>,
+    ) -> ResultOf<Report> {
         self.operation(|| {
             self.require_identity(repository)?;
             let (snapshot, _, parts) = self.checked_capture(id)?;
-            let report = tree::verify(destination, &parts.metadata.manifest, &PlatformXattrs)?;
-            if !report.is_match() {
+            let manifest = &parts.metadata.manifest;
+            let mut report = tree::verify(destination, manifest, &PlatformXattrs)?;
+            report.report_denied_devices(manifest, denied);
+            if !report.matches_except_denied_devices() {
                 return Err(restore_error(&snapshot, report));
             }
             Ok(report)

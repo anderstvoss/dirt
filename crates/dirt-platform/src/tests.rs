@@ -338,7 +338,8 @@ fn materializer_preserves_read_only_xattrs_and_acl_mask() {
     let manifest = read_only_manifest(fs::metadata(&lab.0).unwrap().uid());
     let output = lab.0.join("materialized");
     let differences = materialize::from_manifest(&manifest, |_| None, &output).unwrap();
-    assert_eq!(differences.len(), 0);
+    assert!(differences.metadata_failures.is_empty());
+    assert!(differences.denied_devices.is_empty());
     assert_read_only_metadata(&output, &manifest);
 }
 

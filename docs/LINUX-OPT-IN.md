@@ -5,7 +5,7 @@ Restic 0.20.0, util-linux, GNU Time, an ext4 loop mount with xattrs and ACLs,
 Git, and an ordinary runner user with a secondary group. Setup enables private
 user namespaces on the disposable runner and restores the previous AppArmor
 sysctl value during cleanup. The root lane uses the same unprivileged build
-and runs two exact test names with a minimal environment.
+and runs three exact test names with a minimal environment.
 
 ## Gated test inventory
 
@@ -19,18 +19,20 @@ and runs two exact test names with a minimal environment.
 | `read_only_file_and_directory_round_trip_with_xattrs`, `manifest_round_trips_raw_xattr_names_and_named_acls` (soft skip) | Restic, xattrs, ordinary user, private namespaces and POSIX ACLs for the named-ACL case. | Runner user on ext4. The namespace scanner also verifies that trusted xattrs may be hidden. |
 | `sparse_zero_runs_survive_blob_restore_and_materialization`, `scanner_store_publish_restore_and_rescan_agree` | Restic, ext4 scratch, sparse files and private namespaces. The scanner fixture also uses xattrs, hardlinks and ACLs. | Runner user on the ext4 loop mount. |
 | `restic_publish_crash_matrix_resumes_same_snapshots`, `restic_orphan_forget_requires_exact_authorization_and_preserves_other_data`, `restic_restore_crash_matrix_only_installs_verified_output`, `restic_reported_incomplete_backup_stays_unpublished`, `publication_intent_alone_has_no_backend_objects_and_can_resume` | Restic, private namespaces, subprocess abort and ext4 scratch for local durability and restore staging. | Runner user. |
+| `device_denial_is_reported_by_restic_and_python_recovery`, `restic_restore_recovers_a_journaled_device_denial_after_rename` | Ordinary user without `CAP_MKNOD`, Restic and private namespaces. | The Rust and Python paths restore a FIFO and report the uncreated device. Journal recovery retains the per-path denial after installation. |
 | `real_same_device_bind_mount_is_refused` | Private user and mount namespaces and util-linux. | Runner user with a real bind mount inside the test namespace. |
 | `reports_all_unreadable_fields_and_accepts_only_predeclared_exclusions`, `permission_denied_state_is_typed` (soft skips) | Ordinary user so filesystem permission checks can fail. | Runner user with strict `ordinary` requirement. |
 | `xattrs_are_raw_and_never_follow_the_final_symlink`, `trailing_separator_cannot_redirect_no_follow_operations_to_a_directory` (soft skips) | Filesystem that accepts user xattrs. | Runner user on ext4 with strict `xattr` requirement. |
 | `root_trusted_xattr_round_trip` (ignored and soft-skipped without root) | Real UID 0 outside a user namespace, `CAP_SYS_ADMIN`, `trusted.*` xattrs, ext4 and Restic. | Exact prebuilt test under sudo. |
 | `root_security_capability_round_trip` (ignored and soft-skipped without root) | Real UID 0 outside a user namespace, `CAP_SETFCAP`, capability xattrs, ext4 and Restic. | Exact prebuilt test under sudo. |
+| `root_device_round_trip` (ignored and soft-skipped without root) | Real UID 0 outside a user namespace, `CAP_MKNOD`, ext4 scratch and Restic. | Exact prebuilt test under sudo. A synthetic character node is created only in scratch. |
 | `root_security_selinux_round_trip` (ignored and soft-skipped without root) | Real UID 0, Restic, a labeled filesystem, an active SELinux policy that permits relabeling, and an alternate valid `DIRT_TEST_SELINUX_LABEL`. | **Only hosted exclusion.** Stock Ubuntu uses AppArmor. A separate SELinux environment is required. |
 | `StateDigest.test_invalid_utf8_filename_is_distinct` (Python skip) | Linux byte filenames and xattrs. | Runner user on ext4. |
 | `CommandMeasurement.test_binary_input_and_nonzero_status`, `CommandMeasurement.test_signal_status` (Python skips) | Linux and GNU Time. | Runner user using Ubuntu's GNU Time. |
 
 The test-only `DIRT_TEST_REQUIRE` variable accepts comma-separated
 requirements. The runner declares `linux,ordinary,ext4,userns,group,restic,xattr,gnu-time,git,ssh,https`
-for the ordinary lane and `root` for the two exact privileged cases.
+for the ordinary lane and `root` for the three exact privileged cases.
 A declared missing requirement fails the test. The hosted driver checks
 harness counts and rejects unexpected skips. With the variable unset,
 ordinary Cargo and Python test commands retain their normal skip behavior.
@@ -61,7 +63,7 @@ python3 scripts/linux-opt-in.py unprivileged "$TMPDIR/test-plan.json"
 On a machine with real root and the required capabilities, set
 `DIRT_TEST_ROOT_HOME` to a root-owned private scratch directory. Invoke
 `python3 scripts/linux-opt-in.py root "$TMPDIR/test-plan.json"` as the ordinary
-user. The driver uses sudo only for the two prebuilt Rust tests and passes
+user. The driver uses sudo only for the three prebuilt Rust tests and passes
 `DIRT_TEST_REQUIRE=root` to them. For the SELinux fixture, prepare a labeled
 filesystem and alternate label on an appropriate test host, then run
 `root_security_selinux_round_trip` by exact name with the same root requirement.

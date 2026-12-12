@@ -28,7 +28,10 @@ storing the input literally would violate the repository's text-file checks.
 | record-with-observations.txt | The same record with a different filesystem part and a capture part. |
 | observations.txt | Numeric ID order, escaped name bytes, a recorded empty name, and component-wise birth path order. |
 | observations-availability.txt | Supported users with no recorded names, unsupported groups and unsupported birth times. |
-| provenance.txt | Successful retry, escaped exclusions, and the full ordered limit vocabulary. |
+| provenance.txt | Successful retry, escaped exclusions, and the original ordered limit vocabulary. |
+| special-files.txt | FIFO and both Linux device types with metadata and boundary device numbers. |
+| special-projection.txt | FIFO and device kinds with device identity and all metadata removed. |
+| provenance-sockets.txt | Escaped skipped socket paths in raw component order. |
 | filesystem-bundle.hex | UTF-8 entries and unknown ancillary evidence with byte-count framing. |
 
 Expected structured digests are indexed by filename in [digests/](digests/README.md).
@@ -111,3 +114,13 @@ Expected structured digests are indexed by filename in [digests/](digests/README
 | invalid/provenance-absolute-path.txt | provenance | Path | 7 | Absolute exclusion path. |
 | invalid/provenance-limit-order.txt | provenance | Field | 11 | Duplicate notification reason. |
 | invalid/provenance-unknown-limit.txt | provenance | Field | 9 | Unrecognized limit. |
+| invalid/device-leading-zero.txt | manifest | Number | 2 | Leading zero in a device major. |
+| invalid/device-missing-minor.txt | manifest | Number | 2 | Missing device minor. |
+| invalid/device-negative.txt | manifest | Number | 2 | Negative device minor. |
+| invalid/device-extra-separator.txt | manifest | Number | 2 | Extra device separator. |
+| invalid/device-major-range.txt | manifest | InvalidDeviceNumber | 2 | Major exceeds the Linux range. |
+| invalid/device-minor-range.txt | manifest | InvalidDeviceNumber | 2 | Minor exceeds the Linux range. |
+| invalid/device-hardlink.txt | manifest | HardlinkOnNonRegularFile | 2 | Hardlink key on a device. |
+| invalid/fifo-hardlink.txt | manifest | HardlinkOnNonRegularFile | 2 | Hardlink key on a FIFO. |
+| invalid/provenance-socket-order.txt | provenance | Field | 8 | Skipped socket paths outside component order. |
+| invalid/provenance-socket-duplicate.txt | provenance | Field | 8 | Duplicate skipped socket path. |

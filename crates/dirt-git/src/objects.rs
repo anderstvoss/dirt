@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, fmt::Write as _, fs, path::Path};
 
 use dirt_capture::level2::{self, CheckedParts};
-use dirt_core::{encoding::encode_record, graph::CaptureRecord};
+use dirt_core::{encoding::encode_record, graph::CaptureRecord, manifest::Manifest};
 
 use crate::{Capture, Error, Oid, PublicationEvent, Repository, driver, refs::Key};
 
@@ -32,10 +32,16 @@ fn identity(record: &CaptureRecord) -> (String, String) {
     )
 }
 
-pub(crate) fn git_readme() -> String {
+pub(crate) fn git_readme(manifest: &Manifest) -> String {
     const INTRO: &str = include_str!("../RECOVERY.txt");
-    match level2::RESTIC_README.split_once("--- BEGIN PYTHON ---\n") {
-        Some((_, script)) => format!("{INTRO}\n--- BEGIN PYTHON ---\n{script}"),
+    let extra = if level2::has_special_files(manifest) {
+        "\nThe script recreates FIFOs and reports each device denied with EPERM as a partial restore.\n\
+         Unix sockets are listed in provenance. See https://github.com/anderstvoss/dirt/issues/72.\n"
+    } else {
+        ""
+    };
+    match level2::recovery_readme(manifest).split_once("--- BEGIN PYTHON ---\n") {
+        Some((_, script)) => format!("{INTRO}{extra}\n--- BEGIN PYTHON ---\n{script}"),
         None => INTRO.into(),
     }
 }
@@ -219,9 +225,6 @@ impl Repository {
         for (name, node) in meta {
             self.git.extract(&node.oid, &metadata.join(name))?;
         }
-        if fs::read(metadata.join("README"))? != git_readme().as_bytes() {
-            return Err(Error::Corruption("unexpected recovery README"));
-        }
         let filesystem = fs::read(metadata.join("filesystem"))?;
         let capture = record
             .capture()
@@ -229,6 +232,9 @@ impl Repository {
             .transpose()?;
         let checked = level2::validate_objects(&record, filesystem, capture)
             .map_err(|_| Error::Corruption("invalid capture metadata"))?;
+        if fs::read(metadata.join("README"))? != git_readme(&checked.metadata.manifest).as_bytes() {
+            return Err(Error::Corruption("unexpected recovery README"));
+        }
         if expected.is_some_and(|(wanted, filesystem, capture)| {
             wanted != &record
                 || filesystem != &checked.filesystem

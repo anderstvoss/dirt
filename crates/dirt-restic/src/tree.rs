@@ -4,7 +4,9 @@ use std::path::Path;
 
 use dirt_core::manifest::Manifest;
 
-pub use dirt_capture::verify_tree::{Difference, Field, PlatformXattrs, Report, Xattrs};
+pub use dirt_capture::verify_tree::{
+    Difference, Field, PlatformXattrs, Report, Verification, Xattrs,
+};
 
 /// Compares a materialized Linux tree with the capture manifest.
 ///

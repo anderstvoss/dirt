@@ -282,7 +282,7 @@ impl Repository {
                 &encoded,
                 filesystem,
                 capture,
-                &objects::git_readme(),
+                &objects::git_readme(&metadata.manifest),
             )?;
             let tree = self.write_tree(&stage.0, &mut progress)?;
             let complete = self.commit(record, &encoded, &tree)?;

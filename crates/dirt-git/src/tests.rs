@@ -627,40 +627,35 @@ fn captures_and_restores_under_distinct_namespace_accounts() {
 }
 
 #[test]
-fn capture_profile_rejects_a_fifo_before_git_writes() {
+fn fifo_round_trips_through_git_and_recovery_script() {
     let lab = lab();
     let root = &lab.0;
     let repo = Repository::init(&root.join("store.git")).unwrap();
     let source = fixture(root, "fifo-source", false);
-    success(
-        Command::new("mkfifo")
-            .arg(source.join("pipe"))
-            .output()
-            .unwrap(),
-    );
-    let result = dirt_capture::scan(
-        &LinuxLive,
-        &source,
-        root,
-        &Options::default(),
-        &dirt_platform::OsClock,
-        &dirt_platform::OsRandom,
-        &mut dirt_platform::OsNameResolver::default(),
-    );
-    let Err(dirt_capture::ScanError::Failed { report, .. }) = result else {
-        panic!("expected a rejected capture");
-    };
-    assert!(
-        report
-            .attempts
-            .iter()
-            .flat_map(|attempt| &attempt.failures)
-            .any(|failure| matches!(
-                failure.kind,
-                dirt_capture::FailureKind::Special(dirt_core::manifest::UnsupportedKind::Fifo)
-            ))
-    );
-    assert!(all_objects(&repo).is_empty());
+    let fifo = source.join("pipe");
+    success(Command::new("mkfifo").arg(&fifo).output().unwrap());
+    dirt_platform::set_mode(&fifo, 0o640).unwrap();
+    dirt_platform::set_mtime(
+        &fifo,
+        Timestamp {
+            seconds: 1_700_000_000,
+            nanoseconds: 987_654_321,
+        },
+    )
+    .unwrap();
+    let scanned = scan(&source, root, 1_700_000_000);
+    let (record, filesystem, capture) = scanned.metadata(dataset(), vec![]).unwrap();
+    let pair = repo
+        .publish(&scanned.spool, (&record, &filesystem, Some(&capture)), root)
+        .unwrap();
+    let output = root.join("restored");
+    let report = repo
+        .restore_capture(record.dataset(), record.id(), &output)
+        .unwrap();
+    assert!(report.is_match(), "{report:?}");
+    let restored = scan(&output, root, 1_700_000_000);
+    assert_eq!(scanned.manifest, restored.manifest);
+    recover_without_dirt(root, &repo, &record, &pair);
 }
 
 mod transports;

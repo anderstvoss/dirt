@@ -60,6 +60,7 @@ impl Xattrs for UnsupportedXattrs {
     }
 }
 
+#[cfg(test)]
 const README: &str = level2::RESTIC_README;
 const RECORD: &str = "/meta/record";
 const RECORD_DIGEST: &str = "/meta/record.digest";
@@ -479,7 +480,8 @@ impl Repository {
         layout::stage(spool, &data, &blobs)?;
 
         let meta = scratch.0.join("meta");
-        level2::write_complete(&meta, record, &bytes, filesystem, capture, README)?;
+        let readme = level2::recovery_readme(&metadata.manifest);
+        level2::write_complete(&meta, record, &bytes, filesystem, capture, readme)?;
         layout::neutralize(&data)?;
         layout::neutralize(&meta)?;
 
@@ -509,8 +511,12 @@ impl Repository {
         }
         let readback = Scratch::new(&self.cli.scratch)?;
         let report = self.materialize(complete, copy, &checked, &readback.0, false)?;
-        require_exact(report, "restored data", Some(complete))?;
-        if fs::read(readback.0.join("native/meta/README"))? != README.as_bytes() {
+        if !report.matches_except_denied_devices() {
+            return Err(restore_error(complete, report));
+        }
+        if fs::read(readback.0.join("native/meta/README"))?
+            != level2::recovery_readme(&checked.metadata.manifest).as_bytes()
+        {
             return Err(Error::Protocol("recovery README readback"));
         }
 
@@ -1041,22 +1047,6 @@ fn check_published(ids: &BTreeSet<CaptureId>, inventory: &[Snapshot]) -> Result<
 
 fn text(bytes: &[u8]) -> Result<&str, Error> {
     std::str::from_utf8(bytes).map_err(|_| Error::Protocol("metadata UTF-8"))
-}
-
-fn require_exact(
-    report: Report,
-    phase: &'static str,
-    snapshot: Option<&SnapshotId>,
-) -> Result<(), Error> {
-    if report.is_match() {
-        Ok(())
-    } else {
-        Err(Error::Tree {
-            phase,
-            snapshot: snapshot.cloned(),
-            report: Box::new(report),
-        })
-    }
 }
 
 fn restore_error(snapshot: &SnapshotId, report: Report) -> Error {

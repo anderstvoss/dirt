@@ -310,23 +310,71 @@ fn reports_all_unreadable_fields_and_accepts_only_predeclared_exclusions() {
 }
 
 #[test]
-fn refuses_a_socket_and_never_visits_an_excluded_special_file() {
+fn lists_skipped_sockets_in_canonical_raw_path_order() {
     let lab = Lab::new();
-    let _listener = UnixListener::bind(lab.source.join("socket")).unwrap();
-    let Err(ScanError::Failed {
-        reason: FailedCapture::Rejected,
-        report,
-    }) = lab.scan(&Options::default())
-    else {
-        panic!("expected special-file refusal");
-    };
-    assert!(matches!(report.attempts[0].failures.as_slice(), [failure]
-        if failure.path == raw(b"socket") && matches!(failure.kind, FailureKind::Special(_))));
+    fs::create_dir(lab.source.join("a")).unwrap();
+    let _nested = UnixListener::bind(lab.source.join("a/socket path")).unwrap();
+    let _top = UnixListener::bind(lab.source.join(OsStr::from_bytes(b"a-\xff"))).unwrap();
+    let capture = lab.scan(&Options::default()).unwrap();
+    assert_eq!(capture.manifest.entries().len(), 1);
+    let provenance = dirt_core::encoding::encode_provenance(&capture.provenance).unwrap();
+    let rows: Vec<_> = provenance
+        .lines()
+        .filter(|row| row.starts_with("limit socket-skipped "))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            "limit socket-skipped a/socket%20path",
+            "limit socket-skipped a-%FF"
+        ]
+    );
     let options = Options {
-        exclusions: Exclusions::exact([b"socket"]).unwrap(),
+        exclusions: Exclusions::exact([b"a/socket path".as_slice(), b"a-\xff"]).unwrap(),
         ..Options::default()
     };
-    assert!(lab.scan(&options).unwrap().manifest.entries().is_empty());
+    let capture = lab.scan(&options).unwrap();
+    assert!(
+        !capture
+            .provenance
+            .limits
+            .iter()
+            .any(|limit| matches!(limit, DeclaredLimit::SocketSkipped(_)))
+    );
+}
+
+#[test]
+fn captures_fifo_without_opening_it_for_io() {
+    let (send, receive) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let lab = Lab::new();
+        let pipe = lab.source.join("pipe");
+        assert!(
+            Command::new("mkfifo")
+                .arg(&pipe)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let result = lab.scan(&Options::default()).unwrap();
+        assert_eq!(result.manifest.entries()[0].kind, EntryKind::Fifo);
+        fs::hard_link(&pipe, lab.source.join("alias")).unwrap();
+        let Err(ScanError::Failed { report, .. }) = lab.scan(&Options::default()) else {
+            panic!("a FIFO's multiply linked inode must be rejected");
+        };
+        assert_eq!(report.attempts[0].failures.len(), 2);
+        assert!(
+            report.attempts[0]
+                .failures
+                .iter()
+                .all(|failure| matches!(failure.kind, FailureKind::SpecialFileHardlinks))
+        );
+        send.send(()).unwrap();
+    });
+    receive
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("FIFO scan must finish without a writer");
+    worker.join().unwrap();
 }
 
 #[test]
@@ -1074,4 +1122,18 @@ fn require_or_skip(requirement: &str, reason: &str) {
         "required {requirement}: {reason}"
     );
     eprintln!("skipped {reason}");
+}
+
+#[test]
+fn missing_required_xattr_verification_reports_partial_state() {
+    use dirt_capture::verify_tree::{Field as VerifiedField, Verification, verify_fields};
+
+    let lab = Lab::new();
+    fs::write(lab.source.join("file"), []).unwrap();
+    let manifest = decode_manifest("dirt-manifest 1\nfile f 0 sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 xattrs\n").unwrap();
+    let report = verify_fields(&lab.source, &manifest, None).unwrap();
+    assert_eq!(report.verification(), Verification::Partial);
+    assert!(!report.can_install());
+    assert_eq!(report.unverified[0].field, VerifiedField::Xattrs);
+    assert_eq!(report.unverified[0].path, manifest.entries()[0].path);
 }

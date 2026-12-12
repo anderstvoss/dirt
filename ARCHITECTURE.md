@@ -67,6 +67,16 @@ Staging/acquisition preferences are local workspace init/attach configuration, r
 
 1.0 materialization requires matching supported source workspace filesystem/capability profiles; reject incompatible targets explicitly. Early test profiles: ext4, Btrfs, ZFS, NTFS, APFS case-sensitive and case-insensitive, exFAT. SMB/NFS are protocol profiles, investigate where practical. Repository storage filesystem is independent, subject to backend requirements. Replication preserves original state; later cross-filesystem materialization translates only the selected state; recapture records actual observed metadata, never inferred ancestor permissions. Capture rich metadata/provenance initially and evaluate costs/privacy (#13). Restore safely into staging where needed, verify against independent hashes and required metadata before exposure. Journal intent, verification, publication and workspace association; recover safely on failure (#15).
 
+
+On Linux, FIFOs and character and block devices live as metadata-only
+manifest entries. Their mode, ownership, mtime and xattrs follow the existing
+manifest rules. Device kind and major/minor are part of the content-tree
+identity. The scanner and verifier inspect these nodes without opening
+them for I/O. Restore continues after device creation returns `EPERM` and
+reports a partial result with each denied path. Unix sockets are skipped
+and their escaped paths appear in capture provenance.
+See [issue #72](https://github.com/anderstvoss/dirt/issues/72).
+
 ## Local operations and recovery
 
 The Linux [local coordinator](crates/dirt-local/README.md) owns a caller-supplied

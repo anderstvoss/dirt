@@ -34,7 +34,10 @@ bundle framing and digests, record identity, native headers and mode, exact
 tree contents, and the length and content digest of every payload before
 publishing the record marker. Restore uses private sibling staging and installs
 through a no-replace rename. All file metadata comes from the filesystem
-bundle. The scanner's sparse extent map is outside the format. Git restore
+bundle. FIFOs and devices appear only in that bundle. The restore continues
+after device creation returns `EPERM` and reports each denied path as
+`DeviceNotRestored` with `Verification::Partial`. The scanner's sparse
+extent map is outside the format. Git restore
 reconstructs sufficiently long all-zero runs as holes.
 
 ## Destinations and transfers
@@ -115,4 +118,6 @@ its `meta/README` with `git cat-file blob "$ref:meta/README"`, extract that one
 ref into empty private scratch with `git archive`, and follow the embedded
 Python script. It validates the record, bundles and blobs before rebuilding
 the filesystem. Use a fresh destination. Run the script on a trusted capture
-and review the reported metadata application failures.
+and review the reported metadata application failures and device skips.
+The script recreates FIFOs and reports a partial restore after device
+creation returns `EPERM`.

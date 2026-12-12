@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     fmt::Write as _,
     fs::{self, File, OpenOptions},
@@ -11,7 +11,7 @@ use std::{
 use dirt_core::{
     hash::HashAlgorithm,
     identity::{CaptureId, DatasetId, RepositoryId},
-    manifest::Timestamp,
+    manifest::{EntryPath, Timestamp},
 };
 use dirt_git::Oid;
 use dirt_platform::{CaptureStart, durable};
@@ -191,7 +191,7 @@ pub(crate) enum Phase {
     Record(SnapshotId),
     Indexed,
     Restored,
-    Materialized,
+    Materialized(BTreeSet<EntryPath>),
     Moved,
     RolledBack,
     RestoreAborting,
@@ -221,7 +221,14 @@ impl Phase {
             Self::Record(id) => ("record", Borrowed(id.as_str())),
             Self::Indexed => ("indexed", Borrowed("-")),
             Self::Restored => ("restored", Borrowed("-")),
-            Self::Materialized => ("materialized", Borrowed("-")),
+            Self::Materialized(paths) if paths.is_empty() => ("materialized", Borrowed("-")),
+            Self::Materialized(paths) => {
+                let paths = paths
+                    .iter()
+                    .map(|path| hex(&path.components().join(&b'/')))
+                    .collect::<Vec<_>>();
+                ("materialized", paths.join(",").into())
+            }
             Self::Moved => ("moved", Borrowed("-")),
             Self::RolledBack => ("rolled-back", Borrowed("-")),
             Self::RestoreAborting => ("restore-aborting", Borrowed("-")),
@@ -250,7 +257,22 @@ impl Phase {
             ("record", id) => Self::Record(SnapshotId::parse(id)?),
             ("indexed", "-") => Self::Indexed,
             ("restored", "-") => Self::Restored,
-            ("materialized", "-") => Self::Materialized,
+            ("materialized", "-") => Self::Materialized(BTreeSet::new()),
+            ("materialized", paths) => Self::Materialized(
+                paths
+                    .split(',')
+                    .map(|path| {
+                        let bytes = unhex(path)?;
+                        EntryPath::new(
+                            bytes
+                                .split(|byte| *byte == b'/')
+                                .map(<[u8]>::to_vec)
+                                .collect(),
+                        )
+                        .ok()
+                    })
+                    .collect::<Option<_>>()?,
+            ),
             ("moved", "-") => Self::Moved,
             ("rolled-back", "-") => Self::RolledBack,
             ("restore-aborting", "-") => Self::RestoreAborting,
@@ -295,6 +317,13 @@ impl Operation {
 
     pub(crate) fn phase(&self) -> &Phase {
         self.phases.last().unwrap_or(&Phase::Intent)
+    }
+
+    pub(super) fn denied_devices(&self) -> Option<&BTreeSet<EntryPath>> {
+        self.phases.iter().find_map(|phase| match phase {
+            Phase::Materialized(paths) => Some(paths),
+            _ => None,
+        })
     }
 
     pub(crate) fn snapshots(&self) -> (Option<&SnapshotId>, Option<&SnapshotId>) {
@@ -392,10 +421,10 @@ impl Operation {
             self::Intent::Restore { .. } => matches!(
                 (self.phase(), next),
                 (Intent, Restored)
-                    | (Restored, Materialized)
-                    | (Materialized, Moved)
+                    | (Restored, Materialized(_))
+                    | (Materialized(_), Moved)
                     | (Moved, Done)
-                    | (Intent | Restored | Materialized, RestoreAborting)
+                    | (Intent | Restored | Materialized(_), RestoreAborting)
                     | (RestoreAborting, Cancelled)
             ),
         }
@@ -453,15 +482,18 @@ impl Operation {
     }
 }
 
-fn path(encoded: &str) -> Option<PathBuf> {
+fn unhex(encoded: &str) -> Option<Vec<u8>> {
     let bytes = encoded.as_bytes().chunks_exact(2);
     if !bytes.remainder().is_empty() {
         return None;
     }
-    let bytes: Vec<u8> = bytes
+    bytes
         .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
-        .collect::<Option<_>>()?;
-    let path = PathBuf::from(OsString::from_vec(bytes));
+        .collect()
+}
+
+fn path(encoded: &str) -> Option<PathBuf> {
+    let path = PathBuf::from(OsString::from_vec(unhex(encoded)?));
     (path.is_absolute() && !path.as_os_str().as_encoded_bytes().contains(&0)).then_some(path)
 }
 

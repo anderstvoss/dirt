@@ -77,8 +77,17 @@ After the path, write one of these kind forms.
 - `l target=TARGET` for a symlink. Encode the entire target as a byte string,
   using the escape table. Preserve absolute, dangling and empty targets.
 
-Only these kinds are supported. After the kind, write the following optional
-metadata fields in order. Omit absent fields.
+- `p` for a FIFO.
+- `c MAJOR:MINOR` for a Linux character device.
+- `b MAJOR:MINOR` for a Linux block device.
+
+Device numbers are unsigned decimal. Write the major first (0–4095) and the
+minor second (0–1048575), separated by a literal colon. Use no sign or leading
+zeros. FIFOs and devices have no file payload. These kinds were added before
+the v1 freeze.
+
+After the kind, write the following optional metadata fields in order. Omit
+absent fields.
 
 1. `mode=MODE`
 2. `owner=UID:GID`, the POSIX-profile form, with both numeric IDs required
@@ -91,6 +100,10 @@ metadata fields in order. Omit absent fields.
 5. `hardlink=KEY`, a byte string scoped to this manifest. Only regular files
    may carry it. Members with the same key must agree on size, digest, and
    any mode, ownership, mtime or xattrs observed on more than one member.
+
+The Linux scanner rejects FIFOs and devices with a link count greater than
+one, including aliases outside the capture root. The manifest can express
+hardlink identity only for regular files.
 
 The following example has two entries and a space in the symlink name.
 
@@ -207,6 +220,12 @@ and unknown fields, row types or detail tokens.
 | `limit trusted-xattrs-may-be-hidden` | |
 | `limit unsaved-application-state` | |
 | `limit xattrs-unsupported PATH` | Manifest path order |
+| `limit socket-skipped PATH` | Manifest path order |
+
+A capture records each skipped Unix socket with `limit socket-skipped PATH`.
+The row was added before the provenance v1 freeze. A capture with no skipped
+sockets emits no such rows. Restore never recreates sockets.
+See [issue #72](https://github.com/anderstvoss/dirt/issues/72).
 
 Paths use the manifest's capture-relative encoding and escapes. Absolute
 paths, host and account names, and local staging paths have no fields in
@@ -253,7 +272,8 @@ the algorithm named in that field. Each observed birth-time path must exist
 in `entries`. Every observed user or group ID must appear in the respective
 ownership field of an entry. A recorded ownership ID may have no matching
 observation. Excluded paths and the descendants of excluded directories
-must be absent from `entries`.
+must be absent from `entries`. A skipped socket path and any descendants
+must also be absent.
 
 ## Digest inputs
 
@@ -281,7 +301,8 @@ After the domain prefix and LF, write the canonical v1 manifest with all
 entry metadata omitted. Remove `mode`, `owner`, `mtime`, the `xattrs` marker and all
 its `x=NAME=VALUE` tokens, and `hardlink`. Keep the `dirt-manifest 1` header,
 path order, entry kinds, regular file sizes and content digests, and raw
-symlink targets in their canonical encoding. Keep all directory entries,
+symlink targets in their canonical encoding. Keep the FIFO kind and each
+device kind with its major and minor. Keep all directory entries,
 including empty directories. The root remains implicit. Every line,
 including the last, ends in LF.
 
@@ -302,6 +323,9 @@ empty d
 file f 0 sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
 link l target=empty/missing
 ```
+
+The [special-file vectors](vectors/README.md) give both forms and their
+SHA-256 digests. The existing vectors retain their canonical bytes and digests.
 
 ## Open points
 

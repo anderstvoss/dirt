@@ -110,6 +110,9 @@ fn all_indexed_vectors_match() {
                 crate::manifest::ManifestError::InconsistentHardlinkGroup { .. } => {
                     "InconsistentHardlinkGroup".to_owned()
                 }
+                crate::manifest::ManifestError::InvalidDeviceNumber(_) => {
+                    "InvalidDeviceNumber".to_owned()
+                }
                 _ => panic!("{name}: unexpected manifest error {error:?}"),
             },
             other => format!("{other:?}"),
