@@ -895,6 +895,21 @@ fn git_and_restic_conformance_equivalence() {
 }
 
 #[test]
+fn restore_validates_the_destination_before_looking_up_the_repository() {
+    let lab = Lab::new();
+    let (local, _) = lab.open();
+    let capture = new_capture_id(&OsRandom).unwrap();
+    for result in [
+        local.restore(capture, destination(), Path::new("/"), &OsRandom),
+        local.restore_git(dataset(), capture, destination(), Path::new("/"), &OsRandom),
+    ] {
+        assert!(
+            matches!(result, Err(Error::Io(error)) if error.kind() == io::ErrorKind::InvalidInput)
+        );
+    }
+}
+
+#[test]
 fn git_restore_recovery_requires_the_journaled_repository() {
     let lab = Lab::new();
     let other = Lab::new();

@@ -382,6 +382,7 @@ impl Local<'_> {
         destination: &Path,
         random: &dyn RandomSource,
     ) -> Result<Report, Error> {
+        let destination = destination_path(destination)?;
         let repo = self.backend(backend)?;
         let repository = repo.repository_identity()?.value;
         let dataset = repo.read_metadata(capture)?.value.0.dataset();
@@ -408,6 +409,7 @@ impl Local<'_> {
         destination: &Path,
         random: &dyn RandomSource,
     ) -> Result<Report, Error> {
+        let destination = destination_path(destination)?;
         let binding = self.git_backend(backend)?.repository_binding();
         self.restore_from(
             dataset,
@@ -425,10 +427,9 @@ impl Local<'_> {
         capture: CaptureId,
         backend: RepositoryId,
         repository: RestoreRepository,
-        destination: &Path,
+        destination: PathBuf,
         random: &dyn RandomSource,
     ) -> Result<Report, Error> {
-        let destination = destination_path(destination)?;
         let id = OperationId(new_capture_id(random)?);
         let mut op = Operation::new(
             id,
