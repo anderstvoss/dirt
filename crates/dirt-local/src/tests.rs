@@ -450,6 +450,26 @@ impl AcquiredView for NoSpaceView {
     }
 }
 
+// A sibling test thread can fork while a lock is open. Its close-on-exec copy
+// may briefly survive the parent's drop. Only retry an explicit busy result.
+fn recover_after_inherited_lock(local: &Local<'_>, mode: RecoveryMode) -> RecoveryReport {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let report = local.recover(mode).unwrap();
+        if !matches!(
+            report.operations.as_slice(),
+            [RecoveryEntry {
+                action: RecoveryAction::Busy,
+                ..
+            }]
+        ) || std::time::Instant::now() >= deadline
+        {
+            return report;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 #[test]
 fn staging_exhaustion_leaves_a_retryable_intent() {
     let lab = Lab::new();
@@ -462,9 +482,12 @@ fn staging_exhaustion_leaves_a_retryable_intent() {
     );
     assert!(matches!(result, Err(Error::Scan(error)) if matches!(*error,
         ScanError::Failed { reason: FailedCapture::InsufficientStagingSpace { available: 0, .. }, .. })));
-    let report = local.recover(RESUME).unwrap();
+    let report = recover_after_inherited_lock(&local, RESUME);
     let entry = &report.operations[0];
-    assert!(matches!(entry.action, RecoveryAction::CaptureRetryable(_)));
+    assert!(
+        matches!(entry.action, RecoveryAction::CaptureRetryable(_)),
+        "{entry:?}"
+    );
     assert!(local.store.record_ids().unwrap().is_empty());
     lab.assert_work_empty();
     let retry = local
@@ -1061,7 +1084,7 @@ fn verify_git_publication_crash(point: &str, complete: bool, marked: bool) {
         &pid,
         point,
     );
-    let recovered = local.recover(RESUME).unwrap();
+    let recovered = recover_after_inherited_lock(&local, RESUME);
     assert_git_recovered_once(point, &recovered);
     assert!(
         local.recover(RESUME).unwrap().operations.is_empty(),
@@ -1189,7 +1212,7 @@ fn git_orphan_requires_authorization_and_reports_stale_ref_lock() {
     let record = lab.capture(&local);
     fs::write(lab.0.join("capture-id"), record.id().to_string()).unwrap();
     lab.crash("git-publish", "git-after-capture-ref");
-    let report = local.recover(ORPHANS).unwrap();
+    let report = recover_after_inherited_lock(&local, ORPHANS);
     let [
         RecoveryEntry {
             operation,
@@ -1211,7 +1234,7 @@ fn git_orphan_requires_authorization_and_reports_stale_ref_lock() {
         record.id()
     ));
     fs::write(&lock, b"synthetic stale lock").unwrap();
-    let report = local.recover(RESUME).unwrap();
+    let report = recover_after_inherited_lock(&local, RESUME);
     assert!(
         matches!(report.operations.as_slice(),[RecoveryEntry { action: RecoveryAction::Failed(Error::Git(error)), .. }] if matches!(**error, dirt_git::Error::StaleLock(_)))
     );
