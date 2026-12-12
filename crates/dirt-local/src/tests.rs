@@ -392,6 +392,10 @@ fn catalog_repair_and_compaction_survive_atomic_replace_boundaries() {
 #[test]
 fn permission_denied_state_is_typed() {
     if fs::metadata("/proc/self").unwrap().uid() == 0 {
+        require_or_skip(
+            "ordinary",
+            "state permission checks: run as an ordinary user",
+        );
         return;
     }
     let lab = Lab::new();
@@ -800,4 +804,13 @@ fn publication_intent_alone_has_no_backend_objects_and_can_resume() {
         PublicationStatus::Available
     );
     assert!(local.recover(RESUME).unwrap().operations.is_empty());
+}
+
+fn require_or_skip(requirement: &str, reason: &str) {
+    let required = std::env::var("DIRT_TEST_REQUIRE").unwrap_or_default();
+    assert!(
+        !required.split(',').any(|item| item == requirement),
+        "required {requirement}: {reason}"
+    );
+    eprintln!("skipped {reason}");
 }

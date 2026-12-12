@@ -269,7 +269,7 @@ fn reports_all_unreadable_fields_and_accepts_only_predeclared_exclusions() {
         assert!(Exclusions::exact([path]).is_err());
     }
     if fs::metadata(&denied).unwrap().uid() == 0 {
-        eprintln!("skipped permission checks: run as an ordinary user");
+        require_or_skip("ordinary", "permission checks: run as an ordinary user");
         return;
     }
     dirt_platform::set_xattr(&denied, b"user.first", b"fixture").unwrap();
@@ -1065,4 +1065,13 @@ fn pinned_symlink_reads_the_original_target_and_its_own_xattrs() {
     assert_eq!(node.target().unwrap(), b"target");
     assert!(node.xattrs(false).unwrap().attributes.is_empty());
     assert_eq!(root.child(b"link").unwrap().target().unwrap(), b"other");
+}
+
+fn require_or_skip(requirement: &str, reason: &str) {
+    let required = std::env::var("DIRT_TEST_REQUIRE").unwrap_or_default();
+    assert!(
+        !required.split(',').any(|item| item == requirement),
+        "required {requirement}: {reason}"
+    );
+    eprintln!("skipped {reason}");
 }

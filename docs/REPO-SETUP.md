@@ -20,6 +20,11 @@ visibility. Hosted runner, security dashboard and protection checks require
 public workflow observations. See [hardening checklist](HARDENING-CHECKLIST.md).
 
 
+## Linux opt-in testing
+
+See the [Linux test matrix](LINUX-OPT-IN.md) for requirements, the hosted
+exclusion and local reproduction of the ordinary and root lanes.
+
 ## GitHub protections
 
 Changes to `main` go through pull requests and squash merges. The branch
