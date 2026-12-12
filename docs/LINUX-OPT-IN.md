@@ -29,7 +29,7 @@ and runs two exact test names with a minimal environment.
 | `CommandMeasurement.test_binary_input_and_nonzero_status`, `CommandMeasurement.test_signal_status` (Python skips) | Linux and GNU Time. | Runner user using Ubuntu's GNU Time. |
 
 The test-only `DIRT_TEST_REQUIRE` variable accepts comma-separated
-requirements. The runner declares `linux,ordinary,ext4,userns,group,restic,xattr,gnu-time,git`
+requirements. The runner declares `linux,ordinary,ext4,userns,group,restic,xattr,gnu-time,git,ssh,https`
 for the ordinary lane and `root` for the two exact privileged cases.
 A declared missing requirement fails the test. The hosted driver checks
 harness counts and rejects unexpected skips. With the variable unset,
@@ -37,7 +37,10 @@ ordinary Cargo and Python test commands retain their normal skip behavior.
 
 The ordinary test set includes Git object and publication recovery cases.
 Git must be available at `/usr/bin/git`. The direct transfer fixtures use bare
-repositories in the ext4 scratch directory.
+repositories in the ext4 scratch directory. The opt-in Git transports also
+require OpenSSH server and client, OpenSSL, Python, and private user and UTS
+namespaces. Set DIRT_TEST_SSHD to an absolute executable path if using an
+archive-extracted server.
 
 ## Reproduce
 
@@ -50,7 +53,7 @@ Place the checksum-verified Restic 0.20.0 binary on PATH.
 ulimit -c 0
 export TMPDIR=/path/to/ext4-scratch
 export DIRT_TEST_RESTIC="$(command -v restic)"
-export DIRT_TEST_REQUIRE=linux,ordinary,ext4,userns,group,restic,xattr,gnu-time,git
+export DIRT_TEST_REQUIRE=linux,ordinary,ext4,userns,group,restic,xattr,gnu-time,git,ssh,https
 python3 scripts/linux-opt-in.py build "$TMPDIR/test-plan.json"
 python3 scripts/linux-opt-in.py unprivileged "$TMPDIR/test-plan.json"
 ```

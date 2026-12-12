@@ -90,6 +90,11 @@ def preflight():
         ("restic", lambda: checked([os.environ["DIRT_TEST_RESTIC"], "version"]).startswith("restic 0.20.0 ")),
         ("gnu-time", lambda: "GNU Time" in checked(["time", "--version"])),
         ("git", lambda: checked(["/usr/bin/git", "version"]).startswith("git version ")),
+        ("ssh", lambda: all(os.access(path, os.X_OK) for path in
+                            (os.environ.get("DIRT_TEST_SSHD", "/usr/sbin/sshd"),
+                             "/usr/bin/ssh", "/usr/bin/ssh-keygen"))),
+        ("https", lambda: all(os.access(path, os.X_OK) for path in
+                              ("/usr/bin/openssl", "/usr/bin/python3", "/usr/bin/unshare"))),
     )
     for requirement, probe in prerequisites:
         if requirement in required and not probe():

@@ -41,6 +41,9 @@ jobs:
           egress-policy: block
           allowed-endpoints: >
             api.github.com:443
+            archive.ubuntu.com:443
+            security.ubuntu.com:443
+            ports.ubuntu.com:443
             github.com:443
             codeload.github.com:443
             objects.githubusercontent.com:443
@@ -94,6 +97,32 @@ jobs:
           chmod 0755 "$setup/bin/restic"
           "$setup/bin/restic" version
 
+      - name: Set up real Git transport fixtures
+        run: |
+          setup="$RUNNER_TEMP/dirt-opt-in"
+          if ! test -x /usr/sbin/sshd || ! test -x /usr/bin/openssl; then
+            if test "$(dpkg --print-architecture)" = arm64; then
+              archive=https://ports.ubuntu.com/ubuntu-ports
+              security=$archive
+            else
+              archive=https://archive.ubuntu.com/ubuntu
+              security=https://security.ubuntu.com/ubuntu
+            fi
+            keyring=/usr/share/keyrings/ubuntu-archive-keyring.gpg
+            sources="$setup/git-fixture.list"
+            {
+              printf 'deb [signed-by=%s] %s noble main\n' "$keyring" "$archive"
+              printf 'deb [signed-by=%s] %s noble-updates main\n' "$keyring" "$archive"
+              printf 'deb [signed-by=%s] %s noble-security main\n' "$keyring" "$security"
+            } > "$sources"
+            apt_source=(-o "Dir::Etc::sourcelist=$sources" -o Dir::Etc::sourceparts=-)
+            sudo apt-get "${apt_source[@]}" update
+            sudo apt-get "${apt_source[@]}" install --yes --no-install-recommends openssh-server openssl
+          fi
+          sudo install -d -m 0755 /run/sshd
+          test -x /usr/sbin/sshd
+          test -x /usr/bin/openssl
+
       - name: Set up Linux namespaces and secondary group (sudo)
         run: |
           setup="$RUNNER_TEMP/dirt-opt-in"
@@ -123,7 +152,7 @@ jobs:
 
       - name: Run ordinary-user Rust and Python tests
         env:
-          DIRT_TEST_REQUIRE: linux,ordinary,ext4,userns,group,restic,xattr,gnu-time,git
+          DIRT_TEST_REQUIRE: linux,ordinary,ext4,userns,group,restic,xattr,gnu-time,git,ssh,https
         run: |
           ulimit -c 0
           setup="$RUNNER_TEMP/dirt-opt-in"

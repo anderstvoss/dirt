@@ -1,8 +1,13 @@
 # Git adapter
 
 `dirt-git` publishes, verifies and restores independent Linux captures in bare
-Git repositories. It uses `/usr/bin/git` 2.43 or later and checks the version
-when opening the repository. Newly initialized stores use SHA-1 Git object IDs
+Git repositories. It requires Git 2.43 or later and checks the version when
+opening a repository. `init` and `open` default to `/usr/bin/git`.
+Use `init_with_git` or `open_with_git` to select a different absolute
+executable. The adapter canonicalizes it, prepends its directory to a minimal
+PATH, and sets GIT_EXEC_PATH from that installation's `git --exec-path`. The
+installation supplies the helpers for HTTPS, direct targets and disposable
+verification repositories. Newly initialized stores use SHA-1 Git object IDs
 for forge compatibility. The record, bundles and payloads carry dirt's
 independent SHA-256 integrity checks.
 
@@ -45,13 +50,31 @@ on ext4.
 SSH and HTTPS transfer one explicit refspec and disable tags in every request.
 The sender verifies the remote complete object in a fresh disposable repository
 before pushing the marker. It then fetches and checks that marker. SSH callers
-can pass a trusted command that specifies an identity and known-hosts file.
-HTTPS callers can supply a trusted Git credential helper. Configure those
-through `Remote`; the adapter applies them to the transport subprocess only.
-Remote-side hooks, policy and maintenance remain under the server operator's
-control. Configure remote bare repositories to leave reflogs disabled for the
+can pass a trusted `Remote.ssh_command` with an explicit identity and
+known-hosts file. For OpenSSH, `-F /dev/null`, `IdentitiesOnly=yes`, and
+`IdentityAgent=none` make the selected credentials explicit. The cleared
+environment removes SSH_AUTH_SOCK, SSH_AGENT_PID, and askpass variables.
+
+HTTPS callers can supply a trusted `Remote.credential_helper`. An absolute
+helper with its own credential-file configuration can work with the neutral
+home and minimal PATH. Ambient environment tokens, default per-user Git
+config, and session-bus variables are absent. Keyring-backed helpers that
+require the caller's desktop session bus cannot rely on that session.
+Use Git's trusted CA configuration for the remote certificate. The TLS
+fixture keeps verification enabled and supplies a scratch CA through a
+selected Git wrapper. The adapter passes credentials only to transport
+processes. Remote-side hooks, policy and maintenance remain under the
+server operator's control. Configure remote bare repositories to leave reflogs disabled for the
 dirt namespace. The native push protocol leaves server ref-log policy to the
 receiver.
+
+The Linux opt-in tests use a high-port OpenSSH server with scratch keys
+and a Python standard-library TLS server running Git's smart HTTP backend.
+They cover authenticated push, readback and fetch. The HTTPS crash fixture
+kills the server receiver with a prepared ref transaction and checks the exact
+server PID and hostname in its surviving .keep file. `DIRT_TEST_REQUIRE`
+accepts `ssh` and `https`. To use an archive-extracted OpenSSH server, set
+DIRT_TEST_SSHD to its absolute binary path.
 
 ## Publication and recovery
 

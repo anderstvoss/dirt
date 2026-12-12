@@ -63,9 +63,17 @@ impl Remote {
     /// # Errors
     /// Rejects invalid locators and inaccessible direct targets.
     pub fn binding(&self) -> Result<OsString, Error> {
+        self.binding_with_git(Path::new(driver::DEFAULT_GIT))
+    }
+
+    /// Returns the binding using the selected Git executable for direct targets.
+    ///
+    /// # Errors
+    /// Rejects inaccessible direct targets, invalid locators and invalid Git executables.
+    pub fn binding_with_git(&self, program: &Path) -> Result<OsString, Error> {
         match self.location()? {
             Location::Direct(path) => {
-                let target = Repository::open(&path)?;
+                let target = Repository::open_with_git(&path, program)?;
                 let (device, inode) = target.identity();
                 Ok(format!("direct {device} {inode}").into())
             }
@@ -164,9 +172,12 @@ impl Repository {
     ) -> Result<Locators, Error> {
         let key = Key(dataset, capture);
         match remote.location()? {
-            Location::Direct(path) => {
-                self.copy_to(key, &Self::open(&path)?, scratch, &mut progress)
-            }
+            Location::Direct(path) => self.copy_to(
+                key,
+                &Self::open_using(&path, self.git.installation.clone())?,
+                scratch,
+                &mut progress,
+            ),
             Location::Network(url) => self.push_network(key, remote, url, scratch, &mut progress),
         }
     }
@@ -186,7 +197,8 @@ impl Repository {
         if self.verify_record(key, &local.record)? != record {
             return Err(Error::Corruption("local record pair"));
         }
-        let verification = Self::init(&stage.0.join("verify.git"))?;
+        let verification =
+            Self::init_using(&stage.0.join("verify.git"), self.git.installation.clone())?;
         let complete = key.name(Role::Complete);
         progress("git-before-network-capture")?;
         remote.push_ref(self, url, &complete, &local.complete)?;
@@ -227,12 +239,12 @@ impl Repository {
     ) -> Result<Locators, Error> {
         let key = Key(dataset, capture);
         match remote.location()? {
-            Location::Direct(path) => {
-                Self::open(&path)?.copy_to(key, self, scratch, &mut |_| Ok(()))
-            }
+            Location::Direct(path) => Self::open_using(&path, self.git.installation.clone())?
+                .copy_to(key, self, scratch, &mut |_| Ok(())),
             Location::Network(url) => {
                 let stage = Scratch::new(scratch)?;
-                let verification = Self::init(&stage.0.join("fetch.git"))?;
+                let verification =
+                    Self::init_using(&stage.0.join("fetch.git"), self.git.installation.clone())?;
                 for role in [Role::Complete, Role::Record] {
                     remote.fetch_ref(&verification, url, &key.name(role))?;
                 }

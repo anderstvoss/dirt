@@ -701,3 +701,5 @@ fn capture_profile_rejects_a_fifo_before_git_writes() {
     );
     assert!(all_objects(&repo).is_empty());
 }
+
+mod transports;

@@ -95,7 +95,11 @@ impl GitDestination<'_> {
                 } else {
                     "network"
                 };
-                let fingerprint = journal::checksum(remote.binding()?.as_encoded_bytes());
+                let fingerprint = journal::checksum(
+                    remote
+                        .binding_with_git(self.repository.git_program())?
+                        .as_encoded_bytes(),
+                );
                 Ok((id, format!("{kind}:{fingerprint}")))
             })
             .collect::<Result<_, Error>>()?;

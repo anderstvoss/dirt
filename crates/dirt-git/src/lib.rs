@@ -20,7 +20,7 @@ use dirt_core::{
 };
 use dirt_platform::{PlatformError, durable};
 
-use driver::Driver;
+use driver::{DEFAULT_GIT, Driver, Git};
 pub use refs::MissingPair;
 pub use remote::Remote;
 
@@ -66,6 +66,7 @@ pub enum Error {
     Layout(level2::Error),
     Catalog(CatalogError),
     UnsupportedVersion(String),
+    RelativeGitPath(PathBuf),
     UnsupportedRepository,
     UnsupportedTimestamp(i64),
     Protocol(&'static str),
@@ -132,9 +133,23 @@ impl Repository {
     /// # Errors
     /// Rejects existing paths and unsupported Git or repository configurations.
     pub fn init(path: &Path) -> Result<Self, Error> {
-        let git = Driver(driver::absolute(path)?);
-        git.version()?;
-        fs::create_dir(&git.0)?;
+        Self::init_with_git(path, Path::new(DEFAULT_GIT))
+    }
+
+    /// Creates a bare SHA-1 repository with an explicitly selected Git executable.
+    ///
+    /// # Errors
+    /// Rejects relative executables, unsupported Git versions and existing paths.
+    pub fn init_with_git(path: &Path, program: &Path) -> Result<Self, Error> {
+        Self::init_using(path, Git::open(program)?)
+    }
+
+    fn init_using(path: &Path, installation: Git) -> Result<Self, Error> {
+        let git = Driver {
+            repository: driver::absolute(path)?,
+            installation,
+        };
+        fs::create_dir(&git.repository)?;
         git.output(
             "init",
             &[
@@ -144,7 +159,7 @@ impl Repository {
                 "--initial-branch=main",
             ],
         )?;
-        Self::open(path)
+        Self::open_using(path, git.installation)
     }
 
     /// Opens a bare SHA-1 repository.
@@ -152,9 +167,23 @@ impl Repository {
     /// # Errors
     /// Rejects unsupported Git versions, repository formats and invalid dirt refs.
     pub fn open(path: &Path) -> Result<Self, Error> {
+        Self::open_with_git(path, Path::new(DEFAULT_GIT))
+    }
+
+    /// Opens a bare SHA-1 repository with an explicitly selected Git executable.
+    ///
+    /// # Errors
+    /// Rejects relative executables, unsupported Git versions or corrupt repositories.
+    pub fn open_with_git(path: &Path, program: &Path) -> Result<Self, Error> {
+        Self::open_using(path, Git::open(program)?)
+    }
+
+    fn open_using(path: &Path, installation: Git) -> Result<Self, Error> {
         use std::os::unix::fs::MetadataExt;
-        let git = Driver(path.canonicalize()?);
-        git.version()?;
+        let git = Driver {
+            repository: path.canonicalize()?,
+            installation,
+        };
         if git.output(
             "rev-parse",
             &["--is-bare-repository", "--show-object-format"],
@@ -171,7 +200,7 @@ impl Repository {
             Some(0) if ref_storage.stdout == b"files\n" => {}
             _ => return Err(Error::UnsupportedRepository),
         }
-        let metadata = fs::metadata(&git.0)?;
+        let metadata = fs::metadata(&git.repository)?;
         let result = Self {
             git,
             identity: (metadata.dev(), metadata.ino()),
@@ -183,7 +212,13 @@ impl Repository {
 
     #[must_use]
     pub fn path(&self) -> &Path {
-        &self.git.0
+        &self.git.repository
+    }
+
+    /// Canonical path to the caller-selected Git executable.
+    #[must_use]
+    pub fn git_program(&self) -> &Path {
+        self.git.installation.program()
     }
 
     /// Local device and inode for identifying this opened directory.

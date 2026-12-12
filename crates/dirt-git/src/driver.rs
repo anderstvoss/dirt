@@ -1,6 +1,9 @@
 use std::{
+    env,
+    ffi::OsString,
     fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
+    os::unix::ffi::OsStringExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -9,16 +12,64 @@ use crate::{Error, Oid};
 
 pub(crate) const MINIMUM: (u32, u32) = (2, 43);
 
-pub(crate) struct Driver(pub(crate) PathBuf);
+pub(crate) const DEFAULT_GIT: &str = "/usr/bin/git";
 
-impl Driver {
-    pub(crate) fn command(&self, date: Option<(&str, &str)>) -> Command {
-        let mut command = Command::new("/usr/bin/git");
+#[derive(Clone)]
+pub(crate) struct Git {
+    program: PathBuf,
+    path: OsString,
+    exec_path: PathBuf,
+}
+
+pub(crate) struct Driver {
+    pub(crate) repository: PathBuf,
+    pub(crate) installation: Git,
+}
+
+impl Git {
+    pub(crate) fn open(program: &Path) -> Result<Self, Error> {
+        if !program.is_absolute() {
+            return Err(Error::RelativeGitPath(program.into()));
+        }
+        let program = program.canonicalize()?;
+        let directory = program
+            .parent()
+            .ok_or(Error::Protocol("Git program directory"))?;
+        let path = env::join_paths([directory, Path::new("/usr/bin"), Path::new("/bin")])
+            .map_err(|_| Error::Protocol("Git program directory contains a PATH separator"))?;
+        let mut git = Self {
+            program,
+            path,
+            exec_path: PathBuf::new(),
+        };
+        let version = checked("version", git.command(None).arg("version").output()?)?;
+        verify_version(&version)?;
+        let exec_path = checked(
+            "--exec-path",
+            git.command(None).arg("--exec-path").output()?,
+        )?;
+        let exec_path = exec_path
+            .strip_suffix(b"\n")
+            .ok_or(Error::Protocol("Git exec path terminator"))?;
+        let exec_path = PathBuf::from(OsString::from_vec(exec_path.to_vec()));
+        if !exec_path.is_absolute() {
+            return Err(Error::Protocol("Git exec path must be absolute"));
+        }
+        git.exec_path = exec_path;
+        Ok(git)
+    }
+
+    pub(crate) fn program(&self) -> &Path {
+        &self.program
+    }
+
+    fn command(&self, date: Option<(&str, &str)>) -> Command {
+        let mut command = Command::new(&self.program);
         let (email, date) = date.unwrap_or(("dirt@dirt.invalid", "@0 +0000"));
         command
             .env_clear()
+            .env("PATH", &self.path)
             .envs([
-                ("PATH", "/usr/bin:/bin"),
                 ("HOME", "/dev/null"),
                 ("XDG_CONFIG_HOME", "/dev/null"),
                 ("LC_ALL", "C"),
@@ -36,6 +87,18 @@ impl Driver {
                 ("GIT_AUTHOR_DATE", date),
                 ("GIT_COMMITTER_DATE", date),
             ])
+            .stdin(Stdio::null());
+        if !self.exec_path.as_os_str().is_empty() {
+            command.env("GIT_EXEC_PATH", &self.exec_path);
+        }
+        command
+    }
+}
+
+impl Driver {
+    pub(crate) fn command(&self, date: Option<(&str, &str)>) -> Command {
+        let mut command = self.installation.command(date);
+        command
             .args([
                 "-c",
                 "core.hooksPath=/dev/null",
@@ -65,7 +128,7 @@ impl Driver {
                 "protocol.ext.allow=never",
                 "--git-dir",
             ])
-            .arg(&self.0)
+            .arg(&self.repository)
             .stdin(Stdio::null());
         command
     }
@@ -137,23 +200,21 @@ impl Driver {
         }
         Ok(())
     }
+}
 
-    pub(crate) fn version(&self) -> Result<(), Error> {
-        let raw = self.output("version", &[])?;
-        let text =
-            std::str::from_utf8(&raw).map_err(|_| Error::Protocol("Git version encoding"))?;
-        let mut parts = text
-            .trim_end()
-            .strip_prefix("git version ")
-            .ok_or(Error::Protocol("Git version"))?
-            .split('.');
-        let major = parts.next().and_then(|part| part.parse().ok());
-        let minor = parts.next().and_then(|part| part.parse().ok());
-        if matches!((major, minor), (Some(major), Some(minor)) if (major, minor) >= MINIMUM) {
-            Ok(())
-        } else {
-            Err(Error::UnsupportedVersion(text.trim_end().to_owned()))
-        }
+fn verify_version(raw: &[u8]) -> Result<(), Error> {
+    let text = std::str::from_utf8(raw).map_err(|_| Error::Protocol("Git version encoding"))?;
+    let mut parts = text
+        .trim_end()
+        .strip_prefix("git version ")
+        .ok_or(Error::Protocol("Git version"))?
+        .split('.');
+    let major = parts.next().and_then(|part| part.parse().ok());
+    let minor = parts.next().and_then(|part| part.parse().ok());
+    if matches!((major, minor), (Some(major), Some(minor)) if (major, minor) >= MINIMUM) {
+        Ok(())
+    } else {
+        Err(Error::UnsupportedVersion(text.trim_end().to_owned()))
     }
 }
 
