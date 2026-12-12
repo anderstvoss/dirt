@@ -76,8 +76,8 @@ macro_rules! uuid_id {
 
 uuid_id!(DatasetId, CaptureId, RepositoryId, InstanceId, WorkspaceId);
 
-fn with_version(mut bytes: [u8; 16], version: u8) -> [u8; 16] {
-    bytes[6] = (bytes[6] & 0x0f) | (version << 4);
+fn v4_bytes(mut bytes: [u8; 16]) -> [u8; 16] {
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     bytes
 }
@@ -86,7 +86,7 @@ impl DatasetId {
     /// Builds a UUID v4 from caller-supplied random bytes.
     #[must_use]
     pub fn from_random_bytes(random: [u8; 16]) -> Self {
-        Self(with_version(random, 4))
+        Self(v4_bytes(random))
     }
 }
 
@@ -94,41 +94,18 @@ impl RepositoryId {
     /// Builds a UUID v4 from caller-supplied random bytes.
     #[must_use]
     pub fn from_random_bytes(random: [u8; 16]) -> Self {
-        Self(with_version(random, 4))
+        Self(v4_bytes(random))
     }
 }
 
 impl CaptureId {
-    /// Builds a UUID v7 from a caller-supplied Unix timestamp and random bytes.
-    /// The timestamp is a hint. The catalog derives ancestry from parent IDs.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the timestamp cannot fit in 48 bits.
-    pub fn from_timestamp_and_random(
-        unix_ms: u64,
-        random: [u8; 10],
-    ) -> Result<Self, TimestampOutOfRange> {
-        if unix_ms >= 1 << 48 {
-            return Err(TimestampOutOfRange);
-        }
-        let mut bytes = [0; 16];
-        bytes[..6].copy_from_slice(&unix_ms.to_be_bytes()[2..]);
-        bytes[6..].copy_from_slice(&random);
-        Ok(Self(with_version(bytes, 7)))
+    /// Builds a random UUID v4 from caller-supplied bytes.
+    /// The catalog derives ancestry from parent IDs.
+    #[must_use]
+    pub fn from_random_bytes(random: [u8; 16]) -> Self {
+        Self(v4_bytes(random))
     }
 }
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct TimestampOutOfRange;
-
-impl fmt::Display for TimestampOutOfRange {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("UUIDv7 timestamp exceeds 48 bits")
-    }
-}
-
-impl std::error::Error for TimestampOutOfRange {}
 
 #[cfg(test)]
 mod tests {
@@ -141,14 +118,13 @@ mod tests {
         assert_eq!(DatasetId::from_random_bytes(random).to_string(), v4);
         assert_eq!(RepositoryId::from_random_bytes(random).to_string(), v4);
 
-        let random = [0x0c, 0xc3, 0x18, 0xc4, 0xdc, 0x0c, 0x0c, 0x07, 0x39, 0x8f];
-        let capture = CaptureId::from_timestamp_and_random(0x017f_22e2_79b0, random).unwrap();
-        assert_eq!(capture.to_string(), "017f22e2-79b0-7cc3-98c4-dc0c0c07398f");
-        assert!(CaptureId::from_timestamp_and_random((1 << 48) - 1, random).is_ok());
-        assert_eq!(
-            CaptureId::from_timestamp_and_random(1 << 48, random),
-            Err(TimestampOutOfRange)
-        );
+        assert_eq!(CaptureId::from_random_bytes(random).to_string(), v4);
+    }
+
+    #[test]
+    fn capture_id_parsing_preserves_existing_uuid_versions() {
+        let previous = "017f22e2-79b0-7cc3-98c4-dc0c0c07398f";
+        assert_eq!(previous.parse::<CaptureId>().unwrap().to_string(), previous);
     }
 
     #[test]

@@ -1,0 +1,2 @@
+dirt-manifest 1
+a%20%25%3D d

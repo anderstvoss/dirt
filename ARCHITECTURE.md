@@ -1,6 +1,6 @@
 # Dirt architecture
 
-Dirt (DIrectory Revision Tree) captures, preserves and restores opaque filesystem states independently of storage backend. The first buildout is local-only Rust on Linux/Windows x86-64 and ARM64 and macOS ARM64. Restic and Git native executables are the initial engines. This document records owner directions and provisional contracts, not implemented capabilities. See [decision register](docs/planning/OPEN_DECISIONS.md), [roadmap](docs/planning/ROADMAP.md) and [experiment registry](docs/experiments/EXPERIMENT_PLAN.md). Latest issue decisions supersede earlier recovered requirements.
+Dirt (DIrectory Revision Tree) captures, preserves and restores opaque filesystem states independently of storage backend. The first buildout is local-only Rust on Linux/Windows x86-64 and ARM64 and macOS ARM64. Restic and Git native executables are the initial engines. This document records owner directions and provisional contracts and identifies implemented capabilities. See [decision register](docs/planning/OPEN_DECISIONS.md), [roadmap](docs/planning/ROADMAP.md) and [experiment registry](docs/experiments/EXPERIMENT_PLAN.md). Latest issue decisions supersede earlier recovered requirements.
 
 ## Scope and non-goals
 
@@ -11,9 +11,9 @@ Expose composable capabilities, not fixed lifecycle types: dataset create/import
 ## Logical model
 
 - A dataset is a stable namespace for an immutable revision DAG; multiple roots and parent vectors are representable from inception. Ordinary capture records the checked-out base as parent; capturing an earlier base creates a branch. Missing parents remain unresolved IDs, never fabricated roots or rewritten ancestry.
-- A capture is an immutable historical event with an ID, ancestry, source context, filesystem state identity and provenance. The provisional identity model uses generated dataset/capture UUIDs, versioned independent content and state digests, and persistent instance/repository/workspace IDs (#14). Identical states may have distinct capture IDs. Native Git OIDs and Restic snapshot IDs are locators, not identity.
+- A capture is an immutable historical event with an ID, ancestry, source context, filesystem state identity and provenance. The provisional identity model uses [random UUIDv4 for capture IDs](https://github.com/anderstvoss/dirt/issues/51#decisions-owner-2026-12-10), generated dataset UUIDs, versioned independent content and state digests, and persistent instance/repository/workspace IDs (#14). Identical states may have distinct capture IDs. Native Git OIDs and Restic snapshot IDs are locators, not identity.
 - The filesystem state is the actual organization of entries, exact opaque binary file bytes and supported filesystem metadata, not a synthetic directory or archive. The manifest is a candidate canonical description; its serialization, hashing and metadata coverage are to be tested. Do not embed changing provenance in file bytes. Distinguish content digest, content-tree digest, full state digest and capture identity. Replication/encoding changes do not mutate state or historical records.
-- Complete capture is the minimum durable placement/replication unit: capture record, manifest and file data (including required supplemental attributes) recoverable together. Physical objects may be shared or separately encoded. File listing and selective read/extraction are separate access operations. History catalog records may survive without any copy of a complete capture. A catalog-only instance does not claim to store a complete capture.
+- A complete capture is the minimum durable placement and replication unit. It includes file data, the `filesystem` part with `entries` and optional `observations`, and capture metadata consisting of the record and optional `capture` part with `provenance`. Backends reconstruct each canonical UTF-8 section from a bundle or from individual section objects. Every capture publishes its own complete set of logical objects. Physical deduplication belongs to the backend. The separate record supports history catalog rebuild and tree-only sync. See the [canonical encoding specification](docs/spec/ENCODING.md).
 - A workspace is an optional materialized directory with a base capture. Multiple workspaces may diverge; backup-only instances need no workspace. Release/unmaterialize safely, with explicit dirty-state capture/discard and lease protection. The pending (+) node is a workspace's prospective capture, not a historical event. Full ephemeral/persistent checkouts first; future virtual mounts/lazy writable views deferred.
 
 ## Repositories and placement
@@ -22,15 +22,70 @@ A dirt instance manages external native repositories through adapters. Separate 
 
 Many datasets may share a repository; multiple repositories (including on the same drive) may serve a dataset. Desired placement is many-to-many per capture, independent of verified actual availability. Pending captures inherit predecessor's desired selection by default, configurable before capture; root defaults configurable. No implicit redirection to unauthorized targets. Require durable complete storage for success; define multi-destination partial-success semantics in #15. Dataset defaults are conveniences, not constraints. Local removal must not rewrite history.
 
-Backend compatibility planning encodes/decodes the abstract state losslessly within the supported profile; physical layout is an efficiency decision. Independent Git refs/root commits and Restic single/paired snapshots are candidates (#16), not requirements. Retaining F must not require ancestor A's unique data. Git object staging for remote pushes may be substantial. Support repository reconstruction of its captures and known ancestry without original local catalog. Shared native credentials are not per-dataset authorization; distinguish dedicated, shared managed namespace and foreign read-only/import access; avoid maintenance of unmanaged data. Local or remote storage endpoints do not require a dirt process at the physical storage host. Cross-backend conversion is experimental/follow-up, not required for 1.0.
+Backend compatibility planning encodes/decodes the abstract state losslessly within the supported profile; physical layout is an efficiency decision. The Git adapter uses independent refs and root commits (#16 and #65). Retaining F must not require ancestor A's unique data. Git object staging for remote pushes may be substantial. Support repository reconstruction of its captures and known ancestry without original local catalog. Shared native credentials are not per-dataset authorization; distinguish dedicated, shared managed namespace and foreign read-only/import access; avoid maintenance of unmanaged data. Local or remote storage endpoints do not require a dirt process at the physical storage host. Cross-backend conversion is experimental/follow-up, not required for 1.0.
+
+The Linux Restic adapter implements the level-2 paired layout approved in
+#51. Complete snapshots use digest-sharded opaque blobs under `/data` and
+store the record, its sidecar, the `filesystem` bundle, the optional
+`capture` bundle, and the recovery README under `/meta`. A verified record
+snapshot marks publication. The local metadata store writes the same logical
+parts and record under each capture ID. Both use independent
+native host tokens and mirror the record's capture time. Reads cross-check
+the native representation against the logical objects, and a caller-owned
+local index detects deleted publications. Restore materializes a verified
+manifest into an explicit destination using the platform crate. Decision 19
+accepts Restic's runtime window and staging ctime, inode and device ID as
+residual metadata. See the [adapter documentation](crates/dirt-restic/README.md).
+
+The Linux Git adapter stores the same level-2 payload and metadata files in
+a parentless commit with neutral tree modes. The capture ID and dataset live in
+two exact refs. A separate record-only commit marks verified publication and
+enables catalog rebuild without file contents. Its record and the complete
+commit's metadata cross-check the native headers and tree. Local and mounted
+stores use direct isolated Git plumbing. SSH and HTTPS pushes are fetched into
+a fresh bare repository for verification. An interrupted network receive may
+retain a Git pack lock file with the server's hostname and PID, an accepted
+receiver-side residual. See the [Git adapter documentation](crates/dirt-git/README.md).
 
 ## Source acquisition and filesystem contract
 
 Use a backend-neutral acquisition layer with interchangeable validated live reads, linked/staged views, native filesystem snapshots and cooperative application preparation. Distinguish source consistency from binary fidelity: live-read checks cannot prove atomicity, a filesystem snapshot is not automatically application-consistent, and unsaved process memory is outside scope. Capture exact bytes, reject detected inconsistent or unreadable required files, do not publish incomplete native snapshots. All selected backends consume the same acquired state or verified equivalent staged data. Acquire metadata from original source view, not staging filesystem. Stream and hash where practical; no mandatory full copy or unbounded RAM. Provide stable path access for path-oriented engines as needed. Backend staging and source preparation are separate concerns.
 
+The [capture scanner](crates/dirt-capture/README.md) implements a candidate
+provider contract and a Linux live read. It checks pinned entry metadata,
+directory membership, mount IDs and local change events. A retry uses a
+fresh view and private spool under the original capture ID and time. The
+scanner hashes and spools from one read. Restic verifies that spool against
+the manifest and publishes from it. Git consumes the same spool. The scanner records the successful
+attempt's times, number of attempts, declared exclusions and limits in
+`provenance`. The in-memory report also holds failed attempts and diagnostics.
+
+A capture record stores the UTC acquisition start registered at intent. A
+retry keeps that time. Provenance records the actual accepted attempt interval.
+
 Staging/acquisition preferences are local workspace init/attach configuration, resolved against filesystem/backend/workload and overridable. Actual strategy may be recorded as provenance but must not automatically apply on another host. Trusted opt-in local hooks can prepare/quiesce and resume apps; never execute replicated hook configuration. Future intelligent defaults/work-character profiles #17.
 
 1.0 materialization requires matching supported source workspace filesystem/capability profiles; reject incompatible targets explicitly. Early test profiles: ext4, Btrfs, ZFS, NTFS, APFS case-sensitive and case-insensitive, exFAT. SMB/NFS are protocol profiles, investigate where practical. Repository storage filesystem is independent, subject to backend requirements. Replication preserves original state; later cross-filesystem materialization translates only the selected state; recapture records actual observed metadata, never inferred ancestor permissions. Capture rich metadata/provenance initially and evaluate costs/privacy (#13). Restore safely into staging where needed, verify against independent hashes and required metadata before exposure. Journal intent, verification, publication and workspace association; recover safely on failure (#15).
+
+## Local operations and recovery
+
+The Linux [local coordinator](crates/dirt-local/README.md) owns a caller-supplied
+state directory. It journals capture intent before acquisition and carries the
+same capture ID and time through a caller-authorized retry. It commits a verified
+metadata record, parts and independent file data as one local store directory.
+Store records alone rebuild the history catalog.
+
+Restic publication is a separate operation per configured destination. A
+complete snapshot, its verified record marker and the destination's local index
+precede the journal's completion entry. Recovery binds native artifacts to
+existing snapshot tags and the independent host tokens reserved at intent.
+A caller can resume publication or request an orphan report. Forgetting requires
+explicit authorization for an exact owned unpublished snapshot. Restores use
+verified sibling staging and atomically install into an absent or empty
+destination. Git adds a versioned journal intent with the complete commit OID,
+capture ref, verification, marker ref and per-remote replication steps before
+its index and completion. The Restic journal format remains readable.
+Process-abort validation covers Linux on ext4.
 
 ## Future synchronization and availability
 

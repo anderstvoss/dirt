@@ -1,0 +1,21 @@
+[package]
+name = "dirt-local"
+version = "0.0.0"
+edition.workspace = true
+license = "AGPL-3.0-only"
+publish = false
+description = "Durable local capture, publication and restore operations for dirt"
+
+[dependencies]
+dirt-core = { path = "../dirt-core", version = "=0.0.0" }
+dirt-capture = { path = "../dirt-capture", version = "=0.0.0" }
+dirt-platform = { path = "../dirt-platform", version = "=0.0.0" }
+dirt-git = { path = "../dirt-git", version = "=0.0.0" }
+dirt-restic = { path = "../dirt-restic", version = "=0.0.0" }
+dirt-store = { path = "../dirt-store", version = "=0.0.0" }
+
+[dev-dependencies]
+dirt-git = { path = "../dirt-git", version = "=0.0.0", features = ["test-support"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,2 @@
+dirt-manifest 1
+a l target=%2Fexample

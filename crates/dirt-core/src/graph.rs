@@ -6,33 +6,65 @@ use std::{
 };
 
 use crate::{
-    digest::FullStateDigest,
+    digest::{FullStateDigest, PartDigest},
     identity::{CaptureId, DatasetId, WorkspaceId},
+    manifest::Timestamp,
 };
 
+/// Immutable history for one capture. It refers to state and metadata parts by digest. Capture data, placement and labels live separately.
+///
+/// Parent order is significant. The first parent is the capture's base, the
+/// capture this one was taken from. Additional parents are extra sources, such
+/// as for a future merge (issue #7). Parents must belong to the same dataset.
+/// A workspace's current base is separate mutable workspace state.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CaptureRecord {
     id: CaptureId,
     dataset: DatasetId,
+    captured: Timestamp,
     parents: Vec<CaptureId>,
     state: FullStateDigest,
+    filesystem: PartDigest,
+    capture: Option<PartDigest>,
 }
 
 impl CaptureRecord {
-    /// The parent vector participates in equality in the order supplied.
-    #[must_use]
-    pub fn new(
+    /// Constructs a record after validating that its parent IDs are distinct.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError::RepeatedParent`] if a parent ID occurs twice.
+    pub fn try_new(
         id: CaptureId,
         dataset: DatasetId,
+        captured: Timestamp,
         parents: Vec<CaptureId>,
         state: FullStateDigest,
-    ) -> Self {
-        Self {
+        filesystem: PartDigest,
+    ) -> Result<Self, CatalogError> {
+        Self::check_parents(id, &parents)?;
+        Ok(Self {
             id,
             dataset,
+            captured,
             parents,
             state,
+            filesystem,
+            capture: None,
+        })
+    }
+
+    pub(crate) fn check_parents(id: CaptureId, parents: &[CaptureId]) -> Result<(), CatalogError> {
+        let mut seen = BTreeSet::new();
+        for &parent in parents {
+            if !seen.insert(parent) {
+                return Err(CatalogError::RepeatedParent {
+                    capture: id,
+                    parent,
+                });
+            }
         }
+        Ok(())
     }
 
     #[must_use]
@@ -45,6 +77,12 @@ impl CaptureRecord {
         self.dataset
     }
 
+    /// The Unix time at which source acquisition started.
+    #[must_use]
+    pub fn captured(&self) -> Timestamp {
+        self.captured
+    }
+
     #[must_use]
     pub fn parents(&self) -> &[CaptureId] {
         &self.parents
@@ -53,6 +91,23 @@ impl CaptureRecord {
     #[must_use]
     pub fn state(&self) -> &FullStateDigest {
         &self.state
+    }
+
+    #[must_use]
+    pub fn filesystem(&self) -> &PartDigest {
+        &self.filesystem
+    }
+
+    /// Attaches the digest of a separate capture metadata part.
+    #[must_use]
+    pub fn with_capture(mut self, digest: PartDigest) -> Self {
+        self.capture = Some(digest);
+        self
+    }
+
+    #[must_use]
+    pub fn capture(&self) -> Option<&PartDigest> {
+        self.capture.as_ref()
     }
 }
 
@@ -70,6 +125,10 @@ pub enum CatalogError {
         actual: DatasetId,
     },
     ConflictingRecord(CaptureId),
+    RepeatedParent {
+        capture: CaptureId,
+        parent: CaptureId,
+    },
     Cycle(CaptureId),
 }
 
@@ -81,6 +140,9 @@ impl fmt::Display for CatalogError {
             }
             Self::ConflictingRecord(id) => {
                 write!(formatter, "conflicting records for capture {id}")
+            }
+            Self::RepeatedParent { capture, parent } => {
+                write!(formatter, "capture {capture} repeats parent {parent}")
             }
             Self::Cycle(id) => write!(formatter, "capture {id} would close a cycle"),
         }
@@ -127,7 +189,8 @@ impl Catalog {
     ///
     /// # Errors
     ///
-    /// Rejects a different dataset, conflicting record, or cycle without changing the catalog.
+    /// Rejects a different dataset, repeated parent, conflicting record, or cycle
+    /// without changing the catalog.
     pub fn insert(&mut self, record: CaptureRecord) -> Result<(), CatalogError> {
         let id = record.id;
         if record.dataset != self.dataset {
@@ -136,6 +199,7 @@ impl Catalog {
                 actual: record.dataset,
             });
         }
+        CaptureRecord::check_parents(id, &record.parents)?;
         if let Some(existing) = self.record(id) {
             return if *existing == record {
                 Ok(())
@@ -169,7 +233,7 @@ impl Catalog {
             .map(CaptureRecord::id)
     }
 
-    /// Preserves the parent vector, including unresolved IDs and repeated entries.
+    /// Preserves the ordered parent vector, including unresolved IDs.
     #[must_use]
     pub fn parents(&self, id: CaptureId) -> Option<&[CaptureId]> {
         self.record(id).map(CaptureRecord::parents)

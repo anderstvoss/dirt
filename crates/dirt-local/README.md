@@ -1,0 +1,100 @@
+# Local operations
+
+`dirt-local` coordinates Linux capture, Restic and Git publication, and Restic restore. A
+caller supplies a dedicated private state directory under an existing parent
+and maps local `RepositoryId` values to configured backend handles. Use the same
+state directory and destination IDs across cooperating processes. The
+coordinator stores destination index files and their native repository bindings
+in this state directory. Repository credentials and acquisition options belong
+to the caller.
+
+## Operation phases
+
+| Operation | Journal phases in order | Commit |
+| --- | --- | --- |
+| Capture | Intent with `CaptureStart` → acquired and spooled → validated → store published → done | Install the capture directory with its verified record, metadata parts and file data. |
+| Restic publish | Intent with two independent Restic host tokens → complete snapshot with ID → verified → record snapshot with ID → indexed → done | A verified record snapshot commits the native pair. Local availability requires the destination index and journal completion. |
+| Git publish | Intent with repository and remote bindings → complete OID → capture ref → verified → record ref → verified transfer per remote → indexed → done | A verified record ref marks native publication. The local index and done phase certify completion across configured remotes. |
+| Restore | Intent with explicit destination → native data restored into staging → materialized and verified → moved → done | Atomically rename the staged tree into place and sync both affected directories. |
+
+One shared UTF-8 journal lets compaction replace the complete log atomically.
+Every line repeats the immutable operation identifiers and carries a SHA-256
+checksum and a per-operation sequence. Local paths use hex-encoded native bytes.
+Only the final LF-free fragment can be discarded. A complete line with a bad
+checksum, format, sequence or transition stops replay with a typed error.
+Append uses `fdatasync` and directory `fsync`. Catalog and journal replacement
+write a private temporary file, `fsync` it, rename it and `fsync` its parent.
+
+The scanner stages one accepted view. The coordinator syncs the per-capture
+payload before the store's no-replace directory install. A process that dies
+before install leaves a retryable intent and private work to remove. After
+install, recovery verifies the store's record, parts and all payloads before
+completing the operation. `retry_capture` reuses the original ID and time.
+Supply the same acquisition policy and parents. The successful attempt's own
+time remains in provenance. The catalog is derived from verified store records,
+including records that have no locally available file data. `read_capture`
+requires and verifies the file data. `compact` removes terminal operations
+and retains unresolved and retryable intents.
+
+Restic uses its existing level-2 tag sets, snapshot host tokens and immutable
+capture objects. The journal reserves tokens before invoking either native
+backup. Recovery binds snapshots to the native repository identity, exact dirt
+tags and the journaled host tokens. It can rediscover an ID even when the
+coordinator died before writing it. `ResumePublication` re-verifies the complete
+snapshot, recovers or writes the record marker and updates the index.
+`ReportOrphans` reports a complete snapshot with no publication marker.
+It still repairs an indexed or recorded publication. When Restic reports an
+incomplete backup, recovery can report its orphan without promoting it.
+`forget_unpublished`
+requires the operation and exact snapshot ID, and durably records that
+authorization before invoking Restic. There is no prune. Each destination can
+be available, partial or failed independently. A missing backend registration
+or a backend verification failure is a typed recovery result.
+
+Git entries carry journal version 2. Existing v1 operations retain their
+original grammar and replay. The Git driver recovers immutable refs under
+`refs/dirt/` using the journal's exact capture ID. The coordinator can return
+the complete OID for authorized orphan deletion. Network and direct replication
+use the same per-remote completion phase. See [the Git adapter](../dirt-git/README.md).
+
+Restores use a private sibling directory, marked with a local user xattr.
+Only that staging entry carries the ownership marker. Linux no-replace rename
+protects an absent destination. For a destination accepted as empty, the kernel
+refuses to replace a nonempty directory or a non-directory entry. Once the
+verified staged tree is renamed, its absence from owned staging lets recovery
+record the move before reading the destination. Rollback durably enters its
+cleanup phase before deleting verified staging. Intent reserves a previously
+absent sibling name. If a process dies between creating that directory and
+setting the marker, recovery can remove the empty reservation. It requires
+the marker before removing staging contents. A restore filesystem must
+support user xattrs, directory sync and the required rename operation.
+
+## Locking and limits
+
+The installation lock serializes journal and catalog mutation. Capture locks
+are per dataset. Publish locks are per capture and destination. Restore locks
+are per explicit filesystem destination, so different destinations can proceed
+concurrently. All are kernel advisory `flock` locks. Keep the lock files in
+place. The kernel releases the lock when the last associated descriptor closes.
+Native subprocesses inherit the operation lock, so recovery skips an operation
+while its surviving subprocess still holds it. A consumer should inspect
+`RecoveryReport` even when `open` succeeds.
+
+The Linux implementation assumes trusted callers, a private installation
+directory and filesystem support for the durability operations. Live scanning
+detects mutations without establishing an atomic view. Native repository
+persistence follows the configured backend's write semantics. Tests use actual
+process death on ext4. Physical power-loss testing, other OS support, workspace
+leases and cross-repository transactions are separate work.
+
+## Validation
+
+The ordinary Rust tests run the capture, journal, catalog, compaction, lock,
+storage exhaustion and permission cases. Native publication and restore crash
+matrices require a Restic 0.20.0 binary, ext4 scratch outside the checkout and
+working private Linux namespaces.
+
+```sh
+cargo test --locked -p dirt-local
+DIRT_TEST_RESTIC="$(command -v restic)" cargo test --locked -p dirt-local -- --ignored
+```

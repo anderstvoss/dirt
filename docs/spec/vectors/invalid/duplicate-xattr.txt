@@ -1,0 +1,2 @@
+dirt-manifest 1
+a d xattrs x=a=b x=a=c

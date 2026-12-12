@@ -1,0 +1,2 @@
+dirt-manifest 1
+a d mtime=0.000000000 mode=0
