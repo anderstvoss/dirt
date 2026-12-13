@@ -1,7 +1,7 @@
 # Local operations
 
-`dirt-local` coordinates Linux capture, Restic and Git publication, and Restic restore. A
-caller supplies a dedicated private state directory under an existing parent
+`dirt-local` coordinates Linux capture, publication and restore through
+Restic and Git. A caller supplies a dedicated private state directory under an existing parent
 and maps local `RepositoryId` values to configured backend handles. Use the same
 state directory and destination IDs across cooperating processes. The
 coordinator stores destination index files and their native repository bindings
@@ -51,7 +51,7 @@ authorization before invoking Restic. There is no prune. Each destination can
 be available, partial or failed independently. A missing backend registration
 or a backend verification failure is a typed recovery result.
 
-Git entries carry journal version 2. Existing v1 operations retain their
+Git publication and restore entries carry journal version 2. Existing v1 operations retain their
 original grammar and replay. The Git driver recovers immutable refs under
 `refs/dirt/` using the journal's exact capture ID. The coordinator can return
 the complete OID for authorized orphan deletion. Network and direct replication
@@ -59,8 +59,11 @@ use the same per-remote completion phase. See [the Git adapter](../dirt-git/READ
 
 Restores use a private sibling directory, marked with a local user xattr.
 Only that staging entry carries the ownership marker. Linux no-replace rename
-protects an absent destination. For a destination accepted as empty, the kernel
-refuses to replace a nonempty directory or a non-directory entry. Once the
+protects an absent destination. `Local::restore_git` accepts an explicit
+dataset, capture, repository ID and absent path. The dataset scopes Git refs.
+`Local::restore` derives the dataset from Restic metadata and also accepts an
+empty directory. For the empty-directory case, the kernel refuses to replace
+a nonempty directory or a non-directory entry. Once the
 verified staged tree is renamed, its absence from owned staging lets recovery
 record the move before reading the destination. Rollback durably enters its
 cleanup phase before deleting verified staging. Intent reserves a previously
@@ -68,6 +71,13 @@ absent sibling name. If a process dies between creating that directory and
 setting the marker, recovery can remove the empty reservation. It requires
 the marker before removing staging contents. A restore filesystem must
 support user xattrs, directory sync and the required rename operation.
+Both coordinator paths accept exact verification or typed device creation
+denials. If a Git pair is missing, recovery cancels the journaled staging
+attempt. Restic checks for the pair while resolving the dataset, before it
+creates an intent. Repository catalogs can be rebuilt from record markers
+when the complete object is missing. Git exposes missing refs through native
+inventory. Restic detects a missing role for a known publication through its
+destination index and snapshot inventory.
 
 ## Locking and limits
 
@@ -76,8 +86,8 @@ are per dataset. Publish locks are per capture and destination. Restore locks
 are per explicit filesystem destination, so different destinations can proceed
 concurrently. All are kernel advisory `flock` locks. Keep the lock files in
 place. The kernel releases the lock when the last associated descriptor closes.
-Native subprocesses inherit the operation lock, so recovery skips an operation
-while its surviving subprocess still holds it. In a multithreaded caller,
+Scoped Restic subprocesses inherit the operation lock, so recovery skips an
+operation while its surviving subprocess still holds it. In a multithreaded caller,
 another thread can fork while a lock descriptor is open. The forked child can
 keep the lock alive after the parent closes its descriptor, until the child
 execs and closes its close-on-exec copy or exits. `Busy` can therefore be
@@ -95,9 +105,14 @@ leases and cross-repository transactions are separate work.
 
 The ordinary Rust tests run the capture, journal, catalog, compaction, lock,
 storage exhaustion and permission cases. The inherited-lock fixture uses
-Python 3 to synchronize the fork and exec with recovery. Native publication
-and restore crash matrices require a Restic 0.20.0 binary, ext4 scratch outside
-the checkout and working private Linux namespaces.
+Python 3 to synchronize the fork and exec with recovery. The shared conformance
+suite exercises the ordinary Git lane and the opt-in Restic lane. It covers
+per-destination status, record-only catalog recovery, missing pairs, protected
+orphan cleanup, independent datasets and exact Linux restore of the supported
+metadata. A mixed-backend case publishes one capture to both and checks both
+restores against the same manifest. The sparse fixture checks file bytes.
+Sparse extent fidelity is tracked in #81. Restic cases require a Restic
+0.20.0 binary, ext4 scratch outside the checkout and private Linux namespaces.
 
 ```sh
 cargo test --locked -p dirt-local
@@ -105,6 +120,6 @@ DIRT_TEST_RESTIC="$(command -v restic)" cargo test --locked -p dirt-local -- --i
 ```
 
 Capture and publication carry FIFO and device entries in the filesystem
-part. A journaled Restic restore records the paths of devices denied by
+part. A journaled restore records the paths of devices denied by
 `mknodat` before installing the tree. Recovery verifies the installed tree
 and surfaces the same partial result.

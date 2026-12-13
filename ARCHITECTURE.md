@@ -90,12 +90,19 @@ complete snapshot, its verified record marker and the destination's local index
 precede the journal's completion entry. Recovery binds native artifacts to
 existing snapshot tags and the independent host tokens reserved at intent.
 A caller can resume publication or request an orphan report. Forgetting requires
-explicit authorization for an exact owned unpublished snapshot. Restores use
-verified sibling staging and atomically install into an absent or empty
-destination. Git adds a versioned journal intent with the complete commit OID,
-capture ref, verification, marker ref and per-remote replication steps before
-its index and completion. The Restic journal format remains readable.
-Process-abort validation covers Linux on ext4.
+explicit authorization for an exact owned unpublished snapshot. Git journals
+the complete commit OID, capture ref, verification, marker ref and per-remote
+replication before its index and completion. Git orphan cleanup requires its
+journaled operation and exact complete OID.
+
+Both adapters use coordinator-managed sibling staging, verification, an
+atomic installation and journaled recovery. Git restore requires an absent
+destination. Restic also accepts an empty directory. Recovery records the
+move before verifying the installed tree and reports any device creation
+denials recorded during staging. Restic restore retains the v1 journal
+grammar. Git restore uses v2 and binds the selected repository. Linux ext4
+conformance tests exercise both adapters through the coordinator, including
+process aborts before and after installation.
 
 ## Future synchronization and availability
 

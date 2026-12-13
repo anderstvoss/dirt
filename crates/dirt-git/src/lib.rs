@@ -12,14 +12,19 @@ mod remote;
 pub mod test_support;
 
 use std::{
+    collections::BTreeSet,
     fmt, fs, io,
     path::{Path, PathBuf},
 };
 
-use dirt_capture::{PayloadSpool, level2, verify_tree::Report};
+use dirt_capture::{
+    PayloadSpool, level2,
+    verify_tree::{self, PlatformXattrs, Report},
+};
 use dirt_core::{
     graph::{CaptureRecord, Catalog, CatalogError},
     identity::{CaptureId, DatasetId},
+    manifest::EntryPath,
     part::Part,
 };
 use dirt_platform::{PlatformError, durable};
@@ -378,27 +383,78 @@ impl Repository {
             return Err(Error::DestinationOccupied);
         }
         let stage = Scratch::new(parent)?;
+        let report = self.stage_restore(dataset, capture, &stage.0, || Ok(()))?;
+        durable::rename_new(&stage.0.join("data"), &destination)?;
+        durable::sync_dir(parent)?;
+        Ok(report)
+    }
+
+    /// Retrieves a verified pair into an empty private stage, then materializes
+    /// the tree at `stage/data`. The caller owns staging and installation.
+    ///
+    /// # Errors
+    /// Returns an error for missing or corrupt objects, a failed checkpoint,
+    /// or a materialization difference that disallows installation.
+    pub fn stage_restore(
+        &self,
+        dataset: DatasetId,
+        capture: CaptureId,
+        stage: &Path,
+        retrieved: impl FnOnce() -> io::Result<()>,
+    ) -> Result<Report, Error> {
+        let (record, checked) = self.retrieve_restore(dataset, capture, &stage.join("native"))?;
+        retrieved()?;
+        let report = level2::materialize_verified(
+            &stage.join("native/meta"),
+            &stage.join("native/data"),
+            &record,
+            &checked,
+            &stage.join("data"),
+            true,
+        )?;
+        Self::installable(report)
+    }
+
+    /// Verifies a previously installed tree using the repository pair and the
+    /// device creation denials recorded during materialization. The caller
+    /// provides a private scratch location that does not yet exist.
+    ///
+    /// # Errors
+    /// Returns an error for missing or corrupt objects or disallowed differences.
+    pub fn verify_restore_with_denied_devices(
+        &self,
+        dataset: DatasetId,
+        capture: CaptureId,
+        destination: &Path,
+        scratch: &Path,
+        denied: &BTreeSet<EntryPath>,
+    ) -> Result<Report, Error> {
+        let (_, checked) = self.retrieve_restore(dataset, capture, scratch)?;
+        let manifest = &checked.metadata.manifest;
+        let mut report = verify_tree::verify(destination, manifest, &PlatformXattrs)?;
+        report.report_denied_devices(manifest, denied);
+        Self::installable(report)
+    }
+
+    fn retrieve_restore(
+        &self,
+        dataset: DatasetId,
+        capture: CaptureId,
+        root: &Path,
+    ) -> Result<(CaptureRecord, level2::CheckedParts), Error> {
         let key = refs::Key(dataset, capture);
         let pair = self.pair(key)?.required()?;
-        let root = stage.0.join("native");
-        let (record, checked) = self.verify_complete(key, &pair.complete, &root, None)?;
+        let (record, checked) = self.verify_complete(key, &pair.complete, root, None)?;
         if self.verify_record(key, &pair.record)? != record {
             return Err(Error::Corruption("record pair"));
         }
-        let output = stage.0.join("output");
-        let report = level2::materialize_verified(
-            &root.join("meta"),
-            &root.join("data"),
-            &record,
-            &checked,
-            &output,
-            true,
-        )?;
+        Ok((record, checked))
+    }
+
+    fn installable(report: Report) -> Result<Report, Error> {
         if !report.can_install() {
             return Err(Error::RestoreDifference(Box::new(report)));
         }
-        durable::rename_new(&output, &destination)?;
-        durable::sync_dir(parent)?;
         Ok(report)
     }
 }

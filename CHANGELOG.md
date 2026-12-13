@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- Add journaled Git restore through the Linux coordinator and a shared Git/Restic conformance suite for publication, restore and interruption recovery.
 - Capture and restore Linux FIFOs and device nodes through manifest metadata. Report device creation denials by path as a partial restore. Record skipped Unix sockets in capture provenance ([#72](https://github.com/anderstvoss/dirt/issues/72)).
 - Allow a caller-selected Git executable and discover its native helpers. Exercise authenticated SSH and HTTPS and interrupted HTTPS receive with live loopback fixtures.
 - Publish, list, verify and restore independent level-2 captures in bare Git repositories on Linux. Journal complete and record refs, verify direct and network replication, and recover interrupted publication by capture and destination.

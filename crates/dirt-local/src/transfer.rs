@@ -5,14 +5,14 @@ use std::{
 };
 
 use dirt_capture::PayloadSpool;
-use dirt_core::identity::{CaptureId, RepositoryId};
+use dirt_core::identity::{CaptureId, DatasetId, RepositoryId};
 use dirt_platform::{RandomSource, durable, new_capture_id};
 use dirt_restic::{Repository, SnapshotId};
 
 use super::{
     Error, Local, OperationId, PublicationStatus, RecoveryAction, RecoveryMode, checkpoint,
     ensure_private_dir,
-    journal::{Intent, Journal, Operation, Phase},
+    journal::{Intent, Journal, Operation, Phase, RestoreRepository},
 };
 use dirt_restic::{Locators, PublicationEvent, PublicationTokens, tree::Report};
 
@@ -386,6 +386,50 @@ impl Local<'_> {
         let repo = self.backend(backend)?;
         let repository = repo.repository_identity()?.value;
         let dataset = repo.read_metadata(capture)?.value.0.dataset();
+        self.restore_from(
+            dataset,
+            capture,
+            backend,
+            RestoreRepository::Restic(repository),
+            destination,
+            random,
+        )
+    }
+
+    /// Restores a verified Git capture to an explicit, absent destination.
+    /// Device creation denials are returned in the verification report.
+    ///
+    /// # Errors
+    /// Returns a destination, verification, backend or journal error.
+    pub fn restore_git(
+        &self,
+        dataset: DatasetId,
+        capture: CaptureId,
+        backend: RepositoryId,
+        destination: &Path,
+        random: &dyn RandomSource,
+    ) -> Result<Report, Error> {
+        let destination = destination_path(destination)?;
+        let binding = self.git_backend(backend)?.repository_binding();
+        self.restore_from(
+            dataset,
+            capture,
+            backend,
+            RestoreRepository::Git(binding),
+            destination,
+            random,
+        )
+    }
+
+    fn restore_from(
+        &self,
+        dataset: DatasetId,
+        capture: CaptureId,
+        backend: RepositoryId,
+        repository: RestoreRepository,
+        destination: PathBuf,
+        random: &dyn RandomSource,
+    ) -> Result<Report, Error> {
         let id = OperationId(new_capture_id(random)?);
         let mut op = Operation::new(
             id,
@@ -399,7 +443,13 @@ impl Local<'_> {
             },
         );
         let lock = self.operation_lock(&op, true)?;
-        let replace_empty = destination_empty(&destination)?;
+        let replace_empty = match &repository {
+            RestoreRepository::Restic(_) => destination_empty(&destination)?,
+            RestoreRepository::Git(_) if path_exists(&destination)? => {
+                return Err(Error::DestinationOccupied(destination));
+            }
+            RestoreRepository::Git(_) => false,
+        };
         if let Intent::Restore {
             replace_empty: replace,
             ..
@@ -413,18 +463,32 @@ impl Local<'_> {
         }
         self.begin_transfer(&op)?;
 
-        let scoped = self.scope(op.id, backend, &lock)?;
         durable::private_dir(&stage)?;
         checkpoint("restore-mkdir");
         dirt_platform::set_xattr(&stage, STAGE_OWNER, id.to_string().as_bytes())?;
         durable::sync_dir(&stage)?;
         checkpoint("restore-reserved");
-        let report = scoped
-            .stage_restore(&repository, capture, &stage, || {
-                self.advance(&mut op, Phase::Restored)
-                    .map_err(io::Error::other)
-            })?
-            .value;
+        let retrieved = || {
+            self.advance(&mut op, Phase::Restored)
+                .map_err(io::Error::other)
+        };
+        let report = match repository {
+            RestoreRepository::Restic(repository) => {
+                self.scope(id, backend, &lock)?
+                    .stage_restore(&repository, capture, &stage, retrieved)?
+                    .value
+            }
+            RestoreRepository::Git(_) => {
+                let report = self
+                    .git_backend(backend)?
+                    .repository
+                    .stage_restore(dataset, capture, &stage, retrieved)?;
+                if !report.matches_except_denied_devices() {
+                    return Err(dirt_git::Error::RestoreDifference(Box::new(report)).into());
+                }
+                report
+            }
+        };
         durable::sync_dir(&stage)?;
         let denied = report
             .differences
@@ -479,15 +543,35 @@ impl Local<'_> {
             }
         }
         if op.phase() == &Phase::Moved {
-            let scoped = self.scope(op.id, backend, lock)?;
-            let report = scoped
-                .verify_restore_with_denied_devices(
-                    &repository,
-                    op.capture,
-                    &destination,
-                    op.denied_devices().ok_or(Error::InvalidTransition(op.id))?,
-                )?
-                .value;
+            let denied = op.denied_devices().ok_or(Error::InvalidTransition(op.id))?;
+            let report = match repository {
+                RestoreRepository::Restic(repository) => {
+                    self.scope(op.id, backend, lock)?
+                        .verify_restore_with_denied_devices(
+                            &repository,
+                            op.capture,
+                            &destination,
+                            denied,
+                        )?
+                        .value
+                }
+                RestoreRepository::Git(binding) => {
+                    let git = self.git_backend(backend)?;
+                    if git.repository_binding() != binding {
+                        return Err(Error::DestinationBinding(backend));
+                    }
+                    let work = self.work(op.id);
+                    durable::remove_stage(&work)?;
+                    durable::private_dir(&work)?;
+                    git.repository.verify_restore_with_denied_devices(
+                        op.dataset,
+                        op.capture,
+                        &destination,
+                        &work.join("native"),
+                        denied,
+                    )?
+                }
+            };
             self.finish_restore(op, &stage)?;
             Ok(RecoveryAction::RestoreCompleted(report))
         } else {
@@ -504,6 +588,7 @@ impl Local<'_> {
     fn finish_restore(&self, op: &mut Operation, stage: &Path) -> Result<(), Error> {
         clean_restore_stage(stage, op.id)?;
         durable::remove_stage(&self.work(op.id))?;
+        checkpoint("restore-clean");
         self.advance(op, Phase::Done)
     }
 }
