@@ -19,6 +19,11 @@ published record snapshots even before the index records completion.
 Orphan cleanup forgets the complete snapshot and any unpublished marker
 owned by the same journaled host tokens.
 
+The native cache is a separate rebuildable role. Restic resolves and manages
+it independently of operation scratch. Backup staging and verification
+readback are temporary. Placement comes from a complete snapshot with a
+committed record marker.
+
 ## Storage and recovery
 
 A complete snapshot holds `/data` and `/meta`. File payloads live under

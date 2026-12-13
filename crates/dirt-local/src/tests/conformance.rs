@@ -540,7 +540,7 @@ fn round_trip(fixture: &Fixture) {
             .is_match()
     );
     verify_tree(&local, &record, &surviving);
-    durable::remove_stage(&local.store.payload_dir(record.id())).unwrap();
+    durable::remove_stage(&local.catalog_storage.store().payload_dir(record.id())).unwrap();
     local.rebuild().unwrap();
     assert_eq!(
         local.catalog(dataset()).unwrap().record(record.id()),
@@ -665,8 +665,12 @@ fn device_denial(fixture: &Fixture) {
         filesystem.digest(HASH),
     )
     .unwrap();
-    local.store.put_capture(&record, &filesystem, None).unwrap();
-    durable::private_dir(&local.store.payload_dir(record.id())).unwrap();
+    local
+        .catalog_storage
+        .store()
+        .put_capture(&record, &filesystem, None)
+        .unwrap();
+    durable::private_dir(&local.catalog_storage.store().payload_dir(record.id())).unwrap();
     local
         .publish_to(record.id(), destination(), &OsRandom)
         .unwrap();
@@ -914,9 +918,9 @@ fn sealed_capture_replays_after_source_change(fixture: &Fixture) {
     let local = open(&lab, [(destination(), backend.as_ref())]);
     lab.crash("capture", "sealed");
     let op = interrupted_capture(&lab);
-    let staged = Store::new(local.work(op.id).join("staged-store"), HASH);
+    let staged = local.staging.staged_store(op.id);
     let accepted = staged.get_capture(op.capture).unwrap();
-    let original = fs::read(seal::capture_dir(&staged, op.capture).unwrap().join("seal")).unwrap();
+    let original = fs::read(staged.capture_dir(op.capture).join("seal")).unwrap();
     assert!(matches!(
         local.publish_to(op.capture, destination(), &OsRandom),
         Err(Error::Store(_))
@@ -929,8 +933,10 @@ fn sealed_capture_replays_after_source_change(fixture: &Fixture) {
     assert_eq!(local.read_capture(op.capture).unwrap(), accepted);
     assert_eq!(
         fs::read(
-            seal::capture_dir(&local.store, op.capture)
-                .unwrap()
+            local
+                .catalog_storage
+                .store()
+                .capture_dir(op.capture)
                 .join("seal")
         )
         .unwrap(),
@@ -961,7 +967,14 @@ fn explicit_cancellation(fixture: &Fixture) {
     let before = interrupted_capture(&lab);
     local.cancel_capture(before.capture).unwrap();
     assert_eq!(local.find(before.id).unwrap().phase(), &Phase::Cancelled);
-    assert!(local.store.record_ids().unwrap().is_empty());
+    assert!(
+        local
+            .catalog_storage
+            .store()
+            .record_ids()
+            .unwrap()
+            .is_empty()
+    );
     recover_clean(&local, &lab);
 
     let record = lab.capture(&local);
@@ -976,6 +989,13 @@ fn explicit_cancellation(fixture: &Fixture) {
     assert_eq!(
         status(&local, &record, destination()),
         PublicationStatus::Partial
+    );
+    assert_eq!(
+        local.placement(dataset(), record.id()).unwrap(),
+        CapturePlacement {
+            local: true,
+            repositories: BTreeSet::new(),
+        }
     );
     fixture.crash(&lab, "cancel", "cancel-store-rename");
     let report = recover_after_inherited_lock(&local, RESUME);
@@ -1003,27 +1023,42 @@ fn explicit_cancellation(fixture: &Fixture) {
             record: false
         }
     );
+    assert_eq!(
+        local.placement(dataset(), record.id()).unwrap(),
+        CapturePlacement::default()
+    );
     recover_clean(&local, &lab);
 
-    let record = lab.capture(&local);
-    select(&lab, &record);
+    cancellation_after_native_marker(fixture, &local, &lab);
+}
+
+fn cancellation_after_native_marker(fixture: &Fixture, local: &Local<'_>, lab: &Lab) {
+    let record = lab.capture(local);
+    select(lab, &record);
     let marker = if fixture.name == "restic" {
         "native-record"
     } else {
         "git-after-record-ref"
     };
-    fixture.crash(&lab, "publish", marker);
+    fixture.crash(lab, "publish", marker);
     let id = record.id();
     assert_eq!(
-        status(&local, &record, destination()),
+        status(local, &record, destination()),
         PublicationStatus::Partial
+    );
+    assert_eq!(
+        local.placement(dataset(), record.id()).unwrap(),
+        CapturePlacement {
+            local: true,
+            repositories: BTreeSet::from([destination()]),
+        }
     );
     assert!(matches!(
         local.cancel_capture(id),
         Err(Error::CaptureAlreadyPublished { capture, destinations })
             if capture == record.id() && destinations == [destination()]
     ));
-    let report = recover_after_inherited_lock(&local, RESUME);
+    let report = recover_after_inherited_lock(local, RESUME);
     assert!(
         matches!(report.operations.as_slice(), [entry] if matches!(entry.action, RecoveryAction::PublicationCompleted))
     );
@@ -1032,7 +1067,7 @@ fn explicit_cancellation(fixture: &Fixture) {
         local.cancel_capture(id),
         Err(Error::CaptureAlreadyPublished { .. })
     ));
-    recover_clean(&local, &lab);
+    recover_clean(local, lab);
 }
 
 fn same_id_conflict(fixture: &Fixture) {
@@ -1063,11 +1098,15 @@ fn same_id_conflict(fixture: &Fixture) {
     .unwrap();
     let (bad, filesystem, capture) = scan.metadata(dataset(), Vec::new()).unwrap();
     conflict
-        .store
+        .catalog_storage
+        .store()
         .put_capture(&bad, &filesystem, Some(&capture))
         .unwrap();
     scan.spool
-        .retain(&conflict.store.payload_dir(record.id()), |_| {})
+        .retain(
+            &conflict.catalog_storage.store().payload_dir(record.id()),
+            |_| {},
+        )
         .unwrap();
     assert!(matches!(
         conflict.publish_to(record.id(), destination(), &OsRandom),

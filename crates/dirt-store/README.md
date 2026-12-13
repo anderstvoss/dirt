@@ -21,3 +21,10 @@ File payloads are managed by the scanner spool and data backend.
 FIFO and device entries are stored as canonical filesystem metadata. The
 capture bundle carries any skipped socket paths in provenance.
 See [issue #72](https://github.com/anderstvoss/dirt/issues/72).
+
+## Installed objects
+
+The canonical record, record digest and part bundles belong to the catalog.
+The local coordinator places its seal beside them. File data uses the
+`payload` directory within the same atomic installation. Only the explicit
+coordinator cancellation path retires an installed unpublished set.

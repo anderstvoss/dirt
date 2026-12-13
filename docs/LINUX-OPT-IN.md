@@ -11,7 +11,7 @@ Each architecture runs three parallel shards. The Restic interruption matrix
 runs by itself, the local shard runs the remaining coordinator tests, and
 the platform shard runs every other Rust binary, the Python tests and the
 three real-root cases. Each runner checks that the executable inventories
-partition exactly across these assignments and the single hosted exclusion.
+partition exactly across these assignments and the listed hosted exclusions.
 Both required check names are preserved and require the whole shard matrix
 to succeed.
 
@@ -41,7 +41,7 @@ driver records elapsed time alongside the exact pass count for each invocation.
 | `root_trusted_xattr_round_trip` (ignored and soft-skipped without root) | Real UID 0 outside a user namespace, `CAP_SYS_ADMIN`, `trusted.*` xattrs, ext4 and Restic. | Exact prebuilt test under sudo. |
 | `root_security_capability_round_trip` (ignored and soft-skipped without root) | Real UID 0 outside a user namespace, `CAP_SETFCAP`, capability xattrs, ext4 and Restic. | Exact prebuilt test under sudo. |
 | `root_device_round_trip` (ignored and soft-skipped without root) | Real UID 0 outside a user namespace, `CAP_MKNOD`, ext4 scratch and Restic. | Exact prebuilt test under sudo. A synthetic character node is created only in scratch. |
-| `root_security_selinux_round_trip` (ignored and soft-skipped without root) | Real UID 0, Restic, a labeled filesystem, an active SELinux policy that permits relabeling, and an alternate valid `DIRT_TEST_SELINUX_LABEL`. | **Only hosted exclusion.** Stock Ubuntu uses AppArmor. A separate SELinux environment is required. |
+| `root_security_selinux_round_trip` (ignored and soft-skipped without root) | Real UID 0, Restic, a labeled filesystem, an active SELinux policy that permits relabeling, and an alternate valid `DIRT_TEST_SELINUX_LABEL`. | **Hosted platform exclusion.** Stock Ubuntu uses AppArmor. A separate SELinux environment is required. |
 | `StateDigest.test_invalid_utf8_filename_is_distinct` (Python skip) | Linux byte filenames and xattrs. | Runner user on ext4. |
 | `CommandMeasurement.test_binary_input_and_nonzero_status`, `CommandMeasurement.test_signal_status` (Python skips) | Linux and GNU Time. | Runner user using Ubuntu's GNU Time. |
 
@@ -77,6 +77,17 @@ python3 scripts/linux-opt-in.py unprivileged "$TMPDIR/test-plan.json"
 
 Pass `--shard restic-matrix`, `--shard local` or `--shard platform` to
 `unprivileged` to reproduce a single hosted shard.
+
+The 256 MiB storage role measurement is a separate manual workload because
+it exceeds the required shard budget. With the same strict environment, run
+
+```sh
+cargo test --locked -p dirt-local tests::storage_peak::peak_storage_roles -- --ignored --exact --nocapture
+```
+
+The fixture runs both adapters, including a direct Git transfer to a second
+local bare repository. The storage roles and VM observations are in the
+[architecture](../ARCHITECTURE.md#local-storage-roles).
 
 On a machine with real root and the required capabilities, set
 `DIRT_TEST_ROOT_HOME` to a root-owned private scratch directory. Invoke

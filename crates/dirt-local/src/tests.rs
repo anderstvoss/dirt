@@ -1,10 +1,11 @@
 mod conformance;
 mod registry;
+mod storage_peak;
 
 use std::{
     collections::BTreeSet,
     env,
-    io::{BufRead as _, BufReader},
+    io::{BufRead as _, BufReader, Write as _},
     os::unix::{
         fs::{MetadataExt as _, PermissionsExt as _},
         process::ExitStatusExt as _,
@@ -205,6 +206,10 @@ fn child_entry() {
         conformance::child(&lab, backend, operation);
         return;
     }
+    if action == "peak-git" {
+        storage_peak::child(&lab);
+        return;
+    }
     if action == "git-publish" {
         let repository = dirt_git::Repository::open(&lab.0.join("main.git")).unwrap();
         let (local, _) = open_git_lab(&lab, &repository, ORPHANS);
@@ -310,7 +315,7 @@ fn capture_crash_matrix_and_stable_retry() {
         };
         assert_capture_recovery(point, &op, &recovered, expected.as_ref());
         assert_eq!(
-            local.store.record_ids().unwrap().len(),
+            local.catalog_storage.store().record_ids().unwrap().len(),
             usize::from(committed),
             "{point}"
         );
@@ -343,7 +348,7 @@ fn capture_crash_matrix_and_stable_retry() {
                 "{point}: explicit retry"
             );
         }
-        let [id] = local.store.record_ids().unwrap()[..] else {
+        let [id] = local.catalog_storage.store().record_ids().unwrap()[..] else {
             panic!("{point}")
         };
         let capture = local.read_capture(id).unwrap();
@@ -474,7 +479,10 @@ fn torn_tail_is_reported_and_complete_corruption_is_rejected() {
         recover_after_inherited_lock(&local, RESUME).ignored_tail_bytes,
         0
     );
-    assert_eq!(local.store.record_ids().unwrap(), [record.id()]);
+    assert_eq!(
+        local.catalog_storage.store().record_ids().unwrap(),
+        [record.id()]
+    );
 
     let mut corrupt = valid;
     corrupt[0] = b'X';
@@ -494,7 +502,7 @@ fn concurrent_processes_keep_dataset_phases_contiguous() {
     }
     let (local, report) = lab.open();
     assert!(report.operations.is_empty());
-    assert_eq!(local.store.record_ids().unwrap().len(), 6);
+    assert_eq!(local.catalog_storage.store().record_ids().unwrap().len(), 6);
     let contents = fs::read_to_string(lab.journal()).unwrap();
     let operations: Vec<_> = contents
         .lines()
@@ -537,7 +545,10 @@ fn catalog_repair_and_compaction_survive_atomic_replace_boundaries() {
         lab.crash("compact", point);
         let (_, report) = lab.open();
         assert_eq!(report.operations[0].operation, op);
-        assert_eq!(local.store.record_ids().unwrap(), [record.id()]);
+        assert_eq!(
+            local.catalog_storage.store().record_ids().unwrap(),
+            [record.id()]
+        );
     }
     let log = Journal::lock(&local.root).unwrap().read().unwrap();
     assert_eq!(log.operations.len(), 2);
@@ -638,7 +649,14 @@ fn staging_exhaustion_leaves_a_retryable_intent() {
         matches!(entry.action, RecoveryAction::CaptureRetryable(_)),
         "{entry:?}"
     );
-    assert!(local.store.record_ids().unwrap().is_empty());
+    assert!(
+        local
+            .catalog_storage
+            .store()
+            .record_ids()
+            .unwrap()
+            .is_empty()
+    );
     lab.assert_work_empty();
     let retry = local
         .retry_capture(
@@ -913,7 +931,7 @@ fn missing_file_data_cannot_be_read_as_a_complete_capture() {
     let lab = Lab::new();
     let (local, _) = lab.open();
     let record = lab.capture(&local);
-    let payload = fs::read_dir(local.store.payload_dir(record.id()))
+    let payload = fs::read_dir(local.catalog_storage.store().payload_dir(record.id()))
         .unwrap()
         .next()
         .unwrap()
@@ -1515,4 +1533,51 @@ fn invalid_legacy_native_recovery_is_reported_and_retained() {
             matches!(&entry.action, RecoveryAction::Failed(Error::Backend(error)) if error.kind == ErrorKind::Integrity)
         );
     }
+}
+
+#[test]
+fn scratch_is_not_placement_and_other_cleanup_preserves_the_installed_set() {
+    let lab = Lab::new();
+    let (local, _) = lab.open();
+    let existing = lab.capture(&local);
+    let baseline = local.read_capture(existing.id()).unwrap();
+    let installed = local.catalog_storage.store().capture_dir(existing.id());
+    let seal = fs::read(installed.join("seal")).unwrap();
+    assert!(local.placement(dataset(), existing.id()).unwrap().local);
+
+    lab.crash("capture", "sealed");
+    let log = Journal::lock(&local.root).unwrap().read().unwrap();
+    let scratch = log
+        .operations
+        .values()
+        .find(|operation| matches!(operation.phase(), Phase::Sealed(_)))
+        .unwrap();
+    assert!(
+        local
+            .staging
+            .staged_store(scratch.id)
+            .get_capture(scratch.capture)
+            .is_ok()
+    );
+    assert_eq!(
+        local.placement(dataset(), scratch.capture).unwrap(),
+        CapturePlacement::default()
+    );
+    local.cancel_capture(scratch.capture).unwrap();
+    assert_eq!(
+        local.placement(dataset(), scratch.capture).unwrap(),
+        CapturePlacement::default()
+    );
+    lab.assert_work_empty();
+
+    lab.crash("capture", "acquired");
+    let report = recover_after_inherited_lock(&local, RESUME);
+    assert!(matches!(report.operations.as_slice(), [entry]
+        if matches!(entry.action, RecoveryAction::CaptureRetryable(_))));
+    local.compact().unwrap();
+    local.rebuild().unwrap();
+    assert_eq!(local.read_capture(existing.id()).unwrap(), baseline);
+    assert_eq!(fs::read(installed.join("seal")).unwrap(), seal);
+    assert!(local.placement(dataset(), existing.id()).unwrap().local);
+    lab.assert_work_empty();
 }
