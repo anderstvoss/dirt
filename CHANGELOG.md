@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- Move the repository contract below the adapters in `dirt-backend`. Bind Git and Restic through one coordinator API and validate legacy recovery payloads in their owning adapters.
 - Persist logical repository registrations with verified bindings and explicit capabilities. Share restore materialization across Git and Restic, require explicit empty-target replacement, and replay v1 and v2 journal lines with the v3 writer.
 - Run the Linux opt-in matrix in parallel shards while preserving the required check names and exact inventory, pass counts and real-root cases.
 - Add journaled Git restore through the Linux coordinator and a shared Git/Restic conformance suite for publication, restore and interruption recovery.

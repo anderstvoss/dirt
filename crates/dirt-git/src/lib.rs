@@ -2,7 +2,9 @@
 #![forbid(unsafe_code)]
 #![cfg(target_os = "linux")]
 
+mod coordinator;
 mod driver;
+pub use coordinator::GitDestination;
 mod objects;
 mod refs;
 mod remote;

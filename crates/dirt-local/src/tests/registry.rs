@@ -3,7 +3,7 @@ use super::*;
 fn entry(id: RepositoryId, repo: &dirt_git::Repository) -> Registration {
     Registration {
         id,
-        backend: BackendKind::Git,
+        backend: "git".into(),
         locator: repo.path().as_os_str().to_owned(),
         endpoint: EndpointKind::Local,
         executor: ExecutorKind::Direct,
@@ -126,13 +126,13 @@ fn concurrent_registration_preserves_both_process_updates() {
     );
 }
 
-fn bindings(repo: &dirt_git::Repository) -> BTreeMap<RepositoryId, GitDestination<'_>> {
-    BTreeMap::from([(
+fn bindings(repo: &dirt_git::Repository) -> TestBindings<'_> {
+    TestBindings::from([(
         destination(),
-        GitDestination {
+        Box::new(GitDestination {
             repository: repo,
             remotes: BTreeMap::new(),
-        },
+        }) as Box<dyn RepositoryBackend>,
     )])
 }
 
@@ -146,7 +146,7 @@ fn registration_rejects_a_replacement_at_the_same_locator() {
     let replacement = dirt_git::Repository::init(&path).unwrap();
     for repository in [&repo, &replacement] {
         assert!(matches!(
-            Local::open_with_git(&lab.0.join("state"), BTreeMap::new(), bindings(repository), ORPHANS),
+            Local::open(&lab.0.join("state"), bindings(repository), ORPHANS),
             Err(Error::DestinationBinding(id)) if id == destination()
         ));
     }
@@ -157,28 +157,28 @@ fn unregister_waits_for_pending_publication_and_preserves_native_data() {
     let lab = Lab::new();
     let repo = dirt_git::Repository::init(&lab.0.join("main.git")).unwrap();
     let local = registered_lab(&lab, &repo);
-    let (bound, _) = Local::open_with_git(
-        &lab.0.join("state"),
-        BTreeMap::new(),
-        bindings(&repo),
-        ORPHANS,
-    )
-    .unwrap();
+    let (bound, _) = Local::open(&lab.0.join("state"), bindings(&repo), ORPHANS).unwrap();
     let record = lab.capture(&local);
-    let mut operation = Operation::new(
+    let operation = Operation::new(
         OperationId(new_capture_id(&OsRandom).unwrap()),
         record.id(),
         record.dataset(),
-        bound
-            .git_backend(destination())
-            .unwrap()
-            .intent(destination())
-            .unwrap(),
+        Intent::Publish {
+            destination: destination(),
+            recovery: bound
+                .repository_backend(destination())
+                .unwrap()
+                .prepare_publish()
+                .unwrap(),
+        },
     );
     bound.begin_transfer(&operation).unwrap();
     assert!(matches!(local.unregister_repository(destination()),
         Err(Error::PendingOperation(id)) if id == operation.id));
-    bound.publish_git_locked(&mut operation).unwrap();
+    assert!(matches!(
+        bound.recover(RESUME).unwrap().operations[0].action,
+        RecoveryAction::PublicationCompleted
+    ));
     assert_eq!(
         bound
             .repository_presence(destination(), record.dataset(), record.id())
@@ -200,7 +200,7 @@ fn unregister_waits_for_pending_publication_and_preserves_native_data() {
     let target = lab.0.join("empty");
     fs::create_dir(&target).unwrap();
     assert!(matches!(
-        bound.restore_git(record.dataset(), record.id(), destination(), &target, &OsRandom),
+        bound.restore_from_repository(record.dataset(), record.id(), destination(), &target, RestorePolicy::NoReplace, &OsRandom),
         Err(Error::DestinationOccupied(path)) if path == target
     ));
     assert!(
@@ -224,7 +224,7 @@ fn unregister_waits_for_pending_publication_and_preserves_native_data() {
         std::slice::from_ref(&record)
     );
     assert!(matches!(
-        bound.publish_git(record.id(), destination(), &OsRandom),
+        bound.publish_to(record.id(), destination(), &OsRandom),
         Err(Error::RepositoryNotRegistered(id)) if id == destination()
     ));
 }

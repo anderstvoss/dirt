@@ -8,11 +8,12 @@ use std::{
     path::Path,
 };
 
+use dirt_backend::{ErrorKind, adapter_kind};
 use dirt_core::identity::RepositoryId;
 
 use crate::{
-    Error, Local,
-    journal::{self, Journal},
+    Capability, Error, Local,
+    journal::{self, Intent, Journal},
 };
 
 const NAME: &str = "repositories";
@@ -35,27 +36,14 @@ macro_rules! registry_tokens {
     };
 }
 
-registry_tokens!(BackendKind { Git => "git", Restic => "restic" });
 registry_tokens!(EndpointKind { Local => "local", Mounted => "mounted", Network => "network" });
 registry_tokens!(ExecutorKind { Direct => "direct", NativeNetwork => "native-network" });
-registry_tokens!(Capability {
-    Publish => "publish",
-    Verify => "verify",
-    Restore => "restore",
-    ListRecords => "list-records",
-    Inventory => "inventory",
-    Recover => "recover",
-    ReportOrphans => "report-orphans",
-    CleanupOrphans => "cleanup-orphans",
-    DirectTransfer => "direct-transfer",
-});
-
 /// A caller-declared repository. Credentials and executable configuration
 /// belong to the separately supplied handle.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Registration {
     pub id: RepositoryId,
-    pub backend: BackendKind,
+    pub backend: String,
     pub locator: OsString,
     pub endpoint: EndpointKind,
     pub executor: ExecutorKind,
@@ -66,11 +54,12 @@ pub struct Registration {
 
 impl Registration {
     fn valid(&self) -> bool {
-        let fingerprint = match self.backend {
-            BackendKind::Git => self.fingerprint.strip_prefix("sha256:"),
-            BackendKind::Restic => Some(self.fingerprint.as_str()),
-        };
-        fingerprint.is_some_and(digest)
+        let fingerprint = self
+            .fingerprint
+            .strip_prefix("sha256:")
+            .unwrap_or(&self.fingerprint);
+        adapter_kind(&self.backend)
+            && digest(fingerprint)
             && self.label.as_deref().is_none_or(clean_text)
             && valid_locator(&self.locator, self.endpoint, self.executor)
     }
@@ -139,7 +128,7 @@ fn encode(entries: &Entries) -> String {
             body,
             "{} {} {} {} {} {} {} {}",
             entry.id,
-            entry.backend.token(),
+            entry.backend,
             entry.endpoint.token(),
             entry.executor.token(),
             entry.fingerprint,
@@ -179,7 +168,7 @@ fn decode(raw: &str) -> Option<Entries> {
         let text = |hex: &str| String::from_utf8(journal::unhex(hex)?).ok();
         let entry = Registration {
             id: id.parse().ok()?,
-            backend: BackendKind::parse(backend)?,
+            backend: (*backend).to_owned(),
             locator: OsString::from_vec(journal::unhex(locator)?),
             endpoint: EndpointKind::parse(endpoint)?,
             executor: ExecutorKind::parse(executor)?,
@@ -264,17 +253,28 @@ impl Local<'_> {
         if log.torn_bytes != 0 {
             return Err(Error::TornJournal);
         }
-        if log
-            .operations
-            .values()
-            .filter(|op| !op.phase().terminal())
-            .any(|op| {
-                op.intent
-                    .binding_for(id)
-                    .is_some_and(|binding| binding != entry.fingerprint)
-            })
-        {
-            return Err(Error::DestinationBinding(id));
+        for op in log.operations.values().filter(|op| !op.phase().terminal()) {
+            let fingerprint = match &op.intent {
+                Intent::Publish {
+                    destination,
+                    recovery,
+                } if *destination == id => {
+                    self.repository_backend(id)?
+                        .publication_bindings(recovery)?
+                        .0
+                }
+                Intent::Restore {
+                    backend,
+                    repository,
+                    ..
+                } if *backend == id => self
+                    .repository_backend(id)?
+                    .restore_fingerprint(repository)?,
+                _ => continue,
+            };
+            if fingerprint != entry.fingerprint {
+                return Err(Error::DestinationBinding(id));
+            }
         }
         entries.insert(id, entry);
         journal.replace_registry(&entries)
@@ -312,12 +312,25 @@ impl Local<'_> {
         if log.torn_bytes != 0 {
             return Err(Error::TornJournal);
         }
-        if let Some(pending) = log
-            .operations
-            .values()
-            .find(|op| !op.phase().terminal() && op.intent.names_repository(id))
-        {
-            return Err(Error::PendingOperation(pending.id));
+        for op in log.operations.values().filter(|op| !op.phase().terminal()) {
+            let referenced = match &op.intent {
+                Intent::Publish {
+                    destination,
+                    recovery,
+                } => {
+                    *destination == id
+                        || self
+                            .repository_backend(*destination)
+                            .ok()
+                            .and_then(|backend| backend.publication_bindings(recovery).ok())
+                            .is_none_or(|(_, replicas)| replicas.contains_key(&id))
+                }
+                Intent::Restore { backend, .. } => *backend == id,
+                Intent::Capture { .. } => false,
+            };
+            if referenced {
+                return Err(Error::PendingOperation(op.id));
+            }
         }
         entries.remove(&id);
         journal.replace_registry(&entries)
@@ -329,6 +342,12 @@ impl Local<'_> {
         id: RepositoryId,
         capability: Option<Capability>,
     ) -> Result<(), Error> {
+        let backend = self.repository_backend(id)?;
+        if let Some(capability) = capability
+            && !backend.capabilities().contains(&capability)
+        {
+            return Err(Error::RepositoryCapability(id, capability));
+        }
         let Some(entries) = journal.registry()? else {
             return Ok(());
         };
@@ -338,6 +357,16 @@ impl Local<'_> {
         {
             return Err(Error::RepositoryCapability(id, capability));
         }
-        self.repository_backend(id)?.validate_registration(entry)
+        if backend.kind() != entry.backend || backend.locator() != entry.locator.as_os_str() {
+            return Err(Error::DestinationBinding(id));
+        }
+        match backend.fingerprint() {
+            Ok(fingerprint) if fingerprint == entry.fingerprint => Ok(()),
+            Ok(_) => Err(Error::DestinationBinding(id)),
+            Err(error) if error.kind == ErrorKind::Unauthorized => {
+                Err(Error::DestinationBinding(id))
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 }

@@ -13,7 +13,7 @@ use dirt_core::{
 };
 
 use super::*;
-use crate::journal::PublicationRecovery;
+use dirt_restic::{PublicationTokens, SnapshotId};
 
 struct NativePair {
     complete: Option<String>,
@@ -21,7 +21,7 @@ struct NativePair {
 }
 
 trait Backend {
-    fn attach<'a>(&'a self, id: RepositoryId, destinations: &mut Destinations<'a>);
+    fn attach<'a>(&'a self, id: RepositoryId, destinations: &mut TestBindings<'a>);
 
     fn restore(
         &self,
@@ -56,12 +56,6 @@ trait Backend {
         again: &RecoveryEntry,
         foreign: &str,
     );
-}
-
-#[derive(Default)]
-struct Destinations<'a> {
-    git: BTreeMap<RepositoryId, GitDestination<'a>>,
-    restic: BTreeMap<RepositoryId, &'a Repository>,
 }
 
 struct Fixture {
@@ -138,13 +132,13 @@ const RESTIC: Fixture = Fixture {
 const FIXTURES: &[Fixture] = &[GIT, RESTIC];
 
 impl Backend for dirt_git::Repository {
-    fn attach<'a>(&'a self, id: RepositoryId, destinations: &mut Destinations<'a>) {
-        destinations.git.insert(
+    fn attach<'a>(&'a self, id: RepositoryId, destinations: &mut TestBindings<'a>) {
+        destinations.insert(
             id,
-            GitDestination {
+            Box::new(GitDestination {
                 repository: self,
                 remotes: BTreeMap::new(),
-            },
+            }),
         );
     }
 
@@ -155,7 +149,14 @@ impl Backend for dirt_git::Repository {
         repository: RepositoryId,
         path: &Path,
     ) -> Result<Report, Error> {
-        local.restore_git(record.dataset(), record.id(), repository, path, &OsRandom)
+        local.restore_from_repository(
+            record.dataset(),
+            record.id(),
+            repository,
+            path,
+            RestorePolicy::NoReplace,
+            &OsRandom,
+        )
     }
 
     fn native_pair(&self, _: &Local<'_>, record: &CaptureRecord) -> NativePair {
@@ -175,9 +176,7 @@ impl Backend for dirt_git::Repository {
     }
 
     fn lose_complete(&self, _: &Lab, record: &CaptureRecord, publication: Publication) {
-        let Publication::Git(locators) = publication else {
-            panic!("expected Git locators")
-        };
+        let locators = publication;
         successful(
             Command::new("/usr/bin/git")
                 .arg("--git-dir")
@@ -194,7 +193,10 @@ impl Backend for dirt_git::Repository {
         assert_eq!(missing.len(), 1);
         assert_eq!(missing[0].capture, record.id());
         assert_eq!(missing[0].dataset, record.dataset());
-        assert_eq!(missing[0].record.as_ref(), Some(&locators.record));
+        assert_eq!(
+            missing[0].record.as_ref().map(dirt_git::Oid::as_str),
+            Some(locators.record.as_str())
+        );
         assert!(missing[0].complete.is_none());
     }
 
@@ -210,18 +212,18 @@ impl Backend for dirt_git::Repository {
         again: &RecoveryEntry,
         foreign: &str,
     ) {
-        let (RecoveryAction::GitOrphan(oid), RecoveryAction::GitOrphan(reported)) =
+        let (RecoveryAction::Orphan(oid), RecoveryAction::Orphan(reported)) =
             (&entry.action, &again.action)
         else {
             panic!("{entry:?}, {again:?}")
         };
         assert_eq!(oid, reported);
-        let unauthorized = dirt_git::Oid::parse(foreign.trim()).unwrap();
+        let unauthorized = NativeLocator::parse(foreign.trim()).unwrap();
         assert!(matches!(
-            local.delete_git_orphan(entry.operation, &unauthorized),
-            Err(Error::NoOwnedOrphan(_))
+            local.cleanup_orphan(entry.operation, &unauthorized),
+            Err(Error::Backend(error)) if error.kind == ErrorKind::Unauthorized
         ));
-        local.delete_git_orphan(entry.operation, oid).unwrap();
+        local.cleanup_orphan(entry.operation, oid).unwrap();
         assert!(self.missing_pairs().unwrap().is_empty());
         assert_eq!(
             fs::read_to_string(self.path().join("refs/heads/foreign")).unwrap(),
@@ -231,8 +233,8 @@ impl Backend for dirt_git::Repository {
 }
 
 impl Backend for Repository {
-    fn attach<'a>(&'a self, id: RepositoryId, destinations: &mut Destinations<'a>) {
-        destinations.restic.insert(id, self);
+    fn attach<'a>(&'a self, id: RepositoryId, destinations: &mut TestBindings<'a>) {
+        destinations.insert(id, Box::new(self));
     }
 
     fn restore_to(
@@ -242,7 +244,14 @@ impl Backend for Repository {
         repository: RepositoryId,
         path: &Path,
     ) -> Result<Report, Error> {
-        local.restore(record.id(), repository, path, &OsRandom)
+        local.restore_from_repository(
+            record.dataset(),
+            record.id(),
+            repository,
+            path,
+            RestorePolicy::NoReplace,
+            &OsRandom,
+        )
     }
 
     fn native_pair(&self, local: &Local<'_>, record: &CaptureRecord) -> NativePair {
@@ -252,18 +261,23 @@ impl Backend for Repository {
             .values()
             .find_map(|op| {
                 if op.capture == record.id()
-                    && let Intent::Publish {
-                        recovery: PublicationRecovery::Restic { repository, tokens },
-                        ..
-                    } = &op.intent
+                    && let Intent::Publish { recovery, .. } = &op.intent
                 {
-                    return Some((repository, tokens));
+                    assert_eq!(recovery.adapter(), "restic");
+                    let fields: Vec<_> = recovery.text().split(' ').collect();
+                    let [repository, complete, marker] = fields.as_slice() else {
+                        panic!("invalid Restic fixture payload")
+                    };
+                    return Some((
+                        SnapshotId::parse(repository).unwrap(),
+                        PublicationTokens::parse(complete, marker).unwrap(),
+                    ));
                 }
                 None
             })
             .unwrap();
         let (complete, marker) = self
-            .transaction_snapshots(repository, record.id(), record.dataset(), tokens)
+            .transaction_snapshots(&repository, record.id(), record.dataset(), &tokens)
             .unwrap()
             .value;
         NativePair {
@@ -285,9 +299,7 @@ impl Backend for Repository {
     }
 
     fn lose_complete(&self, lab: &Lab, _: &CaptureRecord, publication: Publication) {
-        let Publication::Restic(locators) = publication else {
-            panic!("expected Restic locators")
-        };
+        let locators = publication;
         successful(
             lab.native_restic()
                 .args(["forget", locators.complete.as_str()]),
@@ -323,12 +335,12 @@ impl Backend for Repository {
             .split_once('"')
             .unwrap()
             .0;
-        let unauthorized = SnapshotId::parse(id).unwrap();
+        let unauthorized = NativeLocator::parse(id).unwrap();
         assert!(matches!(
-            local.forget_unpublished(entry.operation, &unauthorized),
-            Err(Error::NoOwnedOrphan(_))
+            local.cleanup_orphan(entry.operation, &unauthorized),
+            Err(Error::Backend(error)) if error.kind == ErrorKind::Unauthorized
         ));
-        local.forget_unpublished(entry.operation, snapshot).unwrap();
+        local.cleanup_orphan(entry.operation, snapshot).unwrap();
         assert_eq!(foreign_snapshots(lab), foreign);
     }
 }
@@ -345,18 +357,13 @@ fn open<'a>(
     lab: &Lab,
     backends: impl IntoIterator<Item = (RepositoryId, &'a dyn Backend)>,
 ) -> Local<'a> {
-    let mut destinations = Destinations::default();
+    let mut destinations = TestBindings::default();
     for (id, backend) in backends {
         backend.attach(id, &mut destinations);
     }
-    Local::open_with_git(
-        &lab.0.join("state"),
-        destinations.restic,
-        destinations.git,
-        ORPHANS,
-    )
-    .unwrap()
-    .0
+    Local::open(&lab.0.join("state"), destinations, ORPHANS)
+        .unwrap()
+        .0
 }
 
 pub(super) fn child(lab: &Lab, kind: &str, operation: &str) {
@@ -913,14 +920,15 @@ fn restore_validates_the_destination_before_looking_up_the_repository() {
     let lab = Lab::new();
     let (local, _) = lab.open();
     let capture = new_capture_id(&OsRandom).unwrap();
-    for result in [
-        local.restore(capture, destination(), Path::new("/"), &OsRandom),
-        local.restore_git(dataset(), capture, destination(), Path::new("/"), &OsRandom),
-    ] {
-        assert!(
-            matches!(result, Err(Error::Io(error)) if error.kind() == io::ErrorKind::InvalidInput)
-        );
-    }
+    let result = local.restore_from_repository(
+        dataset(),
+        capture,
+        destination(),
+        Path::new("/"),
+        RestorePolicy::NoReplace,
+        &OsRandom,
+    );
+    assert!(matches!(result, Err(Error::Io(error)) if error.kind() == io::ErrorKind::InvalidInput));
 }
 
 #[test]

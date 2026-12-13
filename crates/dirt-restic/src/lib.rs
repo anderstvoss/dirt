@@ -3,6 +3,7 @@
 #![cfg(target_os = "linux")]
 
 mod allowlist;
+mod coordinator;
 mod index;
 mod json;
 mod keys;

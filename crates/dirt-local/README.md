@@ -12,8 +12,12 @@ The registration also declares the backend kind, endpoint, executor,
 capabilities and optional display label. A local or mounted endpoint uses
 an absolute native path. Network declarations accept a structured URL with
 no user information, query or fragment. Supply all credentials and
-process configuration separately in caller-owned repository handles at
-`open` or `open_with_git`. Binding checks the native locator and fingerprint.
+process configuration separately in repository handles passed to
+`Local::open`. Pass a single map from `RepositoryId` to boxed
+`RepositoryBackend` implementations. Trait objects let one installation
+hold a mix of native backends. The boxes can own a small adapter wrapper
+that borrows a caller-owned handle. Binding checks the native locator and
+fingerprint.
 A changed repository returns `DestinationBinding`.
 
 The `repositories` file is canonical UTF-8 with LF endings. It begins with
@@ -30,9 +34,7 @@ List registrations with `repositories`, update a label with
 `relabel_repository` and remove one with `unregister_repository`. Unregister
 requires that every operation referencing the ID has reached a terminal
 phase. Native objects, refs and snapshots remain in the native repositories.
-Publications and restores select an explicit repository ID. The legacy
-in-memory handle maps remain usable on installations with an absent
-registry. Once the registry exists, all supplied handles must match an
+Publications and restores select an explicit repository ID. The same binding map works on installations with an absent registry. Once the registry exists, all supplied handles must match an
 entry. New registry-backed publications cannot use the legacy replication
 map. A matching legacy map can still recover a journaled operation.
 A Git network locator is a declaration only. Git publication bindings use a
@@ -56,8 +58,10 @@ only establishes presence of the selected pair members. Use
 One shared UTF-8 journal lets compaction replace the complete log atomically.
 Version 3 uses one publish intent and one restore intent. Their recovery
 data carries an adapter discriminator, payload version and hex-encoded
-payload. The existing v1 and v2 formats replay, including when v3 extends
-an operation started in v1 or v2. Compaction emits v3 for surviving operations.
+payload. The reader normalizes v1 and v2 lines into those same intents.
+A bound backend validates its own recovery payload and checkpoint sequence.
+A malformed pending payload produces a typed recovery failure and remains
+in the journal. Compaction emits v3 for surviving operations.
 Every line repeats the immutable operation identifiers and carries a SHA-256
 checksum and a per-operation sequence. Local paths use hex-encoded native bytes.
 Only the final LF-free fragment can be discarded. A complete line with a bad
@@ -85,11 +89,10 @@ snapshot, recovers or writes the record marker and updates the index.
 `ReportOrphans` reports a complete snapshot with no publication marker.
 It still repairs an indexed or recorded publication. When Restic reports an
 incomplete backup, recovery can report its orphan without promoting it.
-`forget_unpublished`
+`cleanup_orphan`
 requires the operation and exact snapshot ID, and durably records that
 authorization before invoking Restic. There is no prune. Each destination can
-be available, partial or failed independently. A missing backend registration
-or a backend verification failure is a typed recovery result.
+be available, partial or failed independently. Recovery reports a missing backend registration or a backend verification failure as a typed result.
 
 The Git driver recovers immutable refs under
 `refs/dirt/` using the journal's exact capture ID. The coordinator can return

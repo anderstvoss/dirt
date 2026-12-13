@@ -1,6 +1,14 @@
-use std::{collections::BTreeMap, fs::File, path::Path};
+use std::{
+    fs::File,
+    io::Write as _,
+    path::{Path, PathBuf},
+};
 
-use dirt_capture::{level2::CheckedParts, verify_tree::Report};
+use dirt_backend::{
+    BackendError, CaptureInput, CaptureKey, Checkpoint, ErrorKind, Pending, PublicationJournal,
+    PublicationRecovery, Scope,
+};
+use dirt_capture::PayloadSpool;
 use dirt_core::{
     graph::CaptureRecord,
     identity::{CaptureId, DatasetId, RepositoryId},
@@ -8,18 +16,11 @@ use dirt_core::{
 use dirt_platform::{OsRandom, RandomSource, durable, new_capture_id};
 
 use crate::{
-    Capability, Error, GitDestination, Local, OperationId, Publication, PublicationBackend,
-    PublicationStatus, RecoveryAction, RecoveryMode, RecoveryReport, Registration,
-    journal::{Journal, Operation, RestoreRepository},
+    Capability, Error, Local, NativeLocator, OperationId, PairPresence, Publication,
+    PublicationStatus, RecoveryAction, RecoveryMode, RepositoryBackend, checkpoint,
+    ensure_private_dir,
+    journal::{self, Intent, Journal, Operation, Phase},
 };
-
-/// Native presence of the two members of a logical capture. Presence can
-/// change independently of the result of content verification.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PairPresence {
-    pub complete: bool,
-    pub record: bool,
-}
 
 struct Scratch<'a>(&'a Path);
 
@@ -29,101 +30,45 @@ impl Drop for Scratch<'_> {
     }
 }
 
-pub(crate) struct Bindings<'a> {
-    pub(super) restic: BTreeMap<RepositoryId, &'a dirt_restic::Repository>,
-    pub(super) git: BTreeMap<RepositoryId, GitDestination<'a>>,
+struct Progress<'a, 'b> {
+    local: &'a Local<'b>,
+    operation: &'a mut Operation,
+    checkpoints: Vec<Checkpoint>,
 }
 
-impl Bindings<'_> {
-    pub(super) fn ids(&self) -> impl Iterator<Item = RepositoryId> + '_ {
-        self.restic.keys().chain(self.git.keys()).copied()
-    }
+fn coordinator_error(error: Error) -> BackendError {
+    BackendError::new(ErrorKind::NativeFailure, error.to_string()).with_source(error)
 }
 
-pub(crate) trait RepositoryBackend: PublicationBackend {
-    fn validate_registration(&self, entry: &Registration) -> Result<(), Error>;
-
-    fn restore_binding(&self) -> Result<RestoreRepository, Error>;
-
-    fn retrieve(
-        &self,
-        local: &Local<'_>,
-        op: &Operation,
-        lock: &File,
-        native: &Path,
-    ) -> Result<(CaptureRecord, CheckedParts), Error>;
-
-    fn verify_installed(
-        &self,
-        local: &Local<'_>,
-        op: &Operation,
-        lock: &File,
-    ) -> Result<Report, Error>;
-
-    fn recover_publication(
-        &self,
-        local: &Local<'_>,
-        op: &mut Operation,
-        lock: &File,
-        mode: RecoveryMode,
-    ) -> Result<RecoveryAction, Error>;
-
-    fn status(
-        &self,
-        local: &Local<'_>,
-        capture: CaptureId,
-        id: RepositoryId,
-    ) -> Result<PublicationStatus, Error>;
-
-    fn authorize_cleanup(
-        &self,
-        local: &Local<'_>,
-        operation: OperationId,
-        native_locator: &str,
-    ) -> Result<(), Error>;
-
-    fn records(&self, dataset: Option<DatasetId>) -> Result<Vec<CaptureRecord>, Error>;
-
-    fn presence(&self, dataset: DatasetId, capture: CaptureId) -> Result<PairPresence, Error>;
-
-    fn verify(&self, dataset: DatasetId, capture: CaptureId, work: &Path) -> Result<(), Error>;
-}
-
-impl<'a> Local<'a> {
-    /// Opens or initializes state under an existing parent and runs recovery.
-    ///
-    /// # Errors
-    /// Returns a typed state, journal or catalog error. Per-operation failures
-    /// appear in the recovery report.
-    pub fn open(
-        root: &Path,
-        backends: BTreeMap<RepositoryId, &'a dirt_restic::Repository>,
-        mode: RecoveryMode,
-    ) -> Result<(Self, RecoveryReport), Error> {
-        Self::open_with_git(root, backends, BTreeMap::new(), mode)
+impl PublicationJournal for Progress<'_, '_> {
+    fn checkpoints(&self) -> &[Checkpoint] {
+        &self.checkpoints
     }
 
-    /// Opens local state with Restic and Git publication destinations.
-    ///
-    /// # Errors
-    /// Returns a state, configuration, journal or catalog error.
-    pub fn open_with_git(
+    fn record(&mut self, name: &str, detail: &str) -> dirt_backend::Result<()> {
+        let point = Checkpoint::parse(name, detail).ok_or_else(|| {
+            BackendError::new(ErrorKind::Integrity, "invalid native checkpoint envelope")
+        })?;
+        self.local
+            .advance(self.operation, Phase::Native(point.clone()))
+            .map_err(coordinator_error)?;
+        self.checkpoints.push(point);
+        Ok(())
+    }
+
+    fn boundary(&self, name: &str) {
+        checkpoint(name);
+    }
+
+    fn replace_state(
+        &self,
         root: &Path,
-        backends: BTreeMap<RepositoryId, &'a dirt_restic::Repository>,
-        git_backends: BTreeMap<RepositoryId, GitDestination<'a>>,
-        mode: RecoveryMode,
-    ) -> Result<(Self, RecoveryReport), Error> {
-        if let Some(duplicate) = git_backends.keys().find(|id| backends.contains_key(id)) {
-            return Err(Error::DestinationBinding(*duplicate));
-        }
-        Self::open_bindings(
-            root,
-            Bindings {
-                restic: backends,
-                git: git_backends,
-            },
-            mode,
-        )
+        name: &str,
+        boundary: &str,
+        bytes: &[u8],
+    ) -> dirt_backend::Result<()> {
+        journal::replace(root, name, boundary, |file| file.write_all(bytes))
+            .map_err(coordinator_error)
     }
 }
 
@@ -132,27 +77,257 @@ impl Local<'_> {
         &self,
         id: RepositoryId,
     ) -> Result<&dyn RepositoryBackend, Error> {
-        match self.bindings.git.get(&id) {
-            Some(git) => Ok(git),
-            None => Ok(self.backend(id)?),
-        }
+        self.bindings
+            .get(&id)
+            .map(Box::as_ref)
+            .ok_or(Error::BackendUnavailable(id))
     }
 
-    /// Authorizes cleanup of one reported native orphan from one operation.
+    pub(super) fn destination_state(&self, id: RepositoryId) -> PathBuf {
+        self.root.join("destinations").join(id.to_string())
+    }
+
+    pub(super) fn prepare_work(&self, id: OperationId) -> Result<PathBuf, Error> {
+        let work = self.work(id);
+        // The coordinator already holds the operation lock, including any
+        // inherited copy held by a surviving native child.
+        durable::remove_stage(&work)?;
+        ensure_private_dir(&work)?;
+        Ok(work)
+    }
+
+    fn publication_input(&self, key: CaptureKey) -> Result<CaptureInput, Error> {
+        let stored = self.read_capture(key.capture)?;
+        if stored.record.dataset() != key.dataset {
+            return Err(Error::CaptureMismatch(key.capture));
+        }
+        Ok(CaptureInput {
+            record: stored.record,
+            filesystem: stored.filesystem,
+            capture: stored.capture,
+            spool: PayloadSpool::retained(self.store.payload_dir(key.capture)),
+        })
+    }
+
+    /// Publishes to one explicitly selected repository.
     ///
     /// # Errors
-    /// Returns an error if the locator is no longer an eligible owned orphan.
+    /// Returns a registration, backend, capture or transaction error.
+    pub fn publish_to(
+        &self,
+        capture: CaptureId,
+        destination: RepositoryId,
+        random: &dyn RandomSource,
+    ) -> Result<Publication, Error> {
+        let stored = self.read_capture(capture)?;
+        let dataset = stored.record.dataset();
+        let input = CaptureInput {
+            record: stored.record,
+            filesystem: stored.filesystem,
+            capture: stored.capture,
+            spool: PayloadSpool::retained(self.store.payload_dir(capture)),
+        };
+        let backend = self.repository_backend(destination)?;
+        let recovery = backend.prepare_publish()?;
+        let mut op = Operation::new(
+            OperationId(new_capture_id(random)?),
+            capture,
+            dataset,
+            Intent::Publish {
+                destination,
+                recovery: recovery.clone(),
+            },
+        );
+        let lock = self.operation_lock(&op, true)?;
+        self.begin_transfer(&op)?;
+        let state = self.destination_state(destination);
+        ensure_private_dir(&state)?;
+        let work = self.prepare_work(op.id)?;
+        let scope = Scope {
+            state: &state,
+            work: &work,
+            lock: Some(&lock),
+        };
+        let mut progress = Progress {
+            local: self,
+            operation: &mut op,
+            checkpoints: Vec::new(),
+        };
+        let published = backend.publish(scope, &recovery, &input, &mut progress)?;
+        durable::remove_stage(&work)?;
+        self.advance(&mut op, Phase::Done)?;
+        Ok(published)
+    }
+
+    pub(super) fn recover_publication(
+        &self,
+        op: &mut Operation,
+        lock: &File,
+        mode: RecoveryMode,
+    ) -> Result<RecoveryAction, Error> {
+        let Intent::Publish {
+            destination,
+            recovery,
+        } = op.intent.clone()
+        else {
+            return Err(Error::InvalidTransition(op.id));
+        };
+        self.check_registration(
+            &Journal::lock(&self.root)?,
+            destination,
+            Some(Capability::Recover),
+        )?;
+        let backend = self.repository_backend(destination)?;
+        let state = self.destination_state(destination);
+        ensure_private_dir(&state)?;
+        let work = self.prepare_work(op.id)?;
+        let scope = Scope {
+            state: &state,
+            work: &work,
+            lock: Some(lock),
+        };
+        let key = CaptureKey {
+            dataset: op.dataset,
+            capture: op.capture,
+        };
+        let checkpoints = op.native_checkpoints();
+        let pending = Pending {
+            key,
+            payload: &recovery,
+            checkpoints: &checkpoints,
+        };
+        let mut progress = Progress {
+            local: self,
+            operation: op,
+            checkpoints: checkpoints.clone(),
+        };
+        let outcome = backend.recover(
+            scope,
+            pending,
+            &mut || self.publication_input(key).map_err(coordinator_error),
+            mode,
+            &mut progress,
+        )?;
+        durable::remove_stage(&work)?;
+        let (phase, action) = match outcome {
+            PublicationRecovery::Completed => (Phase::Done, RecoveryAction::PublicationCompleted),
+            PublicationRecovery::Rejected => {
+                (Phase::Cancelled, RecoveryAction::PublicationRejected)
+            }
+            PublicationRecovery::OrphanRemoved(id) => {
+                (Phase::Forgotten, RecoveryAction::OrphanRemoved(id))
+            }
+            PublicationRecovery::Pending => return Ok(RecoveryAction::PublicationPending),
+            PublicationRecovery::Orphan(id) => return Ok(RecoveryAction::Orphan(id)),
+        };
+        self.advance(op, phase)?;
+        Ok(action)
+    }
+
+    /// Authorizes cleanup of the exact native orphan owned by this operation.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid operation, ownership or locator.
     pub fn cleanup_orphan(
         &self,
         operation: OperationId,
-        native_locator: &str,
+        locator: &NativeLocator,
     ) -> Result<(), Error> {
         let op = self.find(operation)?;
-        let crate::journal::Intent::Publish { destination, .. } = op.intent else {
+        let lock = self.operation_lock(&op, true)?;
+        let mut op = self.find(operation)?;
+        let Intent::Publish {
+            destination,
+            recovery,
+        } = op.intent.clone()
+        else {
             return Err(Error::InvalidTransition(operation));
         };
-        self.repository_backend(destination)?
-            .authorize_cleanup(self, operation, native_locator)
+        if op.phase() == &Phase::Forgotten {
+            return Ok(());
+        }
+        if op.phase().terminal() {
+            return Err(Error::InvalidTransition(operation));
+        }
+        self.check_registration(
+            &Journal::lock(&self.root)?,
+            destination,
+            Some(Capability::CleanupOrphans),
+        )?;
+        let backend = self.repository_backend(destination)?;
+        let state = self.destination_state(destination);
+        let work = self.prepare_work(op.id)?;
+        let scope = Scope {
+            state: &state,
+            work: &work,
+            lock: Some(&lock),
+        };
+        let checkpoints = op.native_checkpoints();
+        let key = CaptureKey {
+            dataset: op.dataset,
+            capture: op.capture,
+        };
+        let pending = Pending {
+            key,
+            payload: &recovery,
+            checkpoints: &checkpoints,
+        };
+        let mut progress = Progress {
+            local: self,
+            operation: &mut op,
+            checkpoints: checkpoints.clone(),
+        };
+        backend.cleanup(scope, pending, locator, &mut progress)?;
+        durable::remove_stage(&work)?;
+        self.advance(&mut op, Phase::Forgotten)
+    }
+
+    /// Reports native publication presence and the local completion state.
+    ///
+    /// # Errors
+    /// Returns a binding, native inventory, or journal error.
+    pub fn publication_status(
+        &self,
+        capture: CaptureId,
+        destination: RepositoryId,
+    ) -> Result<PublicationStatus, Error> {
+        let journal = Journal::lock(&self.root)?;
+        let state = self.destination_state(destination);
+        let backend = match self.repository_backend(destination) {
+            Ok(backend) => backend,
+            Err(Error::BackendUnavailable(_))
+                if journal.registry()?.is_none() && !state.try_exists()? =>
+            {
+                return Ok(PublicationStatus::Failed);
+            }
+            Err(error) => return Err(error),
+        };
+        self.check_registration(&journal, destination, Some(Capability::Inventory))?;
+        let log = journal.read()?;
+        let op = log.operations.values().find(|op| op.capture == capture && !op.phase().terminal()
+            && matches!(&op.intent, Intent::Publish { destination: id, .. } if *id == destination));
+        let points = op.map(Operation::native_checkpoints).unwrap_or_default();
+        let pending = op.and_then(|op| match &op.intent {
+            Intent::Publish { recovery, .. } => Some(Pending {
+                key: CaptureKey {
+                    dataset: op.dataset,
+                    capture,
+                },
+                payload: recovery,
+                checkpoints: &points,
+            }),
+            _ => None,
+        });
+        drop(journal);
+        Ok(backend.status(
+            Scope {
+                state: &state,
+                work: &self.root.join("work"),
+                lock: None,
+            },
+            capture,
+            pending,
+        )?)
     }
 
     /// Lists verified record objects without requiring their complete objects.
@@ -166,7 +341,7 @@ impl Local<'_> {
     ) -> Result<Vec<CaptureRecord>, Error> {
         let journal = Journal::lock(&self.root)?;
         self.check_registration(&journal, id, Some(Capability::ListRecords))?;
-        self.repository_backend(id)?.records(dataset)
+        Ok(self.repository_backend(id)?.records(dataset)?)
     }
 
     /// Reports presence of each native pair member without verifying payloads.
@@ -181,7 +356,9 @@ impl Local<'_> {
     ) -> Result<PairPresence, Error> {
         let journal = Journal::lock(&self.root)?;
         self.check_registration(&journal, id, Some(Capability::Inventory))?;
-        self.repository_backend(id)?.presence(dataset, capture)
+        Ok(self
+            .repository_backend(id)?
+            .presence(CaptureKey { dataset, capture })?)
     }
 
     /// Verifies a complete published capture, including all payload bytes.
@@ -199,249 +376,19 @@ impl Local<'_> {
         let path = self.work(OperationId(new_capture_id(&OsRandom)?));
         durable::private_dir(&path)?;
         let _scratch = Scratch(&path);
-        self.repository_backend(id)?
-            .verify(dataset, capture, &path.join("native"))
-    }
-
-    /// Publishes to one explicitly selected repository.
-    ///
-    /// # Errors
-    /// Returns a typed registration, backend, capture or transaction error.
-    pub fn publish_to(
-        &self,
-        capture: CaptureId,
-        destination: RepositoryId,
-        random: &dyn RandomSource,
-    ) -> Result<Publication, Error> {
-        self.repository_backend(destination)?
-            .publish_for(self, capture, destination, random)
-    }
-}
-
-impl RepositoryBackend for GitDestination<'_> {
-    fn validate_registration(&self, entry: &Registration) -> Result<(), Error> {
-        use std::os::unix::fs::MetadataExt as _;
-        let metadata = std::fs::symlink_metadata(self.repository.path())?;
-        if !metadata.is_dir()
-            || (metadata.dev(), metadata.ino()) != self.repository.identity()
-            || entry.backend != crate::BackendKind::Git
-            || self.repository.path().as_os_str() != entry.locator.as_os_str()
-            || self.repository_binding() != entry.fingerprint
-        {
-            return Err(Error::DestinationBinding(entry.id));
-        }
-        Ok(())
-    }
-
-    fn restore_binding(&self) -> Result<RestoreRepository, Error> {
-        Ok(RestoreRepository::Git(self.repository_binding()))
-    }
-
-    fn retrieve(
-        &self,
-        _local: &Local<'_>,
-        op: &Operation,
-        _lock: &File,
-        native: &Path,
-    ) -> Result<(CaptureRecord, CheckedParts), Error> {
-        self.check_restore_binding(op)?;
-        Ok(self
-            .repository
-            .retrieve_restore(op.dataset, op.capture, native)?)
-    }
-
-    fn verify_installed(
-        &self,
-        local: &Local<'_>,
-        op: &Operation,
-        _lock: &File,
-    ) -> Result<Report, Error> {
-        let destination = self.check_restore_binding(op)?;
-        let denied = op.denied_devices().ok_or(Error::InvalidTransition(op.id))?;
-        let work = local.work(op.id);
-        durable::remove_stage(&work)?;
-        durable::private_dir(&work)?;
-        Ok(self.repository.verify_restore_with_denied_devices(
-            op.dataset,
-            op.capture,
-            destination,
-            &work.join("native"),
-            denied,
-        )?)
-    }
-
-    fn recover_publication(
-        &self,
-        local: &Local<'_>,
-        op: &mut Operation,
-        _lock: &File,
-        mode: RecoveryMode,
-    ) -> Result<RecoveryAction, Error> {
-        local.recover_git(op, mode)
-    }
-
-    fn status(
-        &self,
-        local: &Local<'_>,
-        capture: CaptureId,
-        id: RepositoryId,
-    ) -> Result<PublicationStatus, Error> {
-        local.git_status(capture, id, self)
-    }
-
-    fn authorize_cleanup(
-        &self,
-        local: &Local<'_>,
-        operation: OperationId,
-        native_locator: &str,
-    ) -> Result<(), Error> {
-        let oid = dirt_git::Oid::parse(native_locator).ok_or(Error::NoOwnedOrphan(operation))?;
-        local.delete_git_orphan(operation, &oid)
-    }
-
-    fn records(&self, dataset: Option<DatasetId>) -> Result<Vec<CaptureRecord>, Error> {
-        Ok(self.repository.list_records(dataset)?)
-    }
-
-    fn presence(&self, dataset: DatasetId, capture: CaptureId) -> Result<PairPresence, Error> {
-        let refs = self.repository.capture_refs(dataset, capture)?;
-        Ok(PairPresence {
-            complete: refs.complete.is_some(),
-            record: refs.record.is_some(),
-        })
-    }
-
-    fn verify(&self, dataset: DatasetId, capture: CaptureId, work: &Path) -> Result<(), Error> {
-        self.repository.retrieve_restore(dataset, capture, work)?;
-        Ok(())
-    }
-}
-
-impl GitDestination<'_> {
-    fn check_restore_binding<'a>(&self, op: &'a Operation) -> Result<&'a Path, Error> {
-        let crate::journal::Intent::Restore {
-            backend,
-            repository,
-            destination,
-            ..
-        } = &op.intent
-        else {
-            return Err(Error::InvalidTransition(op.id));
+        let backend = self.repository_backend(id)?;
+        let key = CaptureKey { dataset, capture };
+        let binding = backend.prepare_verification()?;
+        let state = self.destination_state(id);
+        let scope = Scope {
+            state: &state,
+            work: &path,
+            lock: None,
         };
-        if !matches!(repository, RestoreRepository::Git(binding) if *binding == self.repository_binding())
-        {
-            return Err(Error::DestinationBinding(*backend));
-        }
-        Ok(destination)
-    }
-}
-
-impl RepositoryBackend for dirt_restic::Repository {
-    fn validate_registration(&self, entry: &Registration) -> Result<(), Error> {
-        if entry.backend != crate::BackendKind::Restic
-            || self.native_locator() != entry.locator.as_os_str()
-            || self.repository_identity()?.value.as_str() != entry.fingerprint
-        {
-            return Err(Error::DestinationBinding(entry.id));
-        }
-        Ok(())
-    }
-
-    fn restore_binding(&self) -> Result<RestoreRepository, Error> {
-        Ok(RestoreRepository::Restic(self.repository_identity()?.value))
-    }
-
-    fn retrieve(
-        &self,
-        local: &Local<'_>,
-        op: &Operation,
-        lock: &File,
-        native: &Path,
-    ) -> Result<(CaptureRecord, CheckedParts), Error> {
-        let (backend, binding, _) = restic_restore(op)?;
-        Ok(local
-            .scope(op.id, backend, lock)?
-            .retrieve_restore(binding, op.capture, native)?
-            .value)
-    }
-
-    fn verify_installed(
-        &self,
-        local: &Local<'_>,
-        op: &Operation,
-        lock: &File,
-    ) -> Result<Report, Error> {
-        let (backend, binding, destination) = restic_restore(op)?;
-        let denied = op.denied_devices().ok_or(Error::InvalidTransition(op.id))?;
-        Ok(local
-            .scope(op.id, backend, lock)?
-            .verify_restore_with_denied_devices(binding, op.capture, destination, denied)?
-            .value)
-    }
-
-    fn recover_publication(
-        &self,
-        local: &Local<'_>,
-        op: &mut Operation,
-        lock: &File,
-        mode: RecoveryMode,
-    ) -> Result<RecoveryAction, Error> {
-        local.recover_publish(op, lock, mode)
-    }
-
-    fn status(
-        &self,
-        local: &Local<'_>,
-        capture: CaptureId,
-        id: RepositoryId,
-    ) -> Result<PublicationStatus, Error> {
-        local.restic_status(capture, id)
-    }
-
-    fn authorize_cleanup(
-        &self,
-        local: &Local<'_>,
-        operation: OperationId,
-        native_locator: &str,
-    ) -> Result<(), Error> {
-        let id = dirt_restic::SnapshotId::parse(native_locator)
-            .ok_or(Error::NoOwnedOrphan(operation))?;
-        local.forget_unpublished(operation, &id)
-    }
-
-    fn records(&self, dataset: Option<DatasetId>) -> Result<Vec<CaptureRecord>, Error> {
-        Ok(self.list_records(dataset)?.value)
-    }
-
-    fn presence(&self, dataset: DatasetId, capture: CaptureId) -> Result<PairPresence, Error> {
-        let (complete, record) = self.capture_presence(dataset, capture)?.value;
-        Ok(PairPresence { complete, record })
-    }
-
-    fn verify(&self, dataset: DatasetId, capture: CaptureId, work: &Path) -> Result<(), Error> {
-        let id = self.repository_identity()?.value;
-        let (record, _) = self.retrieve_restore(&id, capture, work)?.value;
-        if dataset != record.dataset() {
+        let (record, _) = backend.retrieve(scope, &binding, key, &path.join("native"))?;
+        if record.id() != capture || record.dataset() != dataset {
             return Err(Error::CaptureMismatch(capture));
         }
         Ok(())
     }
-}
-
-fn restic_restore(
-    op: &Operation,
-) -> Result<(RepositoryId, &dirt_restic::SnapshotId, &Path), Error> {
-    let crate::journal::Intent::Restore {
-        backend,
-        repository,
-        destination,
-        ..
-    } = &op.intent
-    else {
-        return Err(Error::InvalidTransition(op.id));
-    };
-    let RestoreRepository::Restic(binding) = repository else {
-        return Err(Error::DestinationBinding(*backend));
-    };
-    Ok((*backend, binding, destination))
 }

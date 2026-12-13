@@ -91,13 +91,31 @@ fingerprint. A caller supplies the process-local handle and credentials.
 Operations select repository IDs explicitly. Native configuration cannot
 select placements in a registry-backed installation.
 
-Publication and restore use a common dispatch contract. Backends provide
-record-only listing, presence inventory, verified object retrieval and native
-recovery. Presence and content verification have separate entry points.
-Journal v3 uses a single publish intent and a single restore intent, with
-versioned recovery data. Earlier v1 and v2 lines replay and compaction
-rewrites unresolved operations in v3. Exact native ownership and locator
-checks gate orphan cleanup.
+[`dirt-backend`](crates/dirt-backend/README.md) defines the repository
+contract below the coordinator and native adapters. Its types carry logical
+capture objects, capabilities, presence, native locators and typed errors.
+Arrows point from prerequisites to consumers. Test-only dependencies are
+omitted.
+
+```mermaid
+flowchart LR
+    core[dirt-core] --> capture[dirt-capture]
+    core --> contract[dirt-backend]
+    capture --> contract
+    contract --> coordinator[dirt-local]
+    contract --> git[dirt-git]
+    contract --> restic[dirt-restic]
+```
+
+The coordinator selects and locks a repository, checks authorization, and
+records durable progress. Adapters implement publication, record-only
+listing, presence, verified retrieval, native recovery and exact orphan
+cleanup. Journal v3 carries adapter-tagged, versioned recovery payloads.
+The journal reader maps earlier v1 and v2 lines into the same model.
+The bound adapter validates its payload and checkpoint sequence before native
+work. Invalid pending payloads appear as typed recovery failures and remain
+available for inspection after compaction. The CI dependency check follows
+normal Cargo edges from `dirt-local` across every feature and target.
 
 Both adapters retrieve logical capture objects into private sibling staging.
 The coordinator then materializes from the manifest, verifies the tree and

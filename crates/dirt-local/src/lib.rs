@@ -3,10 +3,8 @@
 #![cfg(target_os = "linux")]
 
 mod backend;
-mod git;
 mod journal;
 mod registry;
-mod restic;
 mod transfer;
 pub use transfer::RestorePolicy;
 
@@ -19,7 +17,11 @@ use std::{
     str::FromStr,
 };
 
-pub use backend::PairPresence;
+use dirt_backend::BackendError;
+pub use dirt_backend::{
+    Capability, NativeLocator, PairPresence, Publication, PublicationStatus, RecoveryMode,
+    RepositoryBackend,
+};
 use dirt_capture::{Options, PayloadSpool, Provider, RecordError, ScanError, scan_started};
 use dirt_core::{
     capture::validate_capture,
@@ -32,10 +34,8 @@ use dirt_core::{
 use dirt_platform::{
     CaptureStart, Clock, NameResolver, PlatformError, RandomSource, durable, new_capture_id,
 };
-use dirt_restic::SnapshotId;
 use dirt_store::{Capture, Store, StoreError};
-pub use git::{GitDestination, Publication, PublicationBackend};
-pub use registry::{BackendKind, Capability, EndpointKind, ExecutorKind, Registration};
+pub use registry::{EndpointKind, ExecutorKind, Registration};
 
 use journal::{Intent, Journal, Operation, Phase};
 
@@ -76,8 +76,7 @@ pub enum Error {
     Store(StoreError),
     Catalog(CatalogError),
     Encode(EncodeError),
-    Restic(Box<dirt_restic::OperationError>),
-    Git(Box<dirt_git::Error>),
+    Backend(BackendError),
     CorruptJournal { line: usize },
     TornJournal,
     UnknownOperation(OperationId),
@@ -87,7 +86,6 @@ pub enum Error {
     DestinationOccupied(PathBuf),
     StagingOwnership(PathBuf),
     CaptureMismatch(CaptureId),
-    NoOwnedOrphan(OperationId),
     DestinationBinding(RepositoryId),
     RestoreObjects(dirt_capture::level2::Error),
     RestoreDifference(Box<dirt_capture::verify_tree::Report>),
@@ -115,15 +113,9 @@ impl From<ScanError> for Error {
     }
 }
 
-impl From<dirt_restic::OperationError> for Error {
-    fn from(error: dirt_restic::OperationError) -> Self {
-        Self::Restic(Box::new(error))
-    }
-}
-
-impl From<dirt_git::Error> for Error {
-    fn from(error: dirt_git::Error) -> Self {
-        Self::Git(Box::new(error))
+impl From<BackendError> for Error {
+    fn from(error: BackendError) -> Self {
+        Self::Backend(error)
     }
 }
 
@@ -137,8 +129,7 @@ impl fmt::Display for Error {
             Self::Store(e) => e.fmt(out),
             Self::Catalog(e) => e.fmt(out),
             Self::Encode(e) => e.fmt(out),
-            Self::Restic(e) => e.fmt(out),
-            Self::Git(e) => e.fmt(out),
+            Self::Backend(e) => e.fmt(out),
             Self::CorruptJournal { line } => write!(out, "corrupt journal at complete line {line}"),
             Self::TornJournal => out.write_str("journal has a torn tail requiring recovery"),
             Self::UnknownOperation(id) => write!(out, "unknown operation {id}"),
@@ -173,9 +164,6 @@ impl fmt::Display for Error {
             Self::RepositoryCapability(id, capability) => {
                 write!(out, "repository {id} does not declare {capability:?}")
             }
-            Self::NoOwnedOrphan(id) => {
-                write!(out, "operation {id} has no eligible unpublished snapshot")
-            }
         }
     }
 }
@@ -190,8 +178,7 @@ impl std::error::Error for Error {
             Self::Store(e) => Some(e),
             Self::Catalog(e) => Some(e),
             Self::Encode(e) => Some(e),
-            Self::Restic(e) => Some(e),
-            Self::Git(e) => Some(e),
+            Self::Backend(e) => Some(e),
             _ => None,
         }
     }
@@ -207,12 +194,6 @@ pub struct Acquisition<'a, P> {
     pub parents: Vec<CaptureId>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RecoveryMode {
-    ResumePublication,
-    ReportOrphans,
-}
-
 #[derive(Debug)]
 pub enum RecoveryAction {
     Busy,
@@ -221,12 +202,10 @@ pub enum RecoveryAction {
     PublicationCompleted,
     PublicationPending,
     PublicationRejected,
-    Orphan(SnapshotId),
-    OrphanForgotten(SnapshotId),
-    GitOrphan(dirt_git::Oid),
-    GitOrphanDeleted(dirt_git::Oid),
+    Orphan(NativeLocator),
+    OrphanRemoved(NativeLocator),
     RestoreCancelled,
-    RestoreCompleted(dirt_restic::tree::Report),
+    RestoreCompleted(dirt_capture::verify_tree::Report),
     Failed(Error),
 }
 
@@ -245,25 +224,22 @@ pub struct RecoveryReport {
     pub operations: Vec<RecoveryEntry>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PublicationStatus {
-    Available,
-    Partial,
-    Failed,
-}
-
 /// Local state is private to cooperating callers on the same installation.
 /// Backend options, credentials and acquisition policies remain caller-owned.
 pub struct Local<'a> {
     root: PathBuf,
     store: Store,
-    bindings: backend::Bindings<'a>,
+    bindings: BTreeMap<RepositoryId, Box<dyn RepositoryBackend + 'a>>,
 }
 
 impl<'a> Local<'a> {
-    fn open_bindings(
+    /// Opens installation state with caller-owned repository bindings and runs recovery.
+    ///
+    /// # Errors
+    /// Returns a state, registration, journal or catalog error.
+    pub fn open(
         root: &Path,
-        bindings: backend::Bindings<'a>,
+        bindings: BTreeMap<RepositoryId, Box<dyn RepositoryBackend + 'a>>,
         mode: RecoveryMode,
     ) -> Result<(Self, RecoveryReport), Error> {
         let root = std::env::current_dir()?.join(root);
@@ -282,7 +258,7 @@ impl<'a> Local<'a> {
             let journal = Journal::lock(&installation.root)?;
             journal.registry()?;
             journal.repair_registry()?;
-            for id in installation.bindings.ids() {
+            for &id in installation.bindings.keys() {
                 installation.check_registration(&journal, id, None)?;
             }
         }
@@ -499,15 +475,7 @@ impl<'a> Local<'a> {
         };
         let action = match op.intent.clone() {
             Intent::Capture { start, .. } => self.recover_capture(&mut op, start),
-            Intent::Publish { destination, .. } => {
-                self.check_registration(
-                    &Journal::lock(&self.root)?,
-                    destination,
-                    Some(Capability::Recover),
-                )?;
-                self.repository_backend(destination)?
-                    .recover_publication(self, &mut op, lock, mode)
-            }
+            Intent::Publish { .. } => self.recover_publication(&mut op, lock, mode),
             Intent::Restore { .. } => self.recover_restore(&mut op, lock),
         }?;
         Ok(Some(action))

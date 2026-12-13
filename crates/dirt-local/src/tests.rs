@@ -12,13 +12,16 @@ use std::{
     process::{Child, Command, ExitStatus, Stdio},
 };
 
+use dirt_backend::ErrorKind;
 use dirt_capture::{AcquiredView, Capabilities, FailedCapture, LinuxLive, RelativePath};
 use dirt_core::manifest::Timestamp;
-use dirt_git::test_support;
+use dirt_git::{GitDestination, test_support};
 use dirt_platform::{OsClock, OsNameResolver, OsRandom, source::Stage};
 use dirt_restic::{Location, PasswordSource, Repository};
 
 use super::*;
+
+type TestBindings<'a> = BTreeMap<RepositoryId, Box<dyn RepositoryBackend + 'a>>;
 
 const RESUME: RecoveryMode = RecoveryMode::ResumePublication;
 const ORPHANS: RecoveryMode = RecoveryMode::ReportOrphans;
@@ -132,7 +135,10 @@ impl Lab {
     ) -> (Local<'a>, RecoveryReport) {
         Local::open(
             &self.0.join("state"),
-            BTreeMap::from([(destination(), restic)]),
+            TestBindings::from([(
+                destination(),
+                Box::new(restic) as Box<dyn RepositoryBackend>,
+            )]),
             mode,
         )
         .unwrap()
@@ -144,7 +150,7 @@ impl Lab {
 
     fn restorable(&self, local: &Local<'_>) -> CaptureId {
         let id = self.capture(local).id();
-        local.publish(id, destination(), &OsRandom).unwrap();
+        local.publish_to(id, destination(), &OsRandom).unwrap();
         id
     }
 
@@ -235,14 +241,14 @@ fn child_restic(lab: &Lab, action: &str) {
         .unwrap();
     match action {
         "publish" => {
-            local.publish(capture, destination(), &OsRandom).unwrap();
+            local.publish_to(capture, destination(), &OsRandom).unwrap();
         }
         "forget" => {
             let entry = &report.operations[0];
             let RecoveryAction::Orphan(id) = &entry.action else {
                 panic!("expected orphan, got {:?}", entry.action);
             };
-            local.forget_unpublished(entry.operation, id).unwrap();
+            local.cleanup_orphan(entry.operation, id).unwrap();
         }
         _ => unreachable!(),
     }
@@ -631,7 +637,13 @@ fn verify_destination_indexes(lab: &Lab, local: &Local<'_>, backend: &Repository
     let other = RepositoryId::from_random_bytes([3; 16]);
     let (aliased, _) = Local::open(
         &local.root,
-        BTreeMap::from([(destination(), backend), (other, backend)]),
+        TestBindings::from([
+            (
+                destination(),
+                Box::new(backend) as Box<dyn RepositoryBackend>,
+            ),
+            (other, Box::new(backend) as Box<dyn RepositoryBackend>),
+        ]),
         RESUME,
     )
     .unwrap();
@@ -679,7 +691,7 @@ fn restic_orphan_forget_requires_exact_authorization_and_preserves_other_data() 
         ]))
     };
     let before = foreign_snapshots();
-    let foreign = SnapshotId::parse(
+    let foreign = NativeLocator::parse(
         before
             .split_once("\"id\":\"")
             .unwrap()
@@ -701,12 +713,12 @@ fn restic_orphan_forget_requires_exact_authorization_and_preserves_other_data() 
         matches!(&recover_after_inherited_lock(&local, ORPHANS).operations[0].action, RecoveryAction::Orphan(id) if id == snapshot)
     );
     assert!(matches!(
-        local.forget_unpublished(entry.operation, &foreign),
-        Err(Error::NoOwnedOrphan(_))
+        local.cleanup_orphan(entry.operation, &foreign),
+        Err(Error::Backend(error)) if error.kind == ErrorKind::Unauthorized
     ));
     lab.crash("forget", "native-forget");
     assert!(
-        matches!(&recover_after_inherited_lock(&local, ORPHANS).operations[0].action, RecoveryAction::OrphanForgotten(id) if id == snapshot)
+        matches!(&recover_after_inherited_lock(&local, ORPHANS).operations[0].action, RecoveryAction::OrphanRemoved(id) if id == snapshot)
     );
     assert_eq!(
         local.publication_status(id, destination()).unwrap(),
@@ -746,10 +758,12 @@ exec "$DIRT_TEST_RESTIC" "$@"
     let (local, _) = lab.with_restic(&backend, ORPHANS);
     let id = lab.capture(&local).id();
     assert!(matches!(
-        local.publish(id, destination(), &OsRandom),
-        Err(Error::Restic(error)) if matches!(error.error, dirt_restic::Error::Restic {
-            exit: dirt_restic::Exit::Incomplete, ..
-        })
+        local.publish_to(id, destination(), &OsRandom),
+        Err(Error::Backend(error)) if std::error::Error::source(&error)
+            .and_then(|source| source.downcast_ref::<dirt_restic::OperationError>())
+            .is_some_and(|source| matches!(source.error, dirt_restic::Error::Restic {
+                exit: dirt_restic::Exit::Incomplete, ..
+            }))
     ));
     let report = recover_after_inherited_lock(&local, RESUME);
     let entry = &report.operations[0];
@@ -761,7 +775,7 @@ exec "$DIRT_TEST_RESTIC" "$@"
         PublicationStatus::Partial
     );
     assert!(backend.read_metadata(id).is_err());
-    local.forget_unpublished(entry.operation, snapshot).unwrap();
+    local.cleanup_orphan(entry.operation, snapshot).unwrap();
     assert_eq!(
         local.publication_status(id, destination()).unwrap(),
         PublicationStatus::Failed
@@ -878,10 +892,9 @@ fn open_git_lab<'a>(
         repository,
         remotes: git_remotes(lab),
     };
-    Local::open_with_git(
+    Local::open(
         &lab.0.join("state"),
-        BTreeMap::new(),
-        BTreeMap::from([(destination(), git)]),
+        TestBindings::from([(destination(), Box::new(git) as Box<dyn RepositoryBackend>)]),
         mode,
     )
     .unwrap()
@@ -1255,17 +1268,17 @@ fn git_orphan_requires_authorization_and_reports_stale_ref_lock() {
     let [
         RecoveryEntry {
             operation,
-            action: RecoveryAction::GitOrphan(oid),
+            action: RecoveryAction::Orphan(oid),
             ..
         },
     ] = report.operations.as_slice()
     else {
         panic!("{report:?}");
     };
-    let invalid = dirt_git::Oid::parse(&"1".repeat(40)).unwrap();
+    let invalid = NativeLocator::parse(&"1".repeat(40)).unwrap();
     assert!(matches!(
-        local.delete_git_orphan(*operation, &invalid),
-        Err(Error::NoOwnedOrphan(_))
+        local.cleanup_orphan(*operation, &invalid),
+        Err(Error::Backend(error)) if error.kind == ErrorKind::Unauthorized
     ));
     let lock = main.path().join(format!(
         "refs/dirt/datasets/{}/captures/{}.lock",
@@ -1275,14 +1288,16 @@ fn git_orphan_requires_authorization_and_reports_stale_ref_lock() {
     fs::write(&lock, b"synthetic stale lock").unwrap();
     let report = recover_after_inherited_lock(&local, RESUME);
     assert!(
-        matches!(report.operations.as_slice(),[RecoveryEntry { action: RecoveryAction::Failed(Error::Git(error)), .. }] if matches!(**error, dirt_git::Error::StaleLock(_)))
+        matches!(report.operations.as_slice(),[RecoveryEntry { action: RecoveryAction::Failed(Error::Backend(error)), .. }] if error.kind == ErrorKind::Busy
+            && matches!(std::error::Error::source(error).and_then(|source|
+                source.downcast_ref::<dirt_git::Error>()), Some(dirt_git::Error::StaleLock(_))))
     );
     let other = lock.with_file_name("unrelated.lock");
     fs::write(&other, b"foreign lock fixture").unwrap();
     main.clear_stale_locks(record.dataset(), record.id())
         .unwrap();
     assert!(!lock.exists() && other.exists());
-    local.delete_git_orphan(*operation, oid).unwrap();
+    local.cleanup_orphan(*operation, oid).unwrap();
     assert!(main.missing_pairs().unwrap().is_empty());
     assert!(
         recover_after_inherited_lock(&local, RESUME)
@@ -1301,5 +1316,77 @@ fn git_network_replication_crash_matrix() {
         "git-pushed",
     ] {
         verify_git_publication_crash(point, true, true, &identity);
+    }
+}
+
+#[test]
+fn invalid_legacy_native_recovery_is_reported_and_retained() {
+    for version in [1, 2] {
+        let lab = Lab::new();
+        let (local, _) = lab.open();
+        let record = lab.capture(&local);
+        let id = OperationId(new_capture_id(&OsRandom).unwrap());
+        let mut lines = fs::read_to_string(lab.journal()).unwrap();
+        let append = |lines: &mut String, payload: &str| {
+            use std::fmt::Write as _;
+            writeln!(lines, "{} {payload}", journal::checksum(payload.as_bytes())).unwrap();
+        };
+        let restic = lab.adapter(Path::new("/usr/bin/git"));
+        let git = dirt_git::Repository::init(&lab.0.join("codec.git")).unwrap();
+        let git = GitDestination {
+            repository: &git,
+            remotes: BTreeMap::new(),
+        };
+        let common = format!("{} {} {}", record.id(), record.dataset(), destination());
+        let backend: Box<dyn RepositoryBackend> = if version == 1 {
+            // Valid envelope and snapshot ID, invalid pair of native host tokens.
+            let token = format!("dirt-{}", "a".repeat(32));
+            append(
+                &mut lines,
+                &format!(
+                    "1 {id} 0 publish {common} intent - {} {token} {token}",
+                    "a".repeat(64)
+                ),
+            );
+            Box::new(&restic)
+        } else {
+            let fingerprint = git.repository_binding();
+            append(
+                &mut lines,
+                &format!("2 {id} 0 git-publish {common} intent - {fingerprint}"),
+            );
+            // Valid object ID, invalid ordering before the complete commit.
+            append(
+                &mut lines,
+                &format!(
+                    "2 {id} 1 git-publish {common} git-record {} {fingerprint}",
+                    "b".repeat(40)
+                ),
+            );
+            Box::new(git)
+        };
+        fs::write(lab.journal(), lines).unwrap();
+        let (bound, report) = Local::open(
+            &local.root,
+            TestBindings::from([(destination(), backend)]),
+            RESUME,
+        )
+        .unwrap();
+        let [entry] = report.operations.as_slice() else {
+            panic!("{report:?}")
+        };
+        assert_eq!(entry.operation, id);
+        assert!(
+            matches!(&entry.action, RecoveryAction::Failed(Error::Backend(error)) if error.kind == ErrorKind::Integrity)
+        );
+        bound.compact().unwrap();
+        let report = recover_after_inherited_lock(&bound, RESUME);
+        let [entry] = report.operations.as_slice() else {
+            panic!("{report:?}")
+        };
+        assert_eq!(entry.operation, id);
+        assert!(
+            matches!(&entry.action, RecoveryAction::Failed(Error::Backend(error)) if error.kind == ErrorKind::Integrity)
+        );
     }
 }

@@ -4,6 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use dirt_backend::{CaptureKey, Scope};
 use dirt_capture::{
     level2,
     verify_tree::{Field, Report},
@@ -12,7 +13,7 @@ use dirt_core::identity::{CaptureId, DatasetId, RepositoryId};
 use dirt_platform::{RandomSource, durable, new_capture_id};
 
 use super::{
-    Capability, Error, Local, OperationId, PublicationStatus, RecoveryAction, checkpoint,
+    Capability, Error, Local, OperationId, RecoveryAction, checkpoint,
     journal::{Intent, Journal, Operation, Phase},
 };
 
@@ -28,9 +29,15 @@ impl Local<'_> {
     pub(super) fn begin_transfer(&self, op: &Operation) -> Result<(), Error> {
         let journal = Journal::lock(&self.root)?;
         match op.intent {
-            Intent::Publish { destination, .. } => {
+            Intent::Publish {
+                destination,
+                ref recovery,
+            } => {
                 self.check_registration(&journal, destination, Some(Capability::Publish))?;
-                if journal.registry()?.is_some() && op.intent.has_replicas() {
+                let (_, replicas) = self
+                    .repository_backend(destination)?
+                    .publication_bindings(recovery)?;
+                if journal.registry()?.is_some() && !replicas.is_empty() {
                     return Err(Error::DestinationBinding(destination));
                 }
             }
@@ -64,52 +71,6 @@ impl Local<'_> {
         journal.begin(op)
     }
 
-    /// Reads an independent publication status. The completed journal phase
-    /// gates availability while a transaction is in flight.
-    ///
-    /// # Errors
-    /// Returns a journal, bound backend, inventory or corruption error.
-    pub fn publication_status(
-        &self,
-        capture: CaptureId,
-        destination: RepositoryId,
-    ) -> Result<PublicationStatus, Error> {
-        self.check_registration(
-            &Journal::lock(&self.root)?,
-            destination,
-            Some(Capability::Inventory),
-        )?;
-        match self.repository_backend(destination) {
-            Ok(backend) => backend.status(self, capture, destination),
-            Err(Error::BackendUnavailable(_)) if self.bound_repository(destination)?.is_none() => {
-                Ok(PublicationStatus::Failed)
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    /// Restores to an explicit absent destination using the named repository.
-    ///
-    /// # Errors
-    /// Returns a destination, verification, backend or journal error.
-    pub fn restore_git(
-        &self,
-        dataset: DatasetId,
-        capture: CaptureId,
-        backend: RepositoryId,
-        destination: &Path,
-        random: &dyn RandomSource,
-    ) -> Result<Report, Error> {
-        self.restore_from_repository(
-            dataset,
-            capture,
-            backend,
-            destination,
-            RestorePolicy::NoReplace,
-            random,
-        )
-    }
-
     /// Retrieves verified objects from the named repository and atomically
     /// installs a staged tree under the given destination policy.
     ///
@@ -135,7 +96,8 @@ impl Local<'_> {
             backend,
             Some(Capability::Restore),
         )?;
-        let repository = self.repository_backend(backend)?.restore_binding()?;
+        let key = CaptureKey { dataset, capture };
+        let repository = self.repository_backend(backend)?.prepare_restore(key)?;
         let mut op = Operation::new(
             OperationId(new_capture_id(random)?),
             capture,
@@ -159,6 +121,10 @@ impl Local<'_> {
         else {
             return Err(Error::InvalidTransition(op.id));
         };
+        let Intent::Restore { repository, .. } = &op.intent else {
+            return Err(Error::InvalidTransition(op.id));
+        };
+        let repository = repository.clone();
         let (id, capture, dataset) = (op.id, op.capture, op.dataset);
         let lock = self.operation_lock(op, true)?;
         let replace_empty = match policy {
@@ -187,9 +153,19 @@ impl Local<'_> {
         durable::sync_dir(&stage)?;
         checkpoint("restore-reserved");
         let native = stage.join("native");
-        let (record, checked) = self
-            .repository_backend(backend)?
-            .retrieve(self, op, &lock, &native)?;
+        let repository_state = self.destination_state(backend);
+        let work = self.prepare_work(id)?;
+        let scope = Scope {
+            state: &repository_state,
+            work: &work,
+            lock: Some(&lock),
+        };
+        let (record, checked) = self.repository_backend(backend)?.retrieve(
+            scope,
+            &repository,
+            CaptureKey { dataset, capture },
+            &native,
+        )?;
         if record.id() != capture || record.dataset() != dataset {
             return Err(Error::CaptureMismatch(capture));
         }
@@ -238,11 +214,14 @@ impl Local<'_> {
         let Intent::Restore {
             destination,
             backend,
+            repository,
             ..
         } = op.intent.clone()
         else {
             return Err(Error::InvalidTransition(op.id));
         };
+        let adapter = self.repository_backend(backend)?;
+        let binding = adapter.restore_fingerprint(&repository)?;
         let stage = stage_path(&destination, op.id)?;
         let owned = stage_owned(&stage, op.id)?;
         if matches!(op.phase(), Phase::Materialized(_)) {
@@ -262,9 +241,27 @@ impl Local<'_> {
                 backend,
                 Some(Capability::Recover),
             )?;
-            let report = self
-                .repository_backend(backend)?
-                .verify_installed(self, op, lock)?;
+            if adapter.fingerprint()? != binding {
+                return Err(Error::DestinationBinding(backend));
+            }
+            let repository_state = self.destination_state(backend);
+            let work = self.prepare_work(op.id)?;
+            let scope = Scope {
+                state: &repository_state,
+                work: &work,
+                lock: Some(lock),
+            };
+            let denied = op.denied_devices().ok_or(Error::InvalidTransition(op.id))?;
+            let report = adapter.verify_installed(
+                scope,
+                &repository,
+                CaptureKey {
+                    dataset: op.dataset,
+                    capture: op.capture,
+                },
+                &destination,
+                denied,
+            )?;
             self.finish_restore(op, &stage)?;
             Ok(RecoveryAction::RestoreCompleted(report))
         } else {
