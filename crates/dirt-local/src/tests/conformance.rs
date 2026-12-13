@@ -1,5 +1,6 @@
 use std::{
     ffi::OsStr,
+    fmt::Write as _,
     io::Seek as _,
     os::unix::{
         ffi::OsStrExt as _,
@@ -377,6 +378,10 @@ pub(super) fn child(lab: &Lab, kind: &str, operation: &str) {
         .unwrap()
         .parse()
         .unwrap();
+    if operation == "cancel" {
+        local.cancel_capture(id).unwrap();
+        return;
+    }
     let record = local.read_capture(id).unwrap().record;
     match operation {
         "publish" => {
@@ -713,6 +718,27 @@ fn recover_clean(local: &Local<'_>, lab: &Lab) {
     }));
 }
 
+fn write_v3_publish_fixture(lab: &Lab, capture: CaptureId) {
+    let path = lab.journal();
+    let mut fixture = String::new();
+    for line in fs::read_to_string(&path).unwrap().lines() {
+        let fields: Vec<_> = line.split(' ').collect();
+        if fields[1] == "4" && fields[4] == "publish" && fields[5] == capture.to_string() {
+            let payload = ["3", &fields[2..10].join(" "), &fields[11..].join(" ")].join(" ");
+            writeln!(
+                fixture,
+                "{} {payload}",
+                journal::checksum(payload.as_bytes())
+            )
+            .unwrap();
+        } else {
+            fixture.push_str(line);
+            fixture.push('\n');
+        }
+    }
+    fs::write(path, fixture).unwrap();
+}
+
 fn publish_matrix(fixture: &Fixture, lab: &Lab, backend: &dyn Backend, local: &Local<'_>) {
     let mut dataset_seed = 10;
 
@@ -733,6 +759,11 @@ fn publish_matrix(fixture: &Fixture, lab: &Lab, backend: &dyn Backend, local: &L
             dataset_seed += 1;
             select(lab, &record);
             fixture.crash(lab, "publish", point);
+            fs::write(
+                lab.0.join("source/file"),
+                b"changed after native interruption",
+            )
+            .unwrap();
             assert_eq!(status(local, &record, destination()), expected, "{point}");
             let before = backend.native_pair(local, &record);
             assert_eq!(
@@ -740,6 +771,9 @@ fn publish_matrix(fixture: &Fixture, lab: &Lab, backend: &dyn Backend, local: &L
                 expected != PublicationStatus::Failed,
                 "{point}"
             );
+            if matches!(point, "git-capture-ref" | "complete") {
+                write_v3_publish_fixture(lab, record.id());
+            }
             let report = recover_after_inherited_lock(local, RESUME);
             if point == "done" {
                 assert!(report.operations.is_empty(), "{report:?}");
@@ -775,6 +809,12 @@ fn publish_matrix(fixture: &Fixture, lab: &Lab, backend: &dyn Backend, local: &L
                 record,
                 "{point}"
             );
+            if matches!(point, "intent" | "git-after-record-ref" | "native-record") {
+                local
+                    .verify_repository_capture(destination(), record.dataset(), record.id())
+                    .unwrap();
+            }
+            fs::write(lab.0.join("source/file"), PAYLOAD).unwrap();
             recover_clean(local, lab);
         }
     }
@@ -792,6 +832,7 @@ fn restore_matrix(fixture: &Fixture, lab: &Lab, local: &Local<'_>) {
         "restore-mkdir",
         "restore-reserved",
         "restored",
+        "restore-sealed",
         "materialized",
         "restore-rename",
         "moved",
@@ -851,6 +892,198 @@ fn restore_matrix(fixture: &Fixture, lab: &Lab, local: &Local<'_>) {
     }
 }
 
+fn register(local: &Local<'_>, id: RepositoryId) {
+    let backend = local.repository_backend(id).unwrap();
+    local
+        .register_repository(Registration {
+            id,
+            backend: backend.kind().into(),
+            locator: backend.locator().to_owned(),
+            endpoint: EndpointKind::Local,
+            executor: ExecutorKind::Direct,
+            label: None,
+            capabilities: backend.capabilities(),
+            fingerprint: backend.fingerprint().unwrap(),
+        })
+        .unwrap();
+}
+
+fn sealed_capture_replays_after_source_change(fixture: &Fixture) {
+    let lab = Lab::new();
+    let backend = (fixture.init)(&lab);
+    let local = open(&lab, [(destination(), backend.as_ref())]);
+    lab.crash("capture", "sealed");
+    let op = interrupted_capture(&lab);
+    let staged = Store::new(local.work(op.id).join("staged-store"), HASH);
+    let accepted = staged.get_capture(op.capture).unwrap();
+    let original = fs::read(seal::capture_dir(&staged, op.capture).unwrap().join("seal")).unwrap();
+    assert!(matches!(
+        local.publish_to(op.capture, destination(), &OsRandom),
+        Err(Error::Store(_))
+    ));
+    fs::write(lab.0.join("source/file"), b"changed after seal").unwrap();
+    let report = recover_after_inherited_lock(&local, RESUME);
+    assert!(
+        matches!(report.operations.as_slice(), [entry] if matches!(entry.action, RecoveryAction::CaptureCompleted))
+    );
+    assert_eq!(local.read_capture(op.capture).unwrap(), accepted);
+    assert_eq!(
+        fs::read(
+            seal::capture_dir(&local.store, op.capture)
+                .unwrap()
+                .join("seal")
+        )
+        .unwrap(),
+        original
+    );
+    let replay = local
+        .retry_capture(
+            op.id,
+            acquisition(&NoSpace, &OsClock, &mut OsNameResolver::default()),
+        )
+        .unwrap();
+    assert_eq!(replay, accepted.record);
+    local
+        .publish_to(op.capture, destination(), &OsRandom)
+        .unwrap();
+    local
+        .verify_repository_capture(destination(), op.dataset, op.capture)
+        .unwrap();
+}
+
+fn explicit_cancellation(fixture: &Fixture) {
+    let lab = Lab::new();
+    let backend = (fixture.init)(&lab);
+    let local = open(&lab, [(destination(), backend.as_ref())]);
+    register(&local, destination());
+    // A seal replacement alone is scratch until its digest is journaled.
+    lab.crash("capture", "seal-rename");
+    let before = interrupted_capture(&lab);
+    local.cancel_capture(before.capture).unwrap();
+    assert_eq!(local.find(before.id).unwrap().phase(), &Phase::Cancelled);
+    assert!(local.store.record_ids().unwrap().is_empty());
+    recover_clean(&local, &lab);
+
+    let record = lab.capture(&local);
+    let id = record.id();
+    select(&lab, &record);
+    let partial = if fixture.name == "restic" {
+        "native-pending-record"
+    } else {
+        fixture.orphan_phase
+    };
+    fixture.crash(&lab, "publish", partial);
+    assert_eq!(
+        status(&local, &record, destination()),
+        PublicationStatus::Partial
+    );
+    fixture.crash(&lab, "cancel", "cancel-store-rename");
+    let report = recover_after_inherited_lock(&local, RESUME);
+    assert!(
+        matches!(report.operations.as_slice(), [entry] if matches!(entry.action, RecoveryAction::CaptureCancelled))
+    );
+    local.cancel_capture(id).unwrap();
+    assert!(
+        local
+            .catalog(dataset())
+            .unwrap()
+            .record(record.id())
+            .is_none()
+    );
+    assert_eq!(
+        status(&local, &record, destination()),
+        PublicationStatus::Failed
+    );
+    assert_eq!(
+        local
+            .repository_presence(destination(), dataset(), record.id())
+            .unwrap(),
+        PairPresence {
+            complete: false,
+            record: false
+        }
+    );
+    recover_clean(&local, &lab);
+
+    let record = lab.capture(&local);
+    select(&lab, &record);
+    let marker = if fixture.name == "restic" {
+        "native-record"
+    } else {
+        "git-after-record-ref"
+    };
+    fixture.crash(&lab, "publish", marker);
+    let id = record.id();
+    assert_eq!(
+        status(&local, &record, destination()),
+        PublicationStatus::Partial
+    );
+    assert!(matches!(
+        local.cancel_capture(id),
+        Err(Error::CaptureAlreadyPublished { capture, destinations })
+            if capture == record.id() && destinations == [destination()]
+    ));
+    let report = recover_after_inherited_lock(&local, RESUME);
+    assert!(
+        matches!(report.operations.as_slice(), [entry] if matches!(entry.action, RecoveryAction::PublicationCompleted))
+    );
+    local.compact().unwrap();
+    assert!(matches!(
+        local.cancel_capture(id),
+        Err(Error::CaptureAlreadyPublished { .. })
+    ));
+    recover_clean(&local, &lab);
+}
+
+fn same_id_conflict(fixture: &Fixture) {
+    let lab = Lab::new();
+    let backend = (fixture.init)(&lab);
+    let local = open(&lab, [(destination(), backend.as_ref())]);
+    let record = lab.capture(&local);
+    local
+        .publish_to(record.id(), destination(), &OsRandom)
+        .unwrap();
+
+    let other = Lab::new();
+    let conflict = open(&other, [(destination(), backend.as_ref())]);
+    fs::write(
+        other.0.join("source/file"),
+        b"different payload for the same ID",
+    )
+    .unwrap();
+    let scan = scan_started(
+        &LinuxLive,
+        &other.0.join("source"),
+        &other.0,
+        &Options::default(),
+        &OsClock,
+        CaptureStart::recorded(record.id(), record.captured()),
+        &mut OsNameResolver::default(),
+    )
+    .unwrap();
+    let (bad, filesystem, capture) = scan.metadata(dataset(), Vec::new()).unwrap();
+    conflict
+        .store
+        .put_capture(&bad, &filesystem, Some(&capture))
+        .unwrap();
+    scan.spool
+        .retain(&conflict.store.payload_dir(record.id()), |_| {})
+        .unwrap();
+    assert!(matches!(
+        conflict.publish_to(record.id(), destination(), &OsRandom),
+        Err(Error::Backend(error)) if error.kind == ErrorKind::Integrity
+    ));
+    let wrong_target = other.0.join("output");
+    assert!(
+        matches!(backend.restore(&conflict, &record, &wrong_target), Err(Error::CaptureMismatch(id)) if id == record.id())
+    );
+    assert!(!wrong_target.exists());
+    local
+        .verify_repository_capture(destination(), record.dataset(), record.id())
+        .unwrap();
+    assert_eq!(backend.records(None), [record]);
+}
+
 fn interruption_matrix(fixture: &Fixture) {
     let lab = Lab::new();
     let backend = (fixture.init)(&lab);
@@ -858,6 +1091,9 @@ fn interruption_matrix(fixture: &Fixture) {
     publish_matrix(fixture, &lab, backend.as_ref(), &local);
     restore_matrix(fixture, &lab, &local);
     backend.verify_index(&lab, &local);
+    sealed_capture_replays_after_source_change(fixture);
+    explicit_cancellation(fixture);
+    same_id_conflict(fixture);
 }
 
 #[test]

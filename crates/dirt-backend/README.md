@@ -14,5 +14,12 @@ adapter validates the native grammar, checkpoint sequence and ownership
 before acting. The stable `ErrorKind` gives callers a backend-independent
 failure category, while the error source preserves native details.
 
+The coordinator binds a publication to a `SealDigest` before handing
+`SealedCapture` to an adapter. Adapters verify the canonical record, part
+digests and payload lengths and hashes against that seal before native writes.
+`cancellation_state` inventories native commitment and identifies an owned
+orphan without resuming publication. The coordinator authorizes any cleanup
+through the existing exact-locator operation.
+
 See the [architecture dependency diagram](../../ARCHITECTURE.md#local-operations-and-recovery)
 and the [coordinator guide](../dirt-local/README.md).

@@ -266,6 +266,13 @@ impl Repository {
         let (record, filesystem, capture) = input;
         let key = refs::Key(record.dataset(), record.id());
         let guard = self.lock()?;
+        if self
+            .inventory()?
+            .keys()
+            .any(|(existing, _)| existing.1 == key.1 && existing.0 != key.0)
+        {
+            return Err(Error::Conflict);
+        }
         let pair = self.pair(key)?;
         let stage = Scratch::new(scratch)?;
         let encoded = objects::encoded(record)?;

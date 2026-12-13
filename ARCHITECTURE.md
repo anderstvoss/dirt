@@ -81,9 +81,12 @@ See [issue #72](https://github.com/anderstvoss/dirt/issues/72).
 
 The Linux [local coordinator](crates/dirt-local/README.md) owns a caller-supplied
 state directory. It journals capture intent before acquisition and carries the
-same capture ID and time through a caller-authorized retry. It commits a verified
-metadata record, parts and independent file data as one local store directory.
-Store records alone rebuild the history catalog.
+same capture ID and reservation time through a caller-authorized retry.
+Each acquisition journals its ancestry and options. The portable provenance
+records the accepted acquisition's start and end. The coordinator syncs the
+canonical record, part bundles, payloads and seal in private scratch before
+appending the seal digest. Recovery installs that exact object set by
+no-replace directory rename. Store records alone rebuild the history catalog.
 
 The installation registry associates a stable logical repository ID with its
 backend kind, native locator, endpoint, executor, capabilities and binding
@@ -107,19 +110,28 @@ flowchart LR
     contract --> restic[dirt-restic]
 ```
 
-The coordinator selects and locks a repository, checks authorization, and
-records durable progress. Adapters implement publication, record-only
-listing, presence, verified retrieval, native recovery and exact orphan
-cleanup. Journal v3 carries adapter-tagged, versioned recovery payloads.
-The journal reader maps earlier v1 and v2 lines into the same model.
+The coordinator selects an authorized repository, serializes publication and
+cancellation under the capture dataset's lock, and records durable progress.
+Adapters implement publication, record-only listing, presence, verified
+retrieval, native recovery and exact orphan cleanup. Journal v4 binds
+publication intent to the seal digest and carries the adapter's versioned
+recovery payload separately. The reader still supports v1 through v3.
+Legacy intents can adopt a seal from their verified retained store objects.
 The bound adapter validates its payload and checkpoint sequence before native
 work. Invalid pending payloads appear as typed recovery failures and remain
 available for inspection after compaction. The CI dependency check follows
 normal Cargo edges from `dirt-local` across every feature and target.
 
-Both adapters retrieve logical capture objects into private sibling staging.
-The coordinator then materializes from the manifest, verifies the tree and
-installs it atomically. Installation defaults to an absent destination and
+Explicit cancellation checks all registered destinations for record markers
+before removing authorized unpublished objects and the local candidate.
+An unavailable destination, foreign native state or a local descendant can
+block cancellation. A native marker commits the capture in its repository,
+including interrupted publication before the journal acknowledges the marker.
+Placement satisfaction is tracked separately from the seal and native commit.
+
+Both adapters retrieve verified logical objects into private sibling staging.
+The coordinator binds those objects to a restore seal before materializing
+from the manifest, verifying the tree and installing it atomically. Installation defaults to an absent destination and
 requires explicit permission to replace an empty directory. Recovery records
 the move before verifying the installed tree and reports any device creation
 denials recorded during staging. Linux ext4 conformance tests exercise both

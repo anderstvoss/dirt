@@ -51,7 +51,7 @@ fn unix_timestamp(time: SystemTime) -> Timestamp {
     }
 }
 
-/// Identity and time for a new capture, sampled before acquiring its source.
+/// Identity and reservation time for a new capture.
 #[derive(Clone, Copy, Debug)]
 pub struct CaptureStart {
     id: CaptureId,
@@ -59,7 +59,7 @@ pub struct CaptureStart {
 }
 
 impl CaptureStart {
-    /// Generate a v4 ID, then read the clock immediately before source acquisition.
+    /// Generate a v4 ID and sample its reservation time.
     ///
     /// # Errors
     ///
@@ -72,7 +72,7 @@ impl CaptureStart {
         })
     }
 
-    /// Reconstructs a previously recorded acquisition start.
+    /// Reconstructs a previously journaled capture reservation.
     #[must_use]
     pub const fn recorded(id: CaptureId, captured: Timestamp) -> Self {
         Self { id, captured }

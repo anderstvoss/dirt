@@ -7,9 +7,10 @@ use std::{
 };
 
 use dirt_backend::{
-    BackendError, Capability, CaptureInput, CaptureKey, Checkpoint, ErrorKind, NativeLocator,
+    BackendError, CancellationState, Capability, CaptureKey, Checkpoint, ErrorKind, NativeLocator,
     PairPresence, Pending, Publication, PublicationJournal, PublicationRecovery, PublicationStatus,
-    RecoveryMode, RecoveryPayload, RepositoryBackend, Result, Scope, VerifiedCapture,
+    RecoveryMode, RecoveryPayload, RepositoryBackend, Result, Scope, SealedCapture,
+    VerifiedCapture,
 };
 use dirt_capture::verify_tree::Report;
 use dirt_core::{
@@ -40,11 +41,12 @@ impl From<Error> for BackendError {
             },
             Error::Missing => ErrorKind::NotFound,
             Error::StaleLock(_) => ErrorKind::Busy,
-            Error::Conflict | Error::DestinationOccupied => ErrorKind::Unauthorized,
+            Error::DestinationOccupied => ErrorKind::Unauthorized,
             Error::UnsupportedVersion(_)
             | Error::UnsupportedRepository
             | Error::UnsupportedTimestamp(_) => ErrorKind::Unsupported,
-            Error::Protocol(_)
+            Error::Conflict
+            | Error::Protocol(_)
             | Error::Corruption(_)
             | Error::Layout(_)
             | Error::RestoreDifference(_) => ErrorKind::Integrity,
@@ -319,9 +321,10 @@ impl RepositoryBackend for GitDestination<'_> {
         &self,
         scope: Scope<'_>,
         payload: &RecoveryPayload,
-        capture: &CaptureInput,
+        capture: &SealedCapture,
         journal: &mut dyn PublicationJournal,
     ) -> Result<Publication> {
+        capture.verify()?;
         self.check_publication(payload, journal.checkpoints())?;
         let dataset = capture.record.dataset();
         let id = capture.record.id();
@@ -393,7 +396,7 @@ impl RepositoryBackend for GitDestination<'_> {
         &self,
         scope: Scope<'_>,
         pending: Pending<'_>,
-        capture: &mut dyn FnMut() -> Result<CaptureInput>,
+        capture: &mut dyn FnMut() -> Result<SealedCapture>,
         mode: RecoveryMode,
         journal: &mut dyn PublicationJournal,
     ) -> Result<PublicationRecovery> {
@@ -417,6 +420,43 @@ impl RepositoryBackend for GitDestination<'_> {
         }
         self.publish(scope, pending.payload, &capture()?, journal)?;
         Ok(PublicationRecovery::Completed)
+    }
+
+    fn cancellation_state(
+        &self,
+        _scope: Scope<'_>,
+        key: CaptureKey,
+        pending: Option<Pending<'_>>,
+    ) -> Result<CancellationState> {
+        let mut presence = PairPresence {
+            complete: false,
+            record: false,
+        };
+        for ((native, role), _) in self.repository.inventory()? {
+            if native.1 == key.capture {
+                match role {
+                    crate::refs::Role::Complete => presence.complete = true,
+                    crate::refs::Role::Record => presence.record = true,
+                }
+            }
+        }
+        let mut orphan = None;
+        if !presence.record
+            && let Some(pending) = pending
+        {
+            self.check_publication(pending.payload, pending.checkpoints)?;
+            let refs = self.repository.capture_refs(key.dataset, key.capture)?;
+            let owned = object(pending.checkpoints, "git-complete");
+            if let Some(oid) = refs.complete {
+                if owned.as_ref() != Some(&oid) {
+                    return Err(forbidden());
+                }
+                orphan = Some(locator(&oid)?);
+            } else if let Some(oid) = object(pending.checkpoints, "git-delete") {
+                orphan = Some(locator(&oid)?);
+            }
+        }
+        Ok(CancellationState { presence, orphan })
     }
 
     fn cleanup(

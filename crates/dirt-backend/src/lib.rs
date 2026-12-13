@@ -2,12 +2,14 @@
 #![forbid(unsafe_code)]
 #![cfg(target_os = "linux")]
 
-use dirt_capture::{PayloadSpool, level2::CheckedParts, verify_tree::Report};
+mod seal;
+pub use seal::{CaptureSeal, SealDigest, SealedCapture};
+
+use dirt_capture::{level2::CheckedParts, verify_tree::Report};
 use dirt_core::{
     graph::CaptureRecord,
     identity::{CaptureId, DatasetId, RepositoryId},
     manifest::EntryPath,
-    part::Part,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -282,11 +284,10 @@ pub struct Pending<'a> {
     pub checkpoints: &'a [Checkpoint],
 }
 
-pub struct CaptureInput {
-    pub record: CaptureRecord,
-    pub filesystem: Part,
-    pub capture: Option<Part>,
-    pub spool: PayloadSpool,
+/// Native marker and unpublished object inventory for explicit cancellation.
+pub struct CancellationState {
+    pub presence: PairPresence,
+    pub orphan: Option<NativeLocator>,
 }
 
 /// Durable native progress supplied by the operation coordinator.
@@ -332,7 +333,7 @@ pub trait RepositoryBackend {
         &self,
         scope: Scope<'_>,
         payload: &RecoveryPayload,
-        capture: &CaptureInput,
+        capture: &SealedCapture,
         journal: &mut dyn PublicationJournal,
     ) -> Result<Publication>;
     /// # Errors
@@ -341,10 +342,26 @@ pub trait RepositoryBackend {
         &self,
         scope: Scope<'_>,
         pending: Pending<'_>,
-        capture: &mut dyn FnMut() -> Result<CaptureInput>,
+        capture: &mut dyn FnMut() -> Result<SealedCapture>,
         mode: RecoveryMode,
         journal: &mut dyn PublicationJournal,
     ) -> Result<PublicationRecovery>;
+    /// Inspects native state without resuming publication or deleting anything.
+    ///
+    /// # Errors
+    /// Fails when native commitment or orphan ownership cannot be determined.
+    fn cancellation_state(
+        &self,
+        _scope: Scope<'_>,
+        key: CaptureKey,
+        _pending: Option<Pending<'_>>,
+    ) -> Result<CancellationState> {
+        Ok(CancellationState {
+            presence: self.presence(key)?,
+            orphan: None,
+        })
+    }
+
     /// # Errors
     /// Fails when the exact locator is no longer an owned unpublished object.
     fn cleanup(

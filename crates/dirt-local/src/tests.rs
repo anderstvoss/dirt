@@ -254,6 +254,32 @@ fn child_restic(lab: &Lab, action: &str) {
     }
 }
 
+const CAPTURE_INTERRUPTION_POINTS: &[(&str, bool)] = &[
+    ("intent", false),
+    ("journal-write", false),
+    ("journal-sync", false),
+    ("acquiring", false),
+    ("acquisition-reported", false),
+    ("acquired", false),
+    ("validated", false),
+    ("store-staged", false),
+    ("payload-write", false),
+    ("payload-sync", false),
+    ("payload-rename", false),
+    ("payload-retained", false),
+    ("seal-write", false),
+    ("seal-sync", false),
+    ("seal-rename", false),
+    ("sealed-journal-torn", false),
+    ("sealed-journal-write", true),
+    ("sealed-journal-sync", true),
+    ("sealed", true),
+    ("store-rename", true),
+    ("store-installed", true),
+    ("store-published", true),
+    ("done", true),
+];
+
 #[test]
 fn capture_crash_matrix_and_stable_retry() {
     struct Later;
@@ -265,22 +291,7 @@ fn capture_crash_matrix_and_stable_retry() {
             }
         }
     }
-    for (point, committed) in [
-        ("intent", false),
-        ("journal-write", false),
-        ("journal-sync", false),
-        ("acquired", false),
-        ("validated", false),
-        ("store-staged", false),
-        ("payload-write", false),
-        ("payload-sync", false),
-        ("payload-rename", false),
-        ("payload-retained", false),
-        ("store-rename", true),
-        ("store-installed", true),
-        ("store-published", true),
-        ("done", true),
-    ] {
+    for &(point, committed) in CAPTURE_INTERRUPTION_POINTS {
         let lab = Lab::new();
         lab.crash("capture", point);
         let op = interrupted_capture(&lab);
@@ -489,9 +500,9 @@ fn concurrent_processes_keep_dataset_phases_contiguous() {
         .lines()
         .map(|line| line.split(' ').nth(2).unwrap())
         .collect();
-    assert_eq!(operations.len(), 30);
+    assert_eq!(operations.len(), 42);
     assert_eq!(operations.iter().collect::<BTreeSet<_>>().len(), 6);
-    for group in operations.chunks_exact(5) {
+    for group in operations.chunks_exact(7) {
         assert!(group.iter().all(|id| id == &group[0]));
     }
     lab.assert_work_empty();
@@ -529,7 +540,13 @@ fn catalog_repair_and_compaction_survive_atomic_replace_boundaries() {
         assert_eq!(local.store.record_ids().unwrap(), [record.id()]);
     }
     let log = Journal::lock(&local.root).unwrap().read().unwrap();
-    assert_eq!(log.operations.keys().copied().collect::<Vec<_>>(), [op]);
+    assert_eq!(log.operations.len(), 2);
+    assert!(log.operations.contains_key(&op));
+    assert!(
+        log.operations
+            .values()
+            .any(|op| op.capture == record.id() && op.seal().is_some())
+    );
 }
 
 #[test]
@@ -630,6 +647,115 @@ fn staging_exhaustion_leaves_a_retryable_intent() {
         )
         .unwrap();
     assert_eq!(retry.id(), entry.capture);
+}
+
+#[test]
+fn retry_provenance_records_changed_options_and_reservation_separately() {
+    struct Later;
+    impl Clock for Later {
+        fn now(&self) -> Timestamp {
+            Timestamp {
+                seconds: 2_000_000_000,
+                nanoseconds: 42,
+            }
+        }
+    }
+
+    let lab = Lab::new();
+    let (local, _) = lab.open();
+    let parent = lab.capture(&local);
+    lab.crash("capture", "acquiring");
+    let report = recover_after_inherited_lock(&local, RESUME);
+    let [entry] = report.operations.as_slice() else {
+        panic!("{report:?}")
+    };
+    let RecoveryAction::CaptureRetryable(reservation) = entry.action else {
+        panic!("{entry:?}")
+    };
+    let mut resolver = OsNameResolver::default();
+    let options = Options {
+        exclusions: dirt_capture::Exclusions::exact([b"file"]).unwrap(),
+        retries: 0,
+        ..Options::default()
+    };
+    let record = local
+        .retry_capture(
+            entry.operation,
+            Acquisition {
+                provider: &LinuxLive,
+                options: &options,
+                clock: &Later,
+                resolver: &mut resolver,
+                parents: vec![parent.id()],
+            },
+        )
+        .unwrap();
+
+    assert_eq!(record.captured(), reservation.captured());
+    assert_eq!(record.parents(), [parent.id()]);
+    let capture = local.read_capture(record.id()).unwrap();
+    let provenance = capture.metadata.provenance.unwrap();
+    assert_eq!(provenance.started, Later.now());
+    assert_eq!(provenance.finished, Later.now());
+    assert_eq!(
+        &provenance.exclusions,
+        &options.exclusions.paths().cloned().collect()
+    );
+    let journal = fs::read_to_string(lab.journal()).unwrap();
+    let contexts: Vec<_> = journal
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<_> = line.split(' ').collect();
+            (fields[2] == entry.operation.to_string() && fields[8] == "acquiring")
+                .then(|| String::from_utf8(journal::unhex(fields[9]).unwrap()).unwrap())
+        })
+        .collect();
+    assert_eq!(
+        contexts,
+        [
+            "retries 2\nnames exact-bytes false\nparents\n".to_owned(),
+            format!(
+                "retries 0\nnames exact-bytes false\nparents {}\nexclude 66696c65\n",
+                parent.id()
+            ),
+        ]
+    );
+    assert!(matches!(
+        local.cancel_capture(parent.id()),
+        Err(Error::CaptureReferenced { capture, child }) if capture == parent.id() && child == record.id()
+    ));
+}
+
+#[test]
+fn a_new_capture_cannot_replace_an_existing_store_identity() {
+    struct Collision;
+    impl RandomSource for Collision {
+        fn fill(&self, bytes: &mut [u8]) -> Result<(), PlatformError> {
+            bytes.fill(17);
+            Ok(())
+        }
+    }
+
+    let lab = Lab::new();
+    let (local, _) = lab.open();
+    let record = local
+        .capture(
+            dataset(),
+            &lab.0.join("source"),
+            &Collision,
+            acquisition(&LinuxLive, &OsClock, &mut OsNameResolver::default()),
+        )
+        .unwrap();
+    fs::write(lab.0.join("source/file"), b"changed same-ID source").unwrap();
+    let attempt = local.capture(
+        dataset(),
+        &lab.0.join("source"),
+        &Collision,
+        acquisition(&LinuxLive, &OsClock, &mut OsNameResolver::default()),
+    );
+    assert!(matches!(attempt, Err(Error::CaptureMismatch(id)) if id == record.id()));
+    assert_eq!(local.read_capture(record.id()).unwrap().record, record);
+    lab.assert_work_empty();
 }
 
 fn verify_destination_indexes(lab: &Lab, local: &Local<'_>, backend: &Repository) {

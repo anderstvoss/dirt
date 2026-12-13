@@ -76,10 +76,10 @@ backends consume it. The Restic adapter verifies the staged blobs before
 backup and again after readback.
 
 `Scanned::metadata` returns the record and both metadata parts for local
-storage or Restic publication. The record keeps the original capture start
+storage or Restic publication. The record keeps the capture reservation time
 and full-state digest. The `filesystem` part contains the manifest and
 observations. The `capture` part stores provenance with the successful
-attempt's interval, the number of attempts, declared exclusions and the
+attempt's start and end, the number of attempts for that acquisition, declared exclusions and the
 successful attempt's limits. Paths in provenance are capture-relative.
 
 The in-memory report includes overall and per-attempt intervals, detected

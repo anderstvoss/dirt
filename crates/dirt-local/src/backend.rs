@@ -5,10 +5,9 @@ use std::{
 };
 
 use dirt_backend::{
-    BackendError, CaptureInput, CaptureKey, Checkpoint, ErrorKind, Pending, PublicationJournal,
+    BackendError, CaptureKey, Checkpoint, ErrorKind, Pending, PublicationJournal,
     PublicationRecovery, Scope,
 };
-use dirt_capture::PayloadSpool;
 use dirt_core::{
     graph::CaptureRecord,
     identity::{CaptureId, DatasetId, RepositoryId},
@@ -37,7 +36,12 @@ struct Progress<'a, 'b> {
 }
 
 fn coordinator_error(error: Error) -> BackendError {
-    BackendError::new(ErrorKind::NativeFailure, error.to_string()).with_source(error)
+    let kind = match &error {
+        Error::Backend(error) => error.kind,
+        Error::CaptureMismatch(_) | Error::Store(_) => ErrorKind::Integrity,
+        _ => ErrorKind::NativeFailure,
+    };
+    BackendError::new(kind, error.to_string()).with_source(error)
 }
 
 impl PublicationJournal for Progress<'_, '_> {
@@ -96,19 +100,6 @@ impl Local<'_> {
         Ok(work)
     }
 
-    fn publication_input(&self, key: CaptureKey) -> Result<CaptureInput, Error> {
-        let stored = self.read_capture(key.capture)?;
-        if stored.record.dataset() != key.dataset {
-            return Err(Error::CaptureMismatch(key.capture));
-        }
-        Ok(CaptureInput {
-            record: stored.record,
-            filesystem: stored.filesystem,
-            capture: stored.capture,
-            spool: PayloadSpool::retained(self.store.payload_dir(key.capture)),
-        })
-    }
-
     /// Publishes to one explicitly selected repository.
     ///
     /// # Errors
@@ -119,14 +110,11 @@ impl Local<'_> {
         destination: RepositoryId,
         random: &dyn RandomSource,
     ) -> Result<Publication, Error> {
-        let stored = self.read_capture(capture)?;
-        let dataset = stored.record.dataset();
-        let input = CaptureInput {
-            record: stored.record,
-            filesystem: stored.filesystem,
-            capture: stored.capture,
-            spool: PayloadSpool::retained(self.store.payload_dir(capture)),
-        };
+        let dataset = self.store.get_record(capture)?.dataset();
+        let key = CaptureKey { dataset, capture };
+        let lock = self.capture_lock(dataset, true)?;
+        let expected = self.capture_seal_for_publication(key)?;
+        let input = self.publication_input(key, expected.as_ref())?;
         let backend = self.repository_backend(destination)?;
         let recovery = backend.prepare_publish()?;
         let mut op = Operation::new(
@@ -136,9 +124,9 @@ impl Local<'_> {
             Intent::Publish {
                 destination,
                 recovery: recovery.clone(),
+                seal: Some(input.expected.clone()),
             },
         );
-        let lock = self.operation_lock(&op, true)?;
         self.begin_transfer(&op)?;
         let state = self.destination_state(destination);
         ensure_private_dir(&state)?;
@@ -168,6 +156,7 @@ impl Local<'_> {
         let Intent::Publish {
             destination,
             recovery,
+            ..
         } = op.intent.clone()
         else {
             return Err(Error::InvalidTransition(op.id));
@@ -190,6 +179,20 @@ impl Local<'_> {
             dataset: op.dataset,
             capture: op.capture,
         };
+        let original = self.capture_seal_for_publication(key)?;
+        let mut legacy_input = None;
+        if op.seal().is_none() {
+            let input = self.publication_input(key, original.as_ref())?;
+            self.advance(op, Phase::PublicationBound(input.expected.clone()))?;
+            legacy_input = Some(input);
+        }
+        let expected = op
+            .seal()
+            .cloned()
+            .ok_or(Error::CaptureMismatch(op.capture))?;
+        if original.is_some_and(|original| original != expected) {
+            return Err(Error::CaptureMismatch(op.capture));
+        }
         let checkpoints = op.native_checkpoints();
         let pending = Pending {
             key,
@@ -204,7 +207,12 @@ impl Local<'_> {
         let outcome = backend.recover(
             scope,
             pending,
-            &mut || self.publication_input(key).map_err(coordinator_error),
+            &mut || match legacy_input.take() {
+                Some(input) => Ok(input),
+                None => self
+                    .publication_input(key, Some(&expected))
+                    .map_err(coordinator_error),
+            },
             mode,
             &mut progress,
         )?;
@@ -236,9 +244,20 @@ impl Local<'_> {
         let op = self.find(operation)?;
         let lock = self.operation_lock(&op, true)?;
         let mut op = self.find(operation)?;
+        self.cleanup_publication(&mut op, &lock, locator)
+    }
+
+    pub(super) fn cleanup_publication(
+        &self,
+        op: &mut Operation,
+        lock: &File,
+        locator: &NativeLocator,
+    ) -> Result<(), Error> {
+        let operation = op.id;
         let Intent::Publish {
             destination,
             recovery,
+            ..
         } = op.intent.clone()
         else {
             return Err(Error::InvalidTransition(operation));
@@ -260,7 +279,7 @@ impl Local<'_> {
         let scope = Scope {
             state: &state,
             work: &work,
-            lock: Some(&lock),
+            lock: Some(lock),
         };
         let checkpoints = op.native_checkpoints();
         let key = CaptureKey {
@@ -274,12 +293,12 @@ impl Local<'_> {
         };
         let mut progress = Progress {
             local: self,
-            operation: &mut op,
+            operation: op,
             checkpoints: checkpoints.clone(),
         };
         backend.cleanup(scope, pending, locator, &mut progress)?;
         durable::remove_stage(&work)?;
-        self.advance(&mut op, Phase::Forgotten)
+        self.advance(op, Phase::Forgotten)
     }
 
     /// Reports native publication presence and the local completion state.
@@ -371,8 +390,7 @@ impl Local<'_> {
         dataset: DatasetId,
         capture: CaptureId,
     ) -> Result<(), Error> {
-        let journal = Journal::lock(&self.root)?;
-        self.check_registration(&journal, id, Some(Capability::Verify))?;
+        self.check_registration(&Journal::lock(&self.root)?, id, Some(Capability::Verify))?;
         let path = self.work(OperationId(new_capture_id(&OsRandom)?));
         durable::private_dir(&path)?;
         let _scratch = Scratch(&path);
@@ -385,10 +403,11 @@ impl Local<'_> {
             work: &path,
             lock: None,
         };
-        let (record, _) = backend.retrieve(scope, &binding, key, &path.join("native"))?;
+        let (record, checked) = backend.retrieve(scope, &binding, key, &path.join("native"))?;
         if record.id() != capture || record.dataset() != dataset {
             return Err(Error::CaptureMismatch(capture));
         }
+        self.bind_restore_objects(&record, &checked)?;
         Ok(())
     }
 }
