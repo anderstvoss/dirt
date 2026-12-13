@@ -1,6 +1,8 @@
 # Changelog
 
 ## Unreleased
+
+- Seal each capture's canonical record, metadata and payloads in the local store before publication. Journal v4 binds Git and Restic replay to the seal, supports explicit cancellation of unpublished captures, and separates reservation time from acquisition provenance.
 - Move the repository contract below the adapters in `dirt-backend`. Bind Git and Restic through one coordinator API and validate legacy recovery payloads in their owning adapters.
 - Persist logical repository registrations with verified bindings and explicit capabilities. Share restore materialization across Git and Restic, require explicit empty-target replacement, and replay v1 and v2 journal lines with the v3 writer.
 - Run the Linux opt-in matrix in parallel shards while preserving the required check names and exact inventory, pass counts and real-root cases.

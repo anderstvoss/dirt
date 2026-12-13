@@ -6,9 +6,10 @@ use std::{
 };
 
 use dirt_backend::{
-    BackendError, Capability, CaptureInput, CaptureKey, Checkpoint, ErrorKind, NativeLocator,
+    BackendError, CancellationState, Capability, CaptureKey, Checkpoint, ErrorKind, NativeLocator,
     PairPresence, Pending, Publication, PublicationJournal, PublicationRecovery, PublicationStatus,
-    RecoveryMode, RecoveryPayload, RepositoryBackend, Result, Scope, VerifiedCapture,
+    RecoveryMode, RecoveryPayload, RepositoryBackend, Result, Scope, SealedCapture,
+    VerifiedCapture,
 };
 use dirt_core::{
     graph::CaptureRecord,
@@ -247,9 +248,10 @@ impl RepositoryBackend for &Repository {
         &self,
         scope: Scope<'_>,
         payload: &RecoveryPayload,
-        capture: &CaptureInput,
+        capture: &SealedCapture,
         journal: &mut dyn PublicationJournal,
     ) -> Result<Publication> {
+        capture.verify()?;
         let (repository, tokens) = decode(payload)?;
         validate(journal.checkpoints())?;
         Repository::bind_publication(scope, &repository, journal)?;
@@ -291,7 +293,7 @@ impl RepositoryBackend for &Repository {
         &self,
         scope: Scope<'_>,
         pending: Pending<'_>,
-        capture: &mut dyn FnMut() -> Result<CaptureInput>,
+        capture: &mut dyn FnMut() -> Result<SealedCapture>,
         mode: RecoveryMode,
         journal: &mut dyn PublicationJournal,
     ) -> Result<PublicationRecovery> {
@@ -324,6 +326,42 @@ impl RepositoryBackend for &Repository {
         }
         RepositoryBackend::publish(self, scope, pending.payload, &capture()?, journal)?;
         Ok(PublicationRecovery::Completed)
+    }
+
+    fn cancellation_state(
+        &self,
+        scope: Scope<'_>,
+        key: CaptureKey,
+        pending: Option<Pending<'_>>,
+    ) -> Result<CancellationState> {
+        let backend = self.scoped(scope)?;
+        let repository = self.fingerprint()?;
+        let repository = SnapshotId::parse(&repository).ok_or_else(invalid)?;
+        let (complete, record, indexed) = backend
+            .publication_presence(&repository, key.capture)?
+            .value;
+        let mut orphan = None;
+        if !(record || indexed)
+            && let Some(pending) = pending
+        {
+            let (bound, tokens) = decode(pending.payload)?;
+            validate(pending.checkpoints)?;
+            if bound != repository {
+                return Err(invalid());
+            }
+            let snapshot = backend
+                .unpublished_candidate(&repository, key.capture, key.dataset, &tokens)?
+                .value
+                .or_else(|| recorded_snapshot(pending.checkpoints, "forget"));
+            orphan = snapshot.as_ref().map(locator).transpose()?;
+        }
+        Ok(CancellationState {
+            presence: PairPresence {
+                complete,
+                record: record || indexed,
+            },
+            orphan,
+        })
     }
 
     fn cleanup(

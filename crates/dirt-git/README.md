@@ -24,6 +24,11 @@ takes explicitly supplied transfer targets. For a new registry-backed
 publication, supply an empty transfer map. The adapter owns the Git
 checkpoint sequence and the codec for its legacy v2 and v3 recovery data.
 
+The coordinator passes a verified seal digest with each publication.
+A conflicting capture ID is an integrity error. Cancellation checks for
+the record ref, including an interrupted operation that has already written
+it. An unpublished capture ref can be removed through the exact orphan path.
+
 ## Stored fields
 
 | Field | Value and check |

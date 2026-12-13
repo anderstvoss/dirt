@@ -134,11 +134,11 @@ is the capture's base, and repeated IDs are invalid. The catalog checks
 relationships once the referenced records are available. The state field is
 the verification digest of `entries`.
 
-The `captured` field is the logical source of capture time. It records when
-source acquisition starts at the full precision available from the clock.
-The manifest describes the acquired state at or after that time. The field
-is required in the still-unfrozen v1 grammar. The format version stays at 1
-because earlier v1 records existed only as test fixtures.
+The `captured` field records the capture reservation time at the full precision
+available from the clock. It is sampled when the capture ID is reserved and
+stays fixed across acquisition retries. The accepted acquisition interval
+appears in the capture provenance. The field is required in the unfrozen v1
+grammar.
 
 ```text
 dirt-record 1
@@ -202,8 +202,12 @@ finished TIMESTAMP
 
 The provider is `linux-live`. Consistency is `live-mutation-detected` or
 `filesystem-snapshot`. The attempt count includes the successful attempt and
-is a positive canonical decimal u16. Both timestamps refer to the successful
-attempt and use the same UTC syntax as `captured` in the record.
+is a positive canonical decimal u16. The count covers whole-view attempts
+within the acquisition that supplied this provenance. `started` and
+`finished` are the accepted attempt's acquisition start and end, respectively.
+They use the same UTC syntax as the record's reservation time. The local
+coordinator journals the configuration and available timing for each explicit
+retry separately from this portable provenance.
 
 Write zero or more `exclude PATH` lines next, in strictly increasing
 manifest path order. Write zero or more of the following `limit` rows after

@@ -362,8 +362,8 @@ fn scan_impl(
     let mut report = CaptureReport {
         provider: provider.capabilities(),
         id: start.id(),
-        started: start.captured(),
-        finished: start.captured(),
+        started: first_attempt,
+        finished: first_attempt,
         attempts: Vec::new(),
         exclusions: options.exclusions.clone(),
         limits: BTreeSet::from([
@@ -384,7 +384,7 @@ fn scan_impl(
             } else {
                 clock.now()
             },
-            finished: start.captured(),
+            finished: first_attempt,
             changed: BTreeSet::new(),
             failures: Vec::new(),
             estimated_staging_bytes: None,

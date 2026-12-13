@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use dirt_backend::{Checkpoint, RecoveryPayload};
+use dirt_backend::{Checkpoint, RecoveryPayload, SealDigest};
 use dirt_core::{
     hash::HashAlgorithm,
     identity::{CaptureId, DatasetId, RepositoryId},
@@ -27,6 +27,7 @@ pub(crate) enum Intent {
     Publish {
         destination: RepositoryId,
         recovery: RecoveryPayload,
+        seal: Option<SealDigest>,
     },
     Restore {
         destination: PathBuf,
@@ -81,11 +82,18 @@ fn envelope(payload: &RecoveryPayload, restore: bool) -> String {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Phase {
     Intent,
+    Acquiring(String),
+    AcquisitionReported(String),
     Acquired,
     Validated,
+    Sealed(SealDigest),
+    PublicationBound(SealDigest),
+    CaptureCancelling,
+    CaptureDiscarding,
     StorePublished,
     Native(Checkpoint),
     Restored,
+    RestoreSealed(SealDigest),
     Materialized(BTreeSet<EntryPath>),
     Moved,
     RolledBack,
@@ -100,10 +108,19 @@ impl Phase {
         use std::borrow::Cow::Borrowed;
         match self {
             Self::Intent => ("intent", Borrowed("-")),
+            Self::Acquiring(context) => ("acquiring", hex(context.as_bytes()).into()),
+            Self::AcquisitionReported(report) => {
+                ("acquisition-reported", hex(report.as_bytes()).into())
+            }
+            Self::Sealed(digest) => ("sealed", digest.to_string().into()),
+            Self::PublicationBound(digest) => ("publication-bound", digest.to_string().into()),
+            Self::CaptureCancelling => ("capture-cancelling", Borrowed("-")),
+            Self::CaptureDiscarding => ("capture-discarding", Borrowed("-")),
             Self::Acquired => ("acquired", Borrowed("-")),
             Self::Validated => ("validated", Borrowed("-")),
             Self::StorePublished => ("store-published", Borrowed("-")),
             Self::Native(point) => (point.name(), Borrowed(point.detail())),
+            Self::RestoreSealed(digest) => ("restore-sealed", digest.to_string().into()),
             Self::Restored => ("restored", Borrowed("-")),
             Self::Materialized(paths) if paths.is_empty() => ("materialized", Borrowed("-")),
             Self::Materialized(paths) => {
@@ -125,9 +142,18 @@ impl Phase {
     fn parse(name: &str, detail: &str) -> Option<Self> {
         Some(match (name, detail) {
             ("intent", "-") => Self::Intent,
+            ("acquiring", context) => Self::Acquiring(String::from_utf8(unhex(context)?).ok()?),
+            ("acquisition-reported", report) => {
+                Self::AcquisitionReported(String::from_utf8(unhex(report)?).ok()?)
+            }
+            ("sealed", digest) => Self::Sealed(digest.parse().ok()?),
+            ("publication-bound", digest) => Self::PublicationBound(digest.parse().ok()?),
+            ("capture-cancelling", "-") => Self::CaptureCancelling,
+            ("capture-discarding", "-") => Self::CaptureDiscarding,
             ("acquired", "-") => Self::Acquired,
             ("validated", "-") => Self::Validated,
             ("store-published", "-") => Self::StorePublished,
+            ("restore-sealed", digest) => Self::RestoreSealed(digest.parse().ok()?),
             ("restored", "-") => Self::Restored,
             ("materialized", "-") => Self::Materialized(BTreeSet::new()),
             ("materialized", paths) => Self::Materialized(
@@ -189,6 +215,27 @@ impl Operation {
         self.phases.last().unwrap_or(&Phase::Intent)
     }
 
+    pub(super) fn seal(&self) -> Option<&SealDigest> {
+        if let Intent::Publish {
+            seal: Some(seal), ..
+        } = &self.intent
+        {
+            return Some(seal);
+        }
+        self.phases.iter().find_map(|phase| match phase {
+            Phase::Sealed(seal) | Phase::PublicationBound(seal) | Phase::RestoreSealed(seal) => {
+                Some(seal)
+            }
+            _ => None,
+        })
+    }
+
+    pub(super) fn retained(&self) -> bool {
+        !self.phase().terminal()
+            || (matches!(self.intent, Intent::Publish { .. }) && self.phase() == &Phase::Done)
+            || (matches!(self.intent, Intent::Capture { .. }) && self.seal().is_some())
+    }
+
     pub(super) fn denied_devices(&self) -> Option<&BTreeSet<EntryPath>> {
         self.phases.iter().find_map(|phase| match phase {
             Phase::Materialized(paths) => Some(paths),
@@ -208,42 +255,67 @@ impl Operation {
 
     fn transition(&self, next: &Phase) -> bool {
         use Phase::{
-            Acquired, Cancelled, Done, Intent, Materialized, Moved, RestoreAborting, Restored,
-            RolledBack, StorePublished, Validated,
+            Acquired, Acquiring, AcquisitionReported, Cancelled, CaptureCancelling,
+            CaptureDiscarding, Done, Intent, Materialized, Moved, PublicationBound,
+            RestoreAborting, RestoreSealed, Restored, RolledBack, Sealed, StorePublished,
+            Validated,
         };
         match &self.intent {
             self::Intent::Capture { .. } => matches!(
                 (self.phase(), next),
                 (RolledBack, Intent)
-                    | (Intent, Acquired)
-                    | (Acquired, Validated)
-                    | (Validated, StorePublished)
+                    | (Intent, Acquired | Acquiring(_))
+                    | (Acquiring(_), AcquisitionReported(_))
+                    | (AcquisitionReported(_), Acquired)
+                    | (Acquired, Validated | Sealed(_))
+                    | (Validated | Sealed(_), StorePublished)
                     | (StorePublished, Done)
-                    | (Intent | Acquired | Validated, RolledBack)
+                    | (
+                        Intent | Acquiring(_) | AcquisitionReported(_) | Acquired | Validated,
+                        RolledBack
+                    )
+                    | (
+                        Intent
+                            | Acquiring(_)
+                            | AcquisitionReported(_)
+                            | Acquired
+                            | RolledBack
+                            | Validated
+                            | Sealed(_)
+                            | StorePublished
+                            | Done,
+                        CaptureCancelling
+                    )
+                    | (CaptureCancelling, CaptureDiscarding)
+                    | (CaptureDiscarding, Cancelled)
             ),
             self::Intent::Publish { .. } => {
                 !self.phase().terminal()
-                    && matches!(next, Phase::Native(_) | Done | Cancelled | Phase::Forgotten)
+                    && (matches!(next, Phase::Native(_) | Done | Cancelled | Phase::Forgotten)
+                        || (matches!(next, PublicationBound(_)) && self.seal().is_none()))
             }
             self::Intent::Restore { .. } => matches!(
                 (self.phase(), next),
-                (Intent, Restored)
-                    | (Restored, Materialized(_))
+                (Intent, Restored | RestoreSealed(_))
+                    | (Restored | RestoreSealed(_), Materialized(_))
                     | (Materialized(_), Moved)
                     | (Moved, Done)
-                    | (Intent | Restored | Materialized(_), RestoreAborting)
+                    | (
+                        Intent | Restored | RestoreSealed(_) | Materialized(_),
+                        RestoreAborting
+                    )
                     | (RestoreAborting, Cancelled)
             ),
         }
     }
 
     fn encode(&self, sequence: usize, phase: &Phase) -> String {
-        self.encode_version(sequence, phase, "3")
+        self.encode_version(sequence, phase, "4")
     }
 
     fn encode_version(&self, sequence: usize, phase: &Phase, version: &str) -> String {
         let (name, detail) = phase.fields();
-        let (name, detail) = if version == "3" && matches!(phase, Phase::Native(_)) {
+        let (name, detail) = if matches!(version, "3" | "4") && matches!(phase, Phase::Native(_)) {
             ("native", hex(format!("{name} {detail}").as_bytes()).into())
         } else {
             (name, detail)
@@ -261,6 +333,12 @@ impl Operation {
                     ),
                 )
             }
+            Intent::Publish { recovery, seal, .. } if version == "4" => {
+                let seal = seal
+                    .as_ref()
+                    .map_or_else(|| "-".into(), ToString::to_string);
+                ("publish", format!("{seal} {}", envelope(recovery, false)))
+            }
             Intent::Publish { recovery, .. } if version == "3" => {
                 ("publish", envelope(recovery, false))
             }
@@ -273,7 +351,7 @@ impl Operation {
                 replace_empty,
                 repository,
                 ..
-            } if version == "3" => (
+            } if matches!(version, "3" | "4") => (
                 "restore",
                 format!(
                     "{backend} {} {}",
@@ -343,7 +421,7 @@ impl Operation {
             })
         };
         let intent = match (*version, *kind, extra) {
-            ("3" | "1", "capture", [seconds, nanos, source]) if *destination == "-" => {
+            ("4" | "3" | "1", "capture", [seconds, nanos, source]) if *destination == "-" => {
                 let time = Timestamp {
                     seconds: seconds.parse().ok()?,
                     nanoseconds: nanos.parse().ok()?,
@@ -356,14 +434,25 @@ impl Operation {
                     source: path(source)?,
                 }
             }
+            ("4", "publish", [seal, tag, version, text]) => Intent::Publish {
+                destination: destination.parse().ok()?,
+                recovery: decode_envelope(tag, version, text)?,
+                seal: if *seal == "-" {
+                    None
+                } else {
+                    Some(seal.parse().ok()?)
+                },
+            },
             ("3", "publish", [tag, version, text]) => Intent::Publish {
+                seal: None,
                 destination: destination.parse().ok()?,
                 recovery: decode_envelope(tag, version, text)?,
             },
-            ("3", "restore", [backend, policy, tag, version, text]) => {
+            ("3" | "4", "restore", [backend, policy, tag, version, text]) => {
                 restore(decode_envelope(tag, version, text)?, backend, policy)?
             }
             ("1", "publish", _) | ("2", "git-publish", _) => Intent::Publish {
+                seal: None,
                 destination: destination.parse().ok()?,
                 recovery: RecoveryPayload::parse(adapter_kind(kind), 1, &extra.join(" "))?,
             },
@@ -375,22 +464,38 @@ impl Operation {
             )?,
             _ => return None,
         };
-        let phase = match (&intent, *version, *name, *details) {
-            (Intent::Publish { .. }, "3", "native", data) => {
-                let data = String::from_utf8(unhex(data)?).ok()?;
-                let (name, detail) = data.split_once(' ')?;
-                Phase::Native(Checkpoint::parse(name, detail)?)
-            }
-            (Intent::Publish { .. }, _, "intent" | "cancelled" | "forgotten" | "done", _) => {
-                Phase::parse(name, details)?
-            }
-            (Intent::Publish { .. }, "1" | "2", _, _) => {
-                Phase::Native(Checkpoint::parse(name, details)?)
-            }
-            _ => Phase::parse(name, details)?,
-        };
+        let phase = decode_phase(&intent, version, name, details)?;
         Some((Self::new(id, capture, dataset, intent), sequence, phase))
     }
+}
+
+fn decode_phase(intent: &Intent, version: &str, name: &str, detail: &str) -> Option<Phase> {
+    Some(match (intent, version, name, detail) {
+        (Intent::Publish { .. }, "3" | "4", "native", data) => {
+            let data = String::from_utf8(unhex(data)?).ok()?;
+            let (name, detail) = data.split_once(' ')?;
+            Phase::Native(Checkpoint::parse(name, detail)?)
+        }
+        (
+            _,
+            "1" | "2" | "3",
+            "acquiring"
+            | "acquisition-reported"
+            | "sealed"
+            | "publication-bound"
+            | "restore-sealed"
+            | "capture-cancelling"
+            | "capture-discarding",
+            _,
+        ) => return None,
+        (Intent::Publish { .. }, _, "intent" | "cancelled" | "forgotten" | "done", _) => {
+            Phase::parse(name, detail)?
+        }
+        (Intent::Publish { .. }, "1" | "2", _, _) => {
+            Phase::Native(Checkpoint::parse(name, detail)?)
+        }
+        _ => Phase::parse(name, detail)?,
+    })
 }
 
 pub(super) fn unhex(encoded: &str) -> Option<Vec<u8>> {
@@ -561,14 +666,22 @@ impl<'a> Journal<'a> {
         };
         let line = operation.encode(sequence, phase);
         #[cfg(test)]
-        if crate::armed("journal-torn") {
+        if crate::armed("journal-torn")
+            || (matches!(phase, Phase::Sealed(_)) && crate::armed("sealed-journal-torn"))
+        {
             file.write_all(&line.as_bytes()[..line.len() / 2])?;
             std::process::abort();
         }
         file.write_all(line.as_bytes())?;
         checkpoint("journal-write");
+        if matches!(phase, Phase::Sealed(_)) {
+            checkpoint("sealed-journal-write");
+        }
         durable::sync_data(&file)?;
         checkpoint("journal-sync");
+        if matches!(phase, Phase::Sealed(_)) {
+            checkpoint("sealed-journal-sync");
+        }
         durable::sync_dir(self.root)?;
         checkpoint(phase.fields().0);
         Ok(())
@@ -580,7 +693,7 @@ impl<'a> Journal<'a> {
             return Err(Error::TornJournal);
         }
         replace(self.root, "journal", "compact", |file| {
-            for op in log.operations.values().filter(|op| !op.phase().terminal()) {
+            for op in log.operations.values().filter(|op| op.retained()) {
                 for (sequence, phase) in op.phases.iter().enumerate() {
                     file.write_all(op.encode(sequence, phase).as_bytes())?;
                 }
@@ -724,7 +837,7 @@ mod tests {
             Phase::Native(Checkpoint::parse("verified", "-").unwrap()),
         )?;
         let mixed = fs::read_to_string(&path)?;
-        assert_eq!(mixed.lines().last().unwrap().split(' ').nth(1), Some("3"));
+        assert_eq!(mixed.lines().last().unwrap().split(' ').nth(1), Some("4"));
         assert_eq!(
             journal.read()?.operations[&pending].phase(),
             &Phase::Native(Checkpoint::parse("verified", "-").unwrap())
@@ -736,7 +849,7 @@ mod tests {
         assert!(
             compact
                 .lines()
-                .all(|line| line.split(' ').nth(1) == Some("3"))
+                .all(|line| line.split(' ').nth(1) == Some("4"))
         );
         let log = journal.read()?;
         assert_eq!(log.operations.len(), 2);

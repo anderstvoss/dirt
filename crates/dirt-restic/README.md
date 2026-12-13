@@ -13,6 +13,12 @@ credential settings and pass `Box::new(&repository)` in the coordinator's
 repository map. The adapter validates Restic v1 and v3 recovery payloads
 and preserves exact host-token and snapshot ownership checks.
 
+The coordinator passes a verified seal digest with each publication.
+A conflicting capture ID is an integrity error. Cancellation checks for
+published record snapshots even before the index records completion.
+Orphan cleanup forgets the complete snapshot and any unpublished marker
+owned by the same journaled host tokens.
+
 ## Storage and recovery
 
 A complete snapshot holds `/data` and `/meta`. File payloads live under

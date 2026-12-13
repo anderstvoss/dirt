@@ -4,10 +4,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use dirt_backend::{CaptureKey, Scope};
+use dirt_backend::{CaptureKey, CaptureSeal, Scope};
 use dirt_capture::{
     level2,
-    verify_tree::{Field, Report},
+    verify_tree::{self, Field, Report},
 };
 use dirt_core::identity::{CaptureId, DatasetId, RepositoryId};
 use dirt_platform::{RandomSource, durable, new_capture_id};
@@ -32,6 +32,7 @@ impl Local<'_> {
             Intent::Publish {
                 destination,
                 ref recovery,
+                ..
             } => {
                 self.check_registration(&journal, destination, Some(Capability::Publish))?;
                 let (_, replicas) = self
@@ -169,7 +170,9 @@ impl Local<'_> {
         if record.id() != capture || record.dataset() != dataset {
             return Err(Error::CaptureMismatch(capture));
         }
-        self.advance(op, Phase::Restored)?;
+        let native_seal = self.bind_restore_objects(&record, &checked)?;
+        checkpoint("restored");
+        self.advance(op, Phase::RestoreSealed(native_seal))?;
         let report = level2::materialize_verified(
             &native.join("meta"),
             &native.join("data"),
@@ -252,16 +255,32 @@ impl Local<'_> {
                 lock: Some(lock),
             };
             let denied = op.denied_devices().ok_or(Error::InvalidTransition(op.id))?;
-            let report = adapter.verify_installed(
-                scope,
-                &repository,
-                CaptureKey {
-                    dataset: op.dataset,
-                    capture: op.capture,
-                },
-                &destination,
-                denied,
-            )?;
+            let key = CaptureKey {
+                dataset: op.dataset,
+                capture: op.capture,
+            };
+            let report = if let Some(expected) = op.seal() {
+                let (record, checked) =
+                    adapter.retrieve(scope, &repository, key, &work.join("native"))?;
+                if record.id() != op.capture
+                    || record.dataset() != op.dataset
+                    || CaptureSeal::new(&record, &checked.filesystem, checked.capture.as_ref())?
+                        .digest()
+                        != *expected
+                {
+                    return Err(Error::CaptureMismatch(op.capture));
+                }
+                let manifest = &checked.metadata.manifest;
+                let mut report =
+                    verify_tree::verify(&destination, manifest, &verify_tree::PlatformXattrs)?;
+                report.report_denied_devices(manifest, denied);
+                if !report.matches_except_denied_devices() {
+                    return Err(Error::RestoreDifference(Box::new(report)));
+                }
+                report
+            } else {
+                adapter.verify_installed(scope, &repository, key, &destination, denied)?
+            };
             self.finish_restore(op, &stage)?;
             Ok(RecoveryAction::RestoreCompleted(report))
         } else {

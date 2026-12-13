@@ -164,6 +164,7 @@ fn unregister_waits_for_pending_publication_and_preserves_native_data() {
         record.id(),
         record.dataset(),
         Intent::Publish {
+            seal: None,
             destination: destination(),
             recovery: bound
                 .repository_backend(destination())

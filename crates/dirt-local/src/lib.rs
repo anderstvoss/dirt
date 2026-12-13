@@ -3,8 +3,10 @@
 #![cfg(target_os = "linux")]
 
 mod backend;
+mod cancellation;
 mod journal;
 mod registry;
+mod seal;
 mod transfer;
 pub use transfer::RestorePolicy;
 
@@ -17,14 +19,13 @@ use std::{
     str::FromStr,
 };
 
-use dirt_backend::BackendError;
+use dirt_backend::{BackendError, CaptureSeal};
 pub use dirt_backend::{
     Capability, NativeLocator, PairPresence, Publication, PublicationStatus, RecoveryMode,
     RepositoryBackend,
 };
 use dirt_capture::{Options, PayloadSpool, Provider, RecordError, ScanError, scan_started};
 use dirt_core::{
-    capture::validate_capture,
     encoding::{EncodeError, encode_record},
     graph::{CaptureRecord, Catalog, CatalogError},
     hash::HashAlgorithm,
@@ -77,15 +78,30 @@ pub enum Error {
     Catalog(CatalogError),
     Encode(EncodeError),
     Backend(BackendError),
-    CorruptJournal { line: usize },
+    CorruptJournal {
+        line: usize,
+    },
     TornJournal,
     UnknownOperation(OperationId),
+    UnknownCapture(CaptureId),
     InvalidTransition(OperationId),
     PendingOperation(OperationId),
     BackendUnavailable(RepositoryId),
     DestinationOccupied(PathBuf),
     StagingOwnership(PathBuf),
     CaptureMismatch(CaptureId),
+    CaptureAlreadyPublished {
+        capture: CaptureId,
+        destinations: Vec<RepositoryId>,
+    },
+    CaptureReferenced {
+        capture: CaptureId,
+        child: CaptureId,
+    },
+    UnownedPublication {
+        capture: CaptureId,
+        destination: RepositoryId,
+    },
     DestinationBinding(RepositoryId),
     RestoreObjects(dirt_capture::level2::Error),
     RestoreDifference(Box<dirt_capture::verify_tree::Report>),
@@ -132,6 +148,7 @@ impl fmt::Display for Error {
             Self::Backend(e) => e.fmt(out),
             Self::CorruptJournal { line } => write!(out, "corrupt journal at complete line {line}"),
             Self::TornJournal => out.write_str("journal has a torn tail requiring recovery"),
+            Self::UnknownCapture(id) => write!(out, "unknown capture operation for {id}"),
             Self::UnknownOperation(id) => write!(out, "unknown operation {id}"),
             Self::InvalidTransition(id) => write!(out, "invalid transition for operation {id}"),
             Self::PendingOperation(id) => write!(out, "operation {id} requires recovery"),
@@ -147,6 +164,23 @@ impl fmt::Display for Error {
                 path.display()
             ),
             Self::CaptureMismatch(id) => write!(out, "capture {id} does not match its intent"),
+            Self::CaptureAlreadyPublished {
+                capture,
+                destinations,
+            } => write!(
+                out,
+                "capture {capture} has committed publication in {destinations:?}"
+            ),
+            Self::CaptureReferenced { capture, child } => {
+                write!(out, "capture {capture} is a parent of {child}")
+            }
+            Self::UnownedPublication {
+                capture,
+                destination,
+            } => write!(
+                out,
+                "capture {capture} has unowned native state in {destination}"
+            ),
             Self::DestinationBinding(id) => write!(
                 out,
                 "destination {id} has a different or invalid repository binding"
@@ -184,8 +218,8 @@ impl std::error::Error for Error {
     }
 }
 
-/// Caller-provided acquisition configuration. Supply the same configuration
-/// when explicitly retrying a rolled-back capture.
+/// Caller-provided acquisition configuration. A pre-seal retry may supply
+/// different ancestry and options.
 pub struct Acquisition<'a, P> {
     pub provider: &'a P,
     pub options: &'a Options,
@@ -199,6 +233,7 @@ pub enum RecoveryAction {
     Busy,
     CaptureRetryable(CaptureStart),
     CaptureCompleted,
+    CaptureCancelled,
     PublicationCompleted,
     PublicationPending,
     PublicationRejected,
@@ -288,9 +323,16 @@ impl<'a> Local<'a> {
             if let Some(pending) = journal.read()?.operations.values().find(|item| {
                 item.dataset == dataset
                     && matches!(item.intent, Intent::Capture { .. })
-                    && !matches!(item.phase(), Phase::Done | Phase::RolledBack)
+                    && !item.phase().terminal()
+                    && item.phase() != &Phase::RolledBack
             }) {
                 return Err(Error::PendingOperation(pending.id));
+            }
+            if journal.read()?.operations.values().any(|entry| {
+                entry.capture == op.capture && matches!(entry.intent, Intent::Capture { .. })
+            }) || seal::capture_dir(&self.store, op.capture)?.try_exists()?
+            {
+                return Err(Error::CaptureMismatch(op.capture));
             }
             journal.begin(&op)?;
         }
@@ -310,6 +352,18 @@ impl<'a> Local<'a> {
         let op = self.find(id)?;
         let _lock = self.operation_lock(&op, true)?;
         let mut op = self.find(id)?;
+        if op.seal().is_some()
+            && matches!(
+                op.phase(),
+                Phase::Sealed(_) | Phase::StorePublished | Phase::Done
+            )
+        {
+            if op.phase() != &Phase::Done {
+                self.finish_capture(&mut op)?;
+                self.ensure_catalog(false)?;
+            }
+            return Ok(self.read_capture(op.capture)?.record);
+        }
         if op.phase() != &Phase::RolledBack {
             return Err(Error::InvalidTransition(id));
         }
@@ -318,7 +372,8 @@ impl<'a> Local<'a> {
             if let Some(pending) = journal.read()?.operations.values().find(|item| {
                 item.dataset == op.dataset
                     && matches!(item.intent, Intent::Capture { .. })
-                    && !matches!(item.phase(), Phase::Done | Phase::RolledBack)
+                    && !item.phase().terminal()
+                    && item.phase() != &Phase::RolledBack
             }) {
                 return Err(Error::PendingOperation(pending.id));
             }
@@ -332,30 +387,47 @@ impl<'a> Local<'a> {
         op: &mut Operation,
         acquisition: Acquisition<'_, P>,
     ) -> Result<CaptureRecord, Error> {
-        let Intent::Capture { start, source } = &op.intent else {
+        let Intent::Capture { start, source } = op.intent.clone() else {
             return Err(Error::InvalidTransition(op.id));
         };
         let work = self.work(op.id);
         ensure_private_dir(&work)?;
-        let scanned = scan_started(
+        self.advance(
+            op,
+            Phase::Acquiring(seal::attempt_context(
+                &acquisition.parents,
+                acquisition.options,
+            )),
+        )?;
+        let scanned = match scan_started(
             acquisition.provider,
-            source,
+            &source,
             &work,
             acquisition.options,
             acquisition.clock,
-            *start,
+            start,
             acquisition.resolver,
+        ) {
+            Ok(scanned) => scanned,
+            Err(error) => {
+                if let ScanError::Failed { report, .. } = &error {
+                    self.advance(
+                        op,
+                        Phase::AcquisitionReported(seal::attempt_times(report, false)),
+                    )?;
+                }
+                return Err(error.into());
+            }
+        };
+        self.advance(
+            op,
+            Phase::AcquisitionReported(seal::attempt_times(&scanned.report, true)),
         )?;
         self.advance(op, Phase::Acquired)?;
         let (record, filesystem, capture) = scanned.metadata(op.dataset, acquisition.parents)?;
-        let manifest = validate_capture(&record, &filesystem, Some(&capture))
-            .map_err(|source| StoreError::InconsistentCapture {
-                id: record.id(),
-                source,
-            })?
-            .manifest;
-        verify_payloads(&scanned.spool, &manifest)?;
-        self.advance(op, Phase::Validated)?;
+        let seal = CaptureSeal::new(&record, &filesystem, Some(&capture))?;
+        seal.verify_payloads(record.id(), &scanned.spool)?;
+        checkpoint("validated");
 
         let staged = Store::new(work.join("staged-store"), HASH);
         staged.put_capture(&record, &filesystem, Some(&capture))?;
@@ -364,24 +436,40 @@ impl<'a> Local<'a> {
             .spool
             .retain(&staged.payload_dir(record.id()), checkpoint)?;
         checkpoint("payload-retained");
-        self.store
-            .install_staged_capture(&staged, record.id(), || checkpoint("store-rename"))?;
-        checkpoint("store-installed");
+        seal::write_seal(&seal::capture_dir(&staged, record.id())?, &seal)?;
+        self.advance(op, Phase::Sealed(seal.digest()))?;
         self.finish_capture(op)?;
         self.ensure_catalog(false)?;
         Ok(record)
     }
 
     fn finish_capture(&self, op: &mut Operation) -> Result<RecoveryAction, Error> {
+        if let Some(expected) = op.seal() {
+            let staged = Store::new(self.work(op.id).join("staged-store"), HASH);
+            if op.phase() == &Phase::Sealed(expected.clone())
+                && seal::capture_dir(&staged, op.capture)?.try_exists()?
+            {
+                let capture = staged.get_capture(op.capture)?;
+                let seal = seal::check_seal(&staged, &capture, Some(expected))?;
+                seal.verify_payloads(
+                    op.capture,
+                    &PayloadSpool::retained(staged.payload_dir(op.capture)),
+                )?;
+                self.store
+                    .install_staged_capture(&staged, op.capture, || checkpoint("store-rename"))?;
+                checkpoint("store-installed");
+            }
+        }
         let capture = self.store.sync_installed_capture(op.capture)?;
-        let Intent::Capture { start, .. } = op.intent else {
-            return Err(Error::InvalidTransition(op.id));
-        };
-        if capture.record.dataset() != op.dataset || capture.record.captured() != start.captured() {
+        if !seal::matches_reservation(&capture.record, op) {
             return Err(Error::CaptureMismatch(op.capture));
         }
-        self.verify_capture_payload(&capture)?;
-        if op.phase() == &Phase::Validated {
+        let description = seal::check_seal(&self.store, &capture, op.seal())?;
+        description.verify_payloads(
+            op.capture,
+            &PayloadSpool::retained(self.store.payload_dir(op.capture)),
+        )?;
+        if matches!(op.phase(), Phase::Validated | Phase::Sealed(_)) {
             self.advance(op, Phase::StorePublished)?;
         }
         durable::remove_stage(&self.work(op.id))?;
@@ -393,7 +481,18 @@ impl<'a> Local<'a> {
         &self,
         op: &mut Operation,
         start: CaptureStart,
+        lock: &File,
     ) -> Result<RecoveryAction, Error> {
+        if matches!(
+            op.phase(),
+            Phase::CaptureCancelling | Phase::CaptureDiscarding
+        ) {
+            self.finish_cancellation(op, lock)?;
+            return Ok(RecoveryAction::CaptureCancelled);
+        }
+        if op.seal().is_some() {
+            return self.finish_capture(op);
+        }
         if matches!(op.phase(), Phase::Validated | Phase::StorePublished) {
             match self.store.get_capture(op.capture) {
                 Ok(_) => return self.finish_capture(op),
@@ -434,11 +533,15 @@ impl<'a> Local<'a> {
             ignored_tail_bytes: log.torn_bytes,
             ..RecoveryReport::default()
         };
-        for operation in log
+        let mut pending: Vec<_> = log
             .operations
             .into_values()
             .filter(|op| !op.phase().terminal())
-        {
+            .collect();
+        // A legacy store installation can need to finish before recovering
+        // its publication. Cancellation also owns cleanup of its publications.
+        pending.sort_by_key(|op| !matches!(op.intent, Intent::Capture { .. }));
+        for operation in pending {
             let action = match self.operation_lock(&operation, false) {
                 Ok(lock) => self.recover_locked(operation.id, &lock, mode),
                 Err(Error::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -474,15 +577,27 @@ impl<'a> Local<'a> {
             Err(error) => return Err(error),
         };
         let action = match op.intent.clone() {
-            Intent::Capture { start, .. } => self.recover_capture(&mut op, start),
-            Intent::Publish { .. } => self.recover_publication(&mut op, lock, mode),
+            Intent::Capture { start, .. } => self.recover_capture(&mut op, start, lock),
+            Intent::Publish { .. } => {
+                let log = Journal::lock(&self.root)?.read()?;
+                if log.operations.values().any(|capture| {
+                    capture.capture == op.capture
+                        && matches!(
+                            capture.phase(),
+                            Phase::CaptureCancelling | Phase::CaptureDiscarding
+                        )
+                }) {
+                    return Ok(None);
+                }
+                self.recover_publication(&mut op, lock, mode)
+            }
             Intent::Restore { .. } => self.recover_restore(&mut op, lock),
         }?;
         Ok(Some(action))
     }
 
-    /// Atomically drops terminal operations. Retryable capture intents and
-    /// unresolved publication intents remain in the journal.
+    /// Atomically compacts the journal. Sealed captures and completed
+    /// publications retain the evidence required to authorize cancellation.
     ///
     /// # Errors
     /// Returns a verification or filesystem error.
@@ -497,6 +612,23 @@ impl<'a> Local<'a> {
     pub fn read_capture(&self, id: CaptureId) -> Result<Capture, Error> {
         let capture = self.store.get_capture(id)?;
         self.verify_capture_payload(&capture)?;
+        let journal = Journal::lock(&self.root)?;
+        if let Some(op) = journal
+            .read()?
+            .operations
+            .values()
+            .find(|op| op.capture == id && matches!(op.intent, Intent::Capture { .. }))
+        {
+            if matches!(
+                op.phase(),
+                Phase::CaptureCancelling | Phase::CaptureDiscarding | Phase::Cancelled
+            ) {
+                return Err(Error::InvalidTransition(op.id));
+            }
+            if let Some(seal) = op.seal() {
+                seal::check_seal(&self.store, &capture, Some(seal))?;
+            }
+        }
         Ok(capture)
     }
 
@@ -505,6 +637,7 @@ impl<'a> Local<'a> {
     /// # Errors
     /// Returns a store or catalog error.
     pub fn catalog(&self, dataset: DatasetId) -> Result<Catalog, Error> {
+        let _journal = Journal::lock(&self.root)?;
         Ok(self.store.rebuild_catalog(dataset)?)
     }
 
@@ -560,11 +693,17 @@ impl<'a> Local<'a> {
         Journal::lock(&self.root)?.advance(op, phase)
     }
 
+    fn capture_lock(&self, dataset: DatasetId, blocking: bool) -> Result<File, Error> {
+        Ok(durable::lock(
+            &self.root.join("locks").join(format!("capture-{dataset}")),
+            blocking,
+        )?)
+    }
+
     fn operation_lock(&self, op: &Operation, blocking: bool) -> Result<File, Error> {
         let key = match &op.intent {
-            Intent::Capture { .. } => format!("capture-{}", op.dataset),
-            Intent::Publish { destination, .. } => {
-                format!("publish-{destination}-{}", op.capture)
+            Intent::Capture { .. } | Intent::Publish { .. } => {
+                return self.capture_lock(op.dataset, blocking);
             }
             Intent::Restore { destination, .. } => format!(
                 "restore-{}",

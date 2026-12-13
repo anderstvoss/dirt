@@ -50,18 +50,18 @@ only establishes presence of the selected pair members. Use
 
 | Operation | Journal phases in order | Commit |
 | --- | --- | --- |
-| Capture | Intent with `CaptureStart` → acquired and spooled → validated → store published → done | Install the capture directory with its verified record, metadata parts and file data. |
-| Restic publish | Intent with two independent Restic host tokens → complete snapshot with ID → verified → record snapshot with ID → indexed → done | A verified record snapshot commits the native pair. Local availability requires the destination index and journal completion. |
-| Git publish | Intent with repository and remote bindings → complete OID → capture ref → verified → record ref → verified transfer per remote → indexed → done | A verified record ref marks native publication. The local index and done phase certify completion across configured remotes. |
-| Restore | Intent with explicit destination → native data restored into staging → materialized and verified → moved → done | Atomically rename the staged tree into place and sync both affected directories. |
+| Capture | Intent → acquiring and acquisition report → acquired → sealed → store published → done | The durable seal binds exact objects. Install the same set by no-replace rename. |
+| Restic publish | Seal-bound intent and two independent host tokens → complete snapshot → verified → record snapshot → indexed → done | The native record snapshot commits publication. Local availability also requires index and journal completion. |
+| Git publish | Seal-bound intent and repository binding → complete OID → capture ref → verified → record ref → verified transfer per configured legacy target → indexed → done | The record ref commits native publication. The index and done phase certify coordinator completion. |
+| Restore | Intent with explicit destination → verified native objects bound to a restore seal → materialized and verified → moved → done | Atomically rename the staged tree into place and sync both affected directories. |
+| Cancel capture | Cancelling → discard authorized native orphans → discarding → cancelled | A read-only reconciliation first rules out a native record marker in every registered destination. |
 
-One shared UTF-8 journal lets compaction replace the complete log atomically.
-Version 3 uses one publish intent and one restore intent. Their recovery
-data carries an adapter discriminator, payload version and hex-encoded
-payload. The reader normalizes v1 and v2 lines into those same intents.
-A bound backend validates its own recovery payload and checkpoint sequence.
-A malformed pending payload produces a typed recovery failure and remains
-in the journal. Compaction emits v3 for surviving operations.
+Journal v4 carries the publication seal digest apart from the adapter
+discriminator, payload version and hex-encoded native recovery payload.
+The reader supports v1 through v3. Legacy publications adopt a seal from
+verified retained store objects before replay. Each adapter validates its
+payload and checkpoint history. Compaction emits v4 and retains live
+operations plus sealed capture and completed publication evidence.
 Every line repeats the immutable operation identifiers and carries a SHA-256
 checksum and a per-operation sequence. Local paths use hex-encoded native bytes.
 Only the final LF-free fragment can be discarded. A complete line with a bad
@@ -69,16 +69,29 @@ checksum, format, sequence or transition stops replay with a typed error.
 Append uses `fdatasync` and directory `fsync`. Catalog and journal replacement
 write a private temporary file, `fsync` it, rename it and `fsync` its parent.
 
-The scanner stages one accepted view. The coordinator syncs the per-capture
-payload before the store's no-replace directory install. A process that dies
-before install leaves a retryable intent and private work to remove. After
-install, recovery verifies the store's record, parts and all payloads before
-completing the operation. `retry_capture` reuses the original ID and time.
-Supply the same acquisition policy and parents. The successful attempt's own
-time remains in provenance. The catalog is derived from verified store records,
-including records that have no locally available file data. `read_capture`
-requires and verifies the file data. `compact` removes terminal operations
-and retains unresolved and retryable intents.
+The coordinator writes `seal` alongside the record, its canonical bundles
+and its payload directory in the operation's staged store. The seal contains
+the capture ID, canonical record bytes and digest, the filesystem and capture
+part digests, and the size and digest of each distinct file payload, including
+empty files. It syncs the complete object set before journaling the seal digest.
+After seal, a recovery or retry installs or reads those objects exactly, even
+if the source changed or vanished. An interrupted pre-seal acquisition can
+retry with different parents and options. The record's `captured` field keeps
+the reservation time. Capture provenance records the accepted acquisition's
+start and end, and the local journal preserves retry configuration and timing.
+
+`cancel_capture` takes the capture ID. Before seal it removes the private
+scratch. After seal it reconciles all registered destinations and refuses
+with their IDs if a native record marker exists. It also refuses when a
+destination cannot be reconciled, a complete native object has no matching
+authorization, or a local record references the capture as a parent. With
+all destinations clear, it removes owned unpublished state through the
+relevant adapter's orphan cleanup and removes the local sealed objects.
+A durable cancellation phase prevents concurrent coordinator replay from
+publishing the discarded candidate. Local payload retention is the default
+for completed captures. A catalog rebuilt from verified records can still
+list a historical capture when its file data is unavailable. `read_capture`
+requires and verifies that data.
 
 Restic uses its existing level-2 tag sets, snapshot host tokens and immutable
 capture objects. The journal reserves tokens before invoking either native
@@ -123,8 +136,9 @@ destination index and snapshot inventory.
 
 ## Locking and limits
 
-The installation lock serializes journal, registry and catalog mutation. Capture locks
-are per dataset. Publish locks are per capture and destination. Restore locks
+The installation lock serializes journal, registry and catalog mutation.
+Capture, publication and cancellation share a per-dataset lock. Registry
+membership changes are serialized with cancellation. Restore locks
 are per explicit filesystem destination, so different destinations can proceed
 concurrently. All are kernel advisory `flock` locks. Keep the lock files in
 place. The kernel releases the lock when the last associated descriptor closes.

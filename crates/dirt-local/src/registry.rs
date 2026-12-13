@@ -240,6 +240,7 @@ impl Local<'_> {
     /// # Errors
     /// Returns an error for an invalid declaration, duplicate ID, or state failure.
     pub fn register_repository(&self, entry: Registration) -> Result<(), Error> {
+        let _cancellation = self.cancellation_registry_lock()?;
         if !entry.valid() {
             return Err(Error::InvalidRegistration(entry.id));
         }
@@ -258,6 +259,7 @@ impl Local<'_> {
                 Intent::Publish {
                     destination,
                     recovery,
+                    ..
                 } if *destination == id => {
                     self.repository_backend(id)?
                         .publication_bindings(recovery)?
@@ -303,6 +305,7 @@ impl Local<'_> {
     /// # Errors
     /// Returns an error for a pending operation, unknown ID or invalid state.
     pub fn unregister_repository(&self, id: RepositoryId) -> Result<(), Error> {
+        let _cancellation = self.cancellation_registry_lock()?;
         let journal = Journal::lock(&self.root)?;
         let mut entries = journal.registry()?.unwrap_or_default();
         if !entries.contains_key(&id) {
@@ -317,6 +320,7 @@ impl Local<'_> {
                 Intent::Publish {
                     destination,
                     recovery,
+                    ..
                 } => {
                     *destination == id
                         || self

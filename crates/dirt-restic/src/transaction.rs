@@ -184,6 +184,14 @@ impl Repository {
             }
             let target = owned(&inventory, id, dataset, "complete", &tokens.complete)?;
             if target.as_ref() == Some(snapshot) {
+                // This marker is unpublished and belongs to the same journal
+                // intent. Remove it before the complete snapshot so an
+                // interruption leaves the same authorization available.
+                if let Some(pending) =
+                    owned(&inventory, id, dataset, "pending-record", &tokens.record)?
+                {
+                    self.cli.forget(&pending)?;
+                }
                 self.cli.forget(snapshot)
             } else if target.is_none()
                 && !self
