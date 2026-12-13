@@ -335,6 +335,12 @@ impl Repository {
         })
     }
 
+    /// Returns the exact native locator of this handle.
+    #[must_use]
+    pub fn native_locator(&self) -> &std::ffi::OsStr {
+        &self.cli.location
+    }
+
     /// Use a persistent Restic cache instead of the environment-derived default.
     /// Relative paths are resolved from the working directory at handle creation.
     #[must_use]

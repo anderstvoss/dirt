@@ -13,6 +13,7 @@ use dirt_core::{
 };
 
 use super::*;
+use crate::journal::PublicationRecovery;
 
 struct NativePair {
     complete: Option<String>,
@@ -252,7 +253,8 @@ impl Backend for Repository {
             .find_map(|op| {
                 if op.capture == record.id()
                     && let Intent::Publish {
-                        repository, tokens, ..
+                        recovery: PublicationRecovery::Restic { repository, tokens },
+                        ..
                     } = &op.intent
                 {
                     return Some((repository, tokens));
@@ -374,9 +376,21 @@ pub(super) fn child(lab: &Lab, kind: &str, operation: &str) {
             local.publish_to(id, destination(), &OsRandom).unwrap();
         }
         "restore" => {
-            backend
-                .restore(&local, &record, &lab.0.join("restored"))
-                .unwrap();
+            let path = lab.0.join("restored");
+            if fixture.accepts_empty && path.is_dir() {
+                local
+                    .restore_from_repository(
+                        record.dataset(),
+                        id,
+                        destination(),
+                        &path,
+                        RestorePolicy::ReplaceEmpty,
+                        &OsRandom,
+                    )
+                    .unwrap();
+            } else {
+                backend.restore(&local, &record, &path).unwrap();
+            }
         }
         _ => panic!("unknown conformance operation {operation}"),
     }

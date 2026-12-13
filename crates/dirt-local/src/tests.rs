@@ -1,4 +1,5 @@
 mod conformance;
+mod registry;
 
 use std::{
     collections::BTreeSet,
@@ -15,7 +16,7 @@ use dirt_capture::{AcquiredView, Capabilities, FailedCapture, LinuxLive, Relativ
 use dirt_core::manifest::Timestamp;
 use dirt_git::test_support;
 use dirt_platform::{OsClock, OsNameResolver, OsRandom, source::Stage};
-use dirt_restic::{Location, PasswordSource};
+use dirt_restic::{Location, PasswordSource, Repository};
 
 use super::*;
 
@@ -190,6 +191,10 @@ fn child_entry() {
     };
     let lab = std::mem::ManuallyDrop::new(Lab(root.into()));
     let action = env::var("DIRT_LOCAL_TEST_ACTION").unwrap();
+    if let Some(label) = action.strip_prefix("registry:") {
+        registry::child(&lab, label);
+        return;
+    }
     if let Some((backend, operation)) = action.split_once(':') {
         conformance::child(&lab, backend, operation);
         return;

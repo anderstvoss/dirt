@@ -2,9 +2,13 @@
 #![forbid(unsafe_code)]
 #![cfg(target_os = "linux")]
 
+mod backend;
 mod git;
 mod journal;
+mod registry;
+mod restic;
 mod transfer;
+pub use transfer::RestorePolicy;
 
 use std::{
     collections::BTreeMap,
@@ -15,6 +19,7 @@ use std::{
     str::FromStr,
 };
 
+pub use backend::PairPresence;
 use dirt_capture::{Options, PayloadSpool, Provider, RecordError, ScanError, scan_started};
 use dirt_core::{
     capture::validate_capture,
@@ -27,9 +32,10 @@ use dirt_core::{
 use dirt_platform::{
     CaptureStart, Clock, NameResolver, PlatformError, RandomSource, durable, new_capture_id,
 };
-use dirt_restic::{Repository, SnapshotId};
+use dirt_restic::SnapshotId;
 use dirt_store::{Capture, Store, StoreError};
 pub use git::{GitDestination, Publication, PublicationBackend};
+pub use registry::{BackendKind, Capability, EndpointKind, ExecutorKind, Registration};
 
 use journal::{Intent, Journal, Operation, Phase};
 
@@ -83,6 +89,13 @@ pub enum Error {
     CaptureMismatch(CaptureId),
     NoOwnedOrphan(OperationId),
     DestinationBinding(RepositoryId),
+    RestoreObjects(dirt_capture::level2::Error),
+    RestoreDifference(Box<dirt_capture::verify_tree::Report>),
+    CorruptRegistry,
+    InvalidRegistration(RepositoryId),
+    RepositoryAlreadyRegistered(RepositoryId),
+    RepositoryNotRegistered(RepositoryId),
+    RepositoryCapability(RepositoryId, Capability),
 }
 
 macro_rules! from_error {
@@ -94,7 +107,7 @@ macro_rules! from_error {
 }
 
 from_error!(Io: io::Error, Platform: PlatformError, Record: RecordError, Store: StoreError,
-    Catalog: CatalogError, Encode: EncodeError);
+    Catalog: CatalogError, Encode: EncodeError, RestoreObjects: dirt_capture::level2::Error);
 
 impl From<ScanError> for Error {
     fn from(error: ScanError) -> Self {
@@ -147,6 +160,19 @@ impl fmt::Display for Error {
                 out,
                 "destination {id} has a different or invalid repository binding"
             ),
+            Self::RestoreObjects(e) => write!(out, "invalid restore objects: {e:?}"),
+            Self::RestoreDifference(_) => out.write_str("restored tree differs from the manifest"),
+            Self::CorruptRegistry => out.write_str("corrupt repository registry"),
+            Self::InvalidRegistration(id) => {
+                write!(out, "invalid registration for repository {id}")
+            }
+            Self::RepositoryAlreadyRegistered(id) => {
+                write!(out, "repository {id} is already registered")
+            }
+            Self::RepositoryNotRegistered(id) => write!(out, "repository {id} is not registered"),
+            Self::RepositoryCapability(id, capability) => {
+                write!(out, "repository {id} does not declare {capability:?}")
+            }
             Self::NoOwnedOrphan(id) => {
                 write!(out, "operation {id} has no eligible unpublished snapshot")
             }
@@ -231,37 +257,15 @@ pub enum PublicationStatus {
 pub struct Local<'a> {
     root: PathBuf,
     store: Store,
-    backends: BTreeMap<RepositoryId, &'a Repository>,
-    git_backends: BTreeMap<RepositoryId, GitDestination<'a>>,
+    bindings: backend::Bindings<'a>,
 }
 
 impl<'a> Local<'a> {
-    /// Opens or initializes state under an existing parent and runs recovery.
-    ///
-    /// # Errors
-    /// Returns a typed state, journal or catalog error. Per-operation failures
-    /// appear in the recovery report.
-    pub fn open(
+    fn open_bindings(
         root: &Path,
-        backends: BTreeMap<RepositoryId, &'a Repository>,
+        bindings: backend::Bindings<'a>,
         mode: RecoveryMode,
     ) -> Result<(Self, RecoveryReport), Error> {
-        Self::open_with_git(root, backends, BTreeMap::new(), mode)
-    }
-
-    /// Opens local state with Restic and Git publication destinations.
-    ///
-    /// # Errors
-    /// Returns a state, configuration, journal or catalog error.
-    pub fn open_with_git(
-        root: &Path,
-        backends: BTreeMap<RepositoryId, &'a Repository>,
-        git_backends: BTreeMap<RepositoryId, GitDestination<'a>>,
-        mode: RecoveryMode,
-    ) -> Result<(Self, RecoveryReport), Error> {
-        if let Some(duplicate) = git_backends.keys().find(|id| backends.contains_key(id)) {
-            return Err(Error::DestinationBinding(*duplicate));
-        }
         let root = std::env::current_dir()?.join(root);
         ensure_private_dir(&root)?;
         let root = root.canonicalize()?;
@@ -272,9 +276,16 @@ impl<'a> Local<'a> {
         let installation = Self {
             root,
             store,
-            backends,
-            git_backends,
+            bindings,
         };
+        {
+            let journal = Journal::lock(&installation.root)?;
+            journal.registry()?;
+            journal.repair_registry()?;
+            for id in installation.bindings.ids() {
+                installation.check_registration(&journal, id, None)?;
+            }
+        }
         let report = installation.recover(mode)?;
         Ok((installation, report))
     }
@@ -488,8 +499,15 @@ impl<'a> Local<'a> {
         };
         let action = match op.intent.clone() {
             Intent::Capture { start, .. } => self.recover_capture(&mut op, start),
-            Intent::Publish { .. } => self.recover_publish(&mut op, lock, mode),
-            Intent::GitPublish { .. } => self.recover_git(&mut op, mode),
+            Intent::Publish { destination, .. } => {
+                self.check_registration(
+                    &Journal::lock(&self.root)?,
+                    destination,
+                    Some(Capability::Recover),
+                )?;
+                self.repository_backend(destination)?
+                    .recover_publication(self, &mut op, lock, mode)
+            }
             Intent::Restore { .. } => self.recover_restore(&mut op, lock),
         }?;
         Ok(Some(action))
@@ -574,17 +592,10 @@ impl<'a> Local<'a> {
         Journal::lock(&self.root)?.advance(op, phase)
     }
 
-    fn backend(&self, id: RepositoryId) -> Result<&Repository, Error> {
-        self.backends
-            .get(&id)
-            .copied()
-            .ok_or(Error::BackendUnavailable(id))
-    }
-
     fn operation_lock(&self, op: &Operation, blocking: bool) -> Result<File, Error> {
         let key = match &op.intent {
             Intent::Capture { .. } => format!("capture-{}", op.dataset),
-            Intent::Publish { destination, .. } | Intent::GitPublish { destination, .. } => {
+            Intent::Publish { destination, .. } => {
                 format!("publish-{destination}-{}", op.capture)
             }
             Intent::Restore { destination, .. } => format!(

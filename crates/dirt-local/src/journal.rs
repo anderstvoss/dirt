@@ -14,8 +14,11 @@ use dirt_core::{
     manifest::{EntryPath, Timestamp},
 };
 use dirt_git::Oid;
+
+mod native;
 use dirt_platform::{CaptureStart, durable};
 use dirt_restic::{PublicationTokens, SnapshotId};
+pub(crate) use native::{PublicationRecovery, RestoreRepository};
 
 use crate::{Error, OperationId, checkpoint};
 
@@ -27,13 +30,7 @@ pub(crate) enum Intent {
     },
     Publish {
         destination: RepositoryId,
-        repository: SnapshotId,
-        tokens: PublicationTokens,
-    },
-    GitPublish {
-        destination: RepositoryId,
-        repository: String,
-        remotes: BTreeMap<RepositoryId, String>,
+        recovery: PublicationRecovery,
     },
     Restore {
         destination: PathBuf,
@@ -43,27 +40,48 @@ pub(crate) enum Intent {
     },
 }
 
-#[derive(Clone, Debug)]
-pub(super) enum RestoreRepository {
-    Restic(SnapshotId),
-    Git(String),
-}
-
-impl RestoreRepository {
-    fn as_str(&self) -> &str {
+impl Intent {
+    pub(super) fn names_repository(&self, id: RepositoryId) -> bool {
         match self {
-            Self::Restic(id) => id.as_str(),
-            Self::Git(binding) => binding,
+            Self::Capture { .. } => false,
+            Self::Publish {
+                destination,
+                recovery,
+            } => *destination == id || recovery.names_replica(id),
+            Self::Restore { backend, .. } => *backend == id,
         }
     }
-}
 
-impl Intent {
-    fn kind(&self) -> &'static str {
+    pub(super) fn has_replicas(&self) -> bool {
+        matches!(self, Self::Publish { recovery, .. } if recovery.has_replicas())
+    }
+
+    pub(super) fn binding_for(&self, id: RepositoryId) -> Option<&str> {
+        match self {
+            Self::Publish {
+                destination,
+                recovery,
+            } if *destination == id => Some(recovery.binding()),
+            Self::Restore {
+                backend,
+                repository,
+                ..
+            } if *backend == id => Some(repository.as_str()),
+            _ => None,
+        }
+    }
+
+    fn legacy_kind(&self) -> &'static str {
         match self {
             Self::Capture { .. } => "capture",
-            Self::Publish { .. } => "publish",
-            Self::GitPublish { .. } => "git-publish",
+            Self::Publish {
+                recovery: PublicationRecovery::Restic { .. },
+                ..
+            } => "publish",
+            Self::Publish {
+                recovery: PublicationRecovery::Git { .. },
+                ..
+            } => "git-publish",
             Self::Restore {
                 repository: RestoreRepository::Git(_),
                 ..
@@ -75,9 +93,7 @@ impl Intent {
     fn identifier(&self) -> String {
         match self {
             Self::Capture { .. } => "-".into(),
-            Self::Publish { destination, .. } | Self::GitPublish { destination, .. } => {
-                destination.to_string()
-            }
+            Self::Publish { destination, .. } => destination.to_string(),
             Self::Restore { destination, .. } => hex(destination.as_os_str().as_encoded_bytes()),
         }
     }
@@ -94,14 +110,18 @@ impl Intent {
                 )
             }
             Self::Publish {
-                repository, tokens, ..
+                recovery: PublicationRecovery::Restic { repository, tokens },
+                ..
             } => {
                 let (complete, record) = tokens.as_pair();
                 format!("{} {complete} {record}", repository.as_str())
             }
-            Self::GitPublish {
-                repository,
-                remotes,
+            Self::Publish {
+                recovery:
+                    PublicationRecovery::Git {
+                        repository,
+                        remotes,
+                    },
                 ..
             } => {
                 let mut fields = repository.clone();
@@ -128,7 +148,13 @@ impl Intent {
         }
     }
 
-    fn parse(kind: &str, destination: &str, capture: CaptureId, details: &[&str]) -> Option<Self> {
+    fn parse(
+        kind: &str,
+        destination: &str,
+        capture: CaptureId,
+        details: &[&str],
+        legacy: bool,
+    ) -> Option<Self> {
         if kind == "git-publish" {
             let (repository, tail) = details.split_first()?;
             SnapshotId::parse(repository.strip_prefix("sha256:")?)?;
@@ -153,10 +179,12 @@ impl Intent {
                     return None;
                 }
             }
-            return Some(Self::GitPublish {
+            return Some(Self::Publish {
                 destination: destination.parse().ok()?,
-                repository: (*repository).to_owned(),
-                remotes,
+                recovery: PublicationRecovery::Git {
+                    repository: (*repository).to_owned(),
+                    remotes,
+                },
             });
         }
         let &[first, second, third] = details else {
@@ -175,15 +203,17 @@ impl Intent {
             }
             "publish" => Some(Self::Publish {
                 destination: destination.parse().ok()?,
-                repository: SnapshotId::parse(first)?,
-                tokens: PublicationTokens::parse(second, third)?,
+                recovery: PublicationRecovery::Restic {
+                    repository: SnapshotId::parse(first)?,
+                    tokens: PublicationTokens::parse(second, third)?,
+                },
             }),
             "restore" | "git-restore" => Some(Self::Restore {
                 destination: path(destination)?,
                 repository: if kind == "restore" {
                     RestoreRepository::Restic(SnapshotId::parse(first)?)
                 } else {
-                    if third != "0" {
+                    if legacy && third != "0" {
                         return None;
                     }
                     SnapshotId::parse(first.strip_prefix("sha256:")?)?;
@@ -353,74 +383,10 @@ impl Operation {
         })
     }
 
-    pub(crate) fn snapshots(&self) -> (Option<&SnapshotId>, Option<&SnapshotId>) {
-        let complete = self.phases.iter().find_map(|phase| match phase {
-            Phase::Complete(id) => Some(id),
-            _ => None,
-        });
-        let record = self.phases.iter().find_map(|phase| match phase {
-            Phase::Record(id) => Some(id),
-            _ => None,
-        });
-        (complete, record)
-    }
-
-    pub(super) fn git_complete(&self) -> Option<&Oid> {
-        self.phases.iter().find_map(|phase| match phase {
-            Phase::GitComplete(id) => Some(id),
-            _ => None,
-        })
-    }
-
-    pub(super) fn git_record(&self) -> Option<&Oid> {
-        self.phases.iter().find_map(|phase| match phase {
-            Phase::GitRecord(id) => Some(id),
-            _ => None,
-        })
-    }
-
-    pub(super) fn pushed(&self, id: RepositoryId) -> bool {
-        self.phases.contains(&Phase::GitPushed(id)) || self.phases.contains(&Phase::GitDirect(id))
-    }
-
-    fn git_transition(&self, next: &Phase, remotes: &BTreeMap<RepositoryId, String>) -> bool {
-        use Phase::{
-            Done, Forgotten, GitCaptureRef, GitComplete, GitDelete, GitDirect, GitPushed,
-            GitRecord, Indexed, Intent, Verified,
-        };
-        match (self.phase(), next) {
-            (Intent, GitComplete(_))
-            | (GitComplete(_), GitCaptureRef)
-            | (GitCaptureRef, Verified)
-            | (Verified, GitRecord(_))
-            | (Indexed, Done)
-            | (GitDelete(_), Forgotten) => true,
-            (GitRecord(_) | GitDirect(_) | GitPushed(_), GitDirect(id) | GitPushed(id)) => {
-                let kind = if matches!(next, GitDirect(_)) {
-                    "direct:"
-                } else {
-                    "network:"
-                };
-                remotes.keys().find(|remote| !self.pushed(**remote)) == Some(id)
-                    && remotes
-                        .get(id)
-                        .is_some_and(|binding| binding.starts_with(kind))
-            }
-            (GitRecord(_) | GitDirect(_) | GitPushed(_), Indexed) => {
-                remotes.keys().all(|id| self.pushed(*id))
-            }
-            (Intent | GitComplete(_) | GitCaptureRef | Verified, GitDelete(id)) => {
-                self.git_complete().is_none_or(|complete| complete == id)
-            }
-            _ => false,
-        }
-    }
-
     fn transition(&self, next: &Phase) -> bool {
         use Phase::{
-            Acquired, Cancelled, Complete, Done, Forget, Forgotten, Indexed, Intent, Materialized,
-            Moved, Record, RejectedBackup, RestoreAborting, Restored, RolledBack, StorePublished,
-            Validated, Verified,
+            Acquired, Cancelled, Done, Intent, Materialized, Moved, RestoreAborting, Restored,
+            RolledBack, StorePublished, Validated,
         };
         match &self.intent {
             self::Intent::Capture { .. } => matches!(
@@ -432,19 +398,14 @@ impl Operation {
                     | (StorePublished, Done)
                     | (Intent | Acquired | Validated, RolledBack)
             ),
-            self::Intent::Publish { .. } => matches!(
-                (self.phase(), next),
-                (Intent, Complete(_))
-                    | (Complete(_), Verified)
-                    | (Verified, Record(_))
-                    | (Record(_), Indexed)
-                    | (Indexed, Done)
-                    | (Intent | Verified, RejectedBackup)
-                    | (RejectedBackup, Cancelled)
-                    | (Intent | Complete(_) | Verified | RejectedBackup, Forget(_))
-                    | (Forget(_), Forgotten)
-            ),
-            self::Intent::GitPublish { remotes, .. } => self.git_transition(next, remotes),
+            self::Intent::Publish {
+                recovery: PublicationRecovery::Restic { .. },
+                ..
+            } => self.restic_transition(next),
+            self::Intent::Publish {
+                recovery: PublicationRecovery::Git { remotes, .. },
+                ..
+            } => self.git_transition(next, remotes),
             self::Intent::Restore { .. } => matches!(
                 (self.phase(), next),
                 (Intent, Restored)
@@ -458,22 +419,61 @@ impl Operation {
     }
 
     fn encode(&self, sequence: usize, phase: &Phase) -> String {
+        self.encode_version(sequence, phase, "3")
+    }
+
+    fn encode_version(&self, sequence: usize, phase: &Phase, version: &str) -> String {
+        let lifecycle = matches!(
+            phase,
+            Phase::Intent | Phase::Cancelled | Phase::Forgotten | Phase::Done
+        );
         let (phase, details) = phase.fields();
-        let payload = format!(
-            "{} {} {sequence} {} {} {} {} {phase} {details} {}",
-            if matches!(self.intent.kind(), "git-publish" | "git-restore") {
-                "2"
+        let (phase, details) =
+            if version == "3" && matches!(self.intent, Intent::Publish { .. }) && !lifecycle {
+                (
+                    "native",
+                    hex(format!("{phase} {details}").as_bytes()).into(),
+                )
             } else {
-                "1"
-            },
+                (phase, details)
+            };
+        let (kind, fields) = match (version, &self.intent) {
+            ("3", Intent::Publish { .. }) => ("publish", self.recovery_envelope()),
+            (
+                "3",
+                Intent::Restore {
+                    backend,
+                    replace_empty,
+                    repository,
+                    ..
+                },
+            ) => (
+                "restore",
+                format!(
+                    "{backend} {} {} 1 {}",
+                    u8::from(*replace_empty),
+                    self.intent.legacy_kind(),
+                    hex(repository.as_str().as_bytes())
+                ),
+            ),
+            _ => (self.intent.legacy_kind(), self.intent.fields()),
+        };
+        let payload = format!(
+            "{version} {} {sequence} {kind} {} {} {} {phase} {details} {fields}",
             self.id,
-            self.intent.kind(),
             self.capture,
             self.dataset,
             self.intent.identifier(),
-            self.intent.fields()
         );
         format!("{} {payload}\n", checksum(payload.as_bytes()))
+    }
+
+    fn recovery_envelope(&self) -> String {
+        format!(
+            "{} 1 {}",
+            self.intent.legacy_kind(),
+            hex(self.intent.fields().as_bytes())
+        )
     }
 
     fn decode(payload: &str) -> Option<(Self, usize, Phase)> {
@@ -497,19 +497,51 @@ impl Operation {
         let sequence = sequence.parse().ok()?;
         let capture = capture.parse().ok()?;
         let dataset = dataset.parse().ok()?;
-        if !matches!(
-            (*version, *kind),
-            ("2", "git-publish" | "git-restore") | ("1", "capture" | "publish" | "restore")
-        ) {
-            return None;
-        }
-        let intent = Intent::parse(kind, destination, capture, extra)?;
-        let phase = Phase::parse(name, details)?;
+        let intent = match (*version, *kind, extra) {
+            ("3", "publish", [adapter_kind @ ("publish" | "git-publish"), "1", payload]) => {
+                let payload = String::from_utf8(unhex(payload)?).ok()?;
+                let details = payload.split(' ').collect::<Vec<_>>();
+                Intent::parse(adapter_kind, destination, capture, &details, false)?
+            }
+            (
+                "3",
+                "restore",
+                [
+                    backend,
+                    policy,
+                    adapter_kind @ ("restore" | "git-restore"),
+                    "1",
+                    payload,
+                ],
+            ) => {
+                let binding = String::from_utf8(unhex(payload)?).ok()?;
+                Intent::parse(
+                    adapter_kind,
+                    destination,
+                    capture,
+                    &[&binding, backend, policy],
+                    false,
+                )?
+            }
+            ("3", "capture", _)
+            | ("2", "git-publish" | "git-restore", _)
+            | ("1", "capture" | "publish" | "restore", _) => {
+                Intent::parse(kind, destination, capture, extra, true)?
+            }
+            _ => return None,
+        };
+        let phase = if *version == "3" && *kind == "publish" && *name == "native" {
+            let data = String::from_utf8(unhex(details)?).ok()?;
+            let (native_phase, detail) = data.split_once(' ')?;
+            Phase::parse(native_phase, detail)?
+        } else {
+            Phase::parse(name, details)?
+        };
         Some((Self::new(id, capture, dataset, intent), sequence, phase))
     }
 }
 
-fn unhex(encoded: &str) -> Option<Vec<u8>> {
+pub(super) fn unhex(encoded: &str) -> Option<Vec<u8>> {
     let bytes = encoded.as_bytes().chunks_exact(2);
     if !bytes.remainder().is_empty() {
         return None;
@@ -562,7 +594,13 @@ impl Log {
                 return Err(corrupt());
             }
             let (op, sequence, phase) = Operation::decode(payload).ok_or_else(corrupt)?;
-            if op.encode(sequence, &phase).as_bytes().strip_suffix(b"\n") != Some(line) {
+            let (version, _) = payload.split_once(' ').ok_or_else(corrupt)?;
+            if op
+                .encode_version(sequence, &phase, version)
+                .as_bytes()
+                .strip_suffix(b"\n")
+                != Some(line)
+            {
                 return Err(corrupt());
             }
             if let Some(before) = log.operations.get_mut(&op.id) {
@@ -585,7 +623,7 @@ impl Log {
 }
 
 pub(crate) struct Journal<'a> {
-    root: &'a Path,
+    pub(super) root: &'a Path,
     _lock: File,
 }
 
@@ -640,7 +678,10 @@ impl<'a> Journal<'a> {
             .operations
             .get(&operation.id)
             .ok_or(Error::UnknownOperation(operation.id))?;
-        if current.phases != operation.phases || !current.transition(&phase) {
+        if current.phases != operation.phases
+            || current.encode(0, &Phase::Intent) != operation.encode(0, &Phase::Intent)
+            || !current.transition(&phase)
+        {
             return Err(Error::InvalidTransition(operation.id));
         }
         self.append(&log, current, current.phases.len(), &phase)?;
@@ -748,12 +789,89 @@ mod tests {
             assert_eq!(sequence, 0);
             assert!(op.transition(&Phase::Restored));
             assert_eq!(
-                op.encode(sequence, &phase),
+                op.encode_version(sequence, &phase, payload.split_once(' ').unwrap().0),
                 format!("{} {payload}\n", checksum(payload.as_bytes()))
             );
         }
         assert!(Operation::decode(&git.replacen("2 ", "1 ", 1)).is_none());
         assert!(Operation::decode(&restic.replacen("1 ", "2 ", 1)).is_none());
         assert!(Operation::decode(&format!("{}1", git.strip_suffix('0').unwrap())).is_none());
+    }
+
+    #[test]
+    fn mixed_journal_advances_and_compacts_an_in_flight_v2_publication() {
+        let directory = std::env::temp_dir().join(format!(
+            "dirt-journal-migration-{}",
+            dirt_platform::new_capture_id(&dirt_platform::OsRandom).unwrap()
+        ));
+        durable::private_dir(&directory).unwrap();
+        let result = mixed_journal(&directory);
+        durable::remove_stage(&directory).unwrap();
+        result.unwrap();
+    }
+
+    fn mixed_journal(directory: &Path) -> Result<(), Error> {
+        const CAPTURE: &str = "00000000-0000-4000-8000-000000000002";
+        const DATASET: &str = "00000000-0000-4000-8000-000000000003";
+        const REPO: &str = "00000000-0000-4000-8000-000000000004";
+        let terminal = "00000000-0000-4000-8000-000000000005";
+        let pending = "00000000-0000-4000-8000-000000000006";
+        let binding = "a".repeat(64);
+        let object = "b".repeat(40);
+        let mut fixture = String::new();
+        let mut v1 = |sequence, phase| {
+            let text = format!(
+                "1 {terminal} {sequence} capture {CAPTURE} {DATASET} - {phase} - 1000 0 2f736f75726365"
+            );
+            writeln!(fixture, "{} {text}", checksum(text.as_bytes())).unwrap();
+        };
+        for (sequence, phase) in ["intent", "acquired", "validated", "store-published", "done"]
+            .into_iter()
+            .enumerate()
+        {
+            v1(sequence, phase);
+        }
+        for (sequence, phase, detail) in [
+            (0, "intent", "-"),
+            (1, "git-complete", object.as_str()),
+            (2, "git-capture-ref", "-"),
+        ] {
+            let text = format!(
+                "2 {pending} {sequence} git-publish {CAPTURE} {DATASET} {REPO} {phase} {detail} sha256:{binding}"
+            );
+            writeln!(fixture, "{} {text}", checksum(text.as_bytes())).unwrap();
+        }
+        let path = directory.join("journal");
+        fs::write(&path, fixture)?;
+        let journal = Journal::lock(directory)?;
+        let pending = pending.parse().unwrap();
+        let log = journal.read()?;
+        assert_eq!(log.operations.len(), 2);
+        let mut operation = log.operations[&pending].clone();
+        assert_eq!(operation.phase(), &Phase::GitCaptureRef);
+        journal.advance(&mut operation, Phase::Verified)?;
+        let mixed = fs::read_to_string(&path)?;
+        assert_eq!(mixed.lines().last().unwrap().split(' ').nth(1), Some("3"));
+        assert_eq!(
+            journal.read()?.operations[&pending].phase(),
+            &Phase::Verified
+        );
+
+        journal.compact()?;
+        let compact = fs::read_to_string(&path)?;
+        assert_eq!(compact.lines().count(), 4);
+        assert!(
+            compact
+                .lines()
+                .all(|line| line.split(' ').nth(1) == Some("3"))
+        );
+        let log = journal.read()?;
+        assert_eq!(log.operations.len(), 1);
+        assert_eq!(log.operations[&pending].phase(), &Phase::Verified);
+        assert_eq!(
+            log.operations[&pending].git_complete().unwrap().as_str(),
+            object
+        );
+        Ok(())
     }
 }

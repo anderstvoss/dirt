@@ -436,7 +436,11 @@ impl Repository {
         Self::installable(report)
     }
 
-    fn retrieve_restore(
+    /// Downloads a verified complete pair into an absent private directory.
+    ///
+    /// # Errors
+    /// Returns an error for a missing pair, invalid metadata or payload damage.
+    pub fn retrieve_restore(
         &self,
         dataset: DatasetId,
         capture: CaptureId,

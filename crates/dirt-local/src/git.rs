@@ -11,9 +11,9 @@ use dirt_git::{Locators, Oid, PublicationEvent, Remote, Repository};
 use dirt_platform::{RandomSource, durable, new_capture_id};
 
 use super::{
-    Error, Local, OperationId, PublicationStatus, RecoveryAction, RecoveryMode, checkpoint,
-    ensure_private_dir,
-    journal::{self, Intent, Journal, Operation, Phase},
+    Capability, Error, Local, OperationId, PublicationStatus, RecoveryAction, RecoveryMode,
+    checkpoint, ensure_private_dir,
+    journal::{self, Intent, Journal, Operation, Phase, PublicationRecovery},
 };
 
 /// One Git repository and its independently tracked replication targets.
@@ -83,12 +83,14 @@ impl PublicationBackend for GitDestination<'_> {
 }
 
 impl GitDestination<'_> {
-    pub(super) fn repository_binding(&self) -> String {
+    /// Returns the registry binding fingerprint for this opened repository.
+    #[must_use]
+    pub fn repository_binding(&self) -> String {
         let (device, inode) = self.repository.identity();
         journal::checksum(format!("git {device} {inode}").as_bytes())
     }
 
-    fn intent(&self, destination: RepositoryId) -> Result<Intent, Error> {
+    pub(super) fn intent(&self, destination: RepositoryId) -> Result<Intent, Error> {
         let repository = self.repository_binding();
         let remotes = self
             .remotes
@@ -107,23 +109,28 @@ impl GitDestination<'_> {
                 Ok((id, format!("{kind}:{fingerprint}")))
             })
             .collect::<Result<_, Error>>()?;
-        Ok(Intent::GitPublish {
+        Ok(Intent::Publish {
             destination,
-            repository,
-            remotes,
+            recovery: PublicationRecovery::Git {
+                repository,
+                remotes,
+            },
         })
     }
 
     fn check_binding(&self, op: &Operation, destination: RepositoryId) -> Result<(), Error> {
-        let Intent::GitPublish {
-            repository,
-            remotes,
+        let Intent::Publish {
+            recovery:
+                PublicationRecovery::Git {
+                    repository,
+                    remotes,
+                },
             ..
         } = &op.intent
         else {
             return Err(Error::InvalidTransition(op.id));
         };
-        if !matches!(self.intent(destination)?, Intent::GitPublish { repository: bound, remotes: configured, .. }
+        if !matches!(self.intent(destination)?, Intent::Publish { recovery: PublicationRecovery::Git { repository: bound, remotes: configured }, .. }
             if &bound == repository && &configured == remotes)
         {
             return Err(Error::DestinationBinding(destination));
@@ -133,23 +140,6 @@ impl GitDestination<'_> {
 }
 
 impl Local<'_> {
-    /// Publishes to a destination registered with either backend.
-    ///
-    /// # Errors
-    /// Returns a typed backend, capture or transaction error.
-    pub fn publish_to(
-        &self,
-        capture: CaptureId,
-        destination: RepositoryId,
-        random: &dyn RandomSource,
-    ) -> Result<Publication, Error> {
-        let backend: &dyn PublicationBackend = match self.git_backends.get(&destination) {
-            Some(git) => git,
-            None => self.backend(destination)?,
-        };
-        backend.publish_for(self, capture, destination, random)
-    }
-
     /// Publishes to a Git destination and verifies every configured replication.
     ///
     /// # Errors
@@ -177,13 +167,18 @@ impl Local<'_> {
         &self,
         destination: RepositoryId,
     ) -> Result<&GitDestination<'_>, Error> {
-        self.git_backends
+        self.bindings
+            .git
             .get(&destination)
             .ok_or(Error::BackendUnavailable(destination))
     }
 
     fn git_scope(&self, op: &Operation) -> Result<(RepositoryId, &GitDestination<'_>), Error> {
-        let Intent::GitPublish { destination, .. } = op.intent else {
+        let Intent::Publish {
+            destination,
+            recovery: PublicationRecovery::Git { .. },
+        } = op.intent
+        else {
             return Err(Error::InvalidTransition(op.id));
         };
         let backend = self.git_backend(destination)?;
@@ -191,7 +186,7 @@ impl Local<'_> {
         Ok((destination, backend))
     }
 
-    fn publish_git_locked(&self, op: &mut Operation) -> Result<Locators, Error> {
+    pub(super) fn publish_git_locked(&self, op: &mut Operation) -> Result<Locators, Error> {
         let (destination, backend) = self.git_scope(op)?;
         let stored = self.store.get_capture(op.capture)?;
         if stored.record.dataset() != op.dataset {
@@ -333,10 +328,15 @@ impl Local<'_> {
         let op = self.find(operation)?;
         let _lock = self.operation_lock(&op, true)?;
         let mut op = self.find(operation)?;
-        let (_, backend) = self.git_scope(&op)?;
+        let (destination, backend) = self.git_scope(&op)?;
         if op.phase() == &Phase::Forgotten {
             return Ok(());
         }
+        self.check_registration(
+            &Journal::lock(&self.root)?,
+            destination,
+            Some(Capability::CleanupOrphans),
+        )?;
         if op.phase() != &Phase::GitDelete(oid.clone()) {
             let state = backend.repository.capture_refs(op.dataset, op.capture)?;
             if state.record.is_some() || state.complete.as_ref() != Some(oid) {
@@ -373,7 +373,7 @@ impl Local<'_> {
             let log = Journal::lock(&self.root)?.read()?;
             let requested = backend.intent(destination)?;
             let pending = log.operations.values().find(|op| op.capture == capture && !op.phase().terminal()
-                && matches!(op.intent, Intent::GitPublish { destination: id,.. } if id == destination));
+                && matches!(op.intent, Intent::Publish { destination: id, recovery: PublicationRecovery::Git { .. } } if id == destination));
             if let Some(op) = pending {
                 backend.check_binding(op, destination)?;
                 (op.dataset, None)
