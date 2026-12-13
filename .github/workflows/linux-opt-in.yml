@@ -14,14 +14,16 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  linux-opt-in:
-    name: Linux opt-in and privileged tests (${{ matrix.arch }})
+  shard:
+    name: Linux opt-in shard (${{ matrix.arch }}, ${{ matrix.shard }})
     if: ${{ !github.event.repository.private }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
+        shard: [restic-matrix, local, platform]
+        arch: [amd64, arm64]
         include:
           - os: ubuntu-24.04
             arch: amd64
@@ -150,8 +152,9 @@ jobs:
       - name: Build test executables as runner user
         run: python3 scripts/linux-opt-in.py build "$RUNNER_TEMP/dirt-opt-in/plan.json"
 
-      - name: Run ordinary-user Rust and Python tests
+      - name: Run ordinary-user tests for this shard
         env:
+          DIRT_OPT_IN_SHARD: ${{ matrix.shard }}
           DIRT_TEST_REQUIRE: linux,ordinary,ext4,userns,group,restic,xattr,gnu-time,git,ssh,https
         run: |
           ulimit -c 0
@@ -167,18 +170,19 @@ jobs:
           export DIRT_TEST_SECONDARY_GID
           DIRT_TEST_SECONDARY_GID=$(getent group dirt-ci-fixture | cut -d: -f3)
           test -n "$DIRT_TEST_SECONDARY_GID"
-          exec python3 scripts/linux-opt-in.py unprivileged "$setup/plan.json"
+          exec python3 scripts/linux-opt-in.py unprivileged "$setup/plan.json" --shard "$DIRT_OPT_IN_SHARD"
           SH
           sg dirt-ci-fixture -c 'exec sg "$(id -gn "$(id -un)")" -c "exec bash \"\$RUNNER_TEMP/dirt-opt-in/run-ordinary.sh\""'
 
-      - name: Run exact privileged xattr cases as real root (sudo)
+      - name: Run exact privileged cases as real root (sudo)
+        if: matrix.shard == 'platform'
         run: |
           ulimit -c 0
           setup="$RUNNER_TEMP/dirt-opt-in"
           export TMPDIR="$setup/scratch/tmp"
           export DIRT_TEST_RESTIC="$setup/bin/restic"
           export DIRT_TEST_ROOT_HOME="$setup/scratch/root-home"
-          python3 scripts/linux-opt-in.py root "$setup/plan.json"
+          python3 scripts/linux-opt-in.py root "$setup/plan.json" --shard platform
 
       - name: Release ext4 scratch and restore namespace setting (sudo)
         if: always()
@@ -193,3 +197,27 @@ jobs:
             sudo --non-interactive sysctl -q -w "kernel.apparmor_restrict_unprivileged_userns=$previous" || status=1
           fi
           exit "$status"
+
+  amd64:
+    name: Linux opt-in and privileged tests (amd64)
+    needs: shard
+    if: ${{ always() && !github.event.repository.private }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require all shards to succeed
+        env:
+          SHARD_RESULT: ${{ needs.shard.result }}
+        run: test "$SHARD_RESULT" = success
+
+  arm64:
+    name: Linux opt-in and privileged tests (arm64)
+    needs: shard
+    if: ${{ always() && !github.event.repository.private }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    steps:
+      - name: Require all shards to succeed
+        env:
+          SHARD_RESULT: ${{ needs.shard.result }}
+        run: test "$SHARD_RESULT" = success

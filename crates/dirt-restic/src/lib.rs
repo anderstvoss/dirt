@@ -3,6 +3,7 @@
 #![cfg(target_os = "linux")]
 
 mod allowlist;
+mod coordinator;
 mod index;
 mod json;
 mod keys;
@@ -333,6 +334,12 @@ impl Repository {
                 operation_lock: None,
             },
         })
+    }
+
+    /// Returns the exact native locator of this handle.
+    #[must_use]
+    pub fn native_locator(&self) -> &std::ffi::OsStr {
+        &self.cli.location
     }
 
     /// Use a persistent Restic cache instead of the environment-derived default.

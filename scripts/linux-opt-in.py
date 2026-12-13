@@ -7,8 +7,12 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 import unittest
 
+
+SHARDS = ("restic-matrix", "local", "platform")
+RESTIC_MATRIX = "tests::conformance::restic_conformance_interruption_matrix"
 
 ROOT_CASES = (
     "root_trusted_xattr_round_trip",
@@ -50,6 +54,7 @@ def build(plan):
     command = ["cargo", "test", "--locked", "--workspace", "--all-features",
                "--no-run", "--quiet", "--message-format=json"]
     root_source = Path.cwd() / "crates/dirt-restic/tests/restic.rs"
+    local_source = Path.cwd() / "crates/dirt-local/src/lib.rs"
     with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as cargo:
         suites = {}
         for line in cargo.stdout:
@@ -60,6 +65,7 @@ def build(plan):
                     and event["executable"]):
                 suites[event["executable"]] = {
                     "name": event["target"]["name"],
+                    "local_suite": Path(event["target"]["src_path"]) == local_source,
                     "root_suite": Path(event["target"]["src_path"]) == root_source,
                 }
         if cargo.wait():
@@ -76,12 +82,13 @@ def list_tests(executable, flags=()):
 
 
 def run_suite(args, expected, label):
+    start = time.monotonic()
     code, output = run(args)
     summaries = SUMMARY.findall(output)
     soft_skip = re.search(r"\bskipped\b", output, re.IGNORECASE)
     if code or not summaries or summaries[-1] != (str(expected), "0") or soft_skip:
         raise SystemExit(f"{label} failed or skipped tests (expected {expected} passes)\n{sanitized(output)}")
-    print(f"{label}: {expected} passed", flush=True)
+    print(f"{label}: {expected} passed in {time.monotonic() - start:.2f}s", flush=True)
 
 
 def preflight():
@@ -105,29 +112,79 @@ def preflight():
             raise SystemExit(f"required {requirement}: runner preflight failed")
 
 
-def unprivileged(suites):
-    preflight()
-    ordinary = ignored = 0
+def partition(suites, list_inventory=list_tests):
+    """Partition explicit (executable, test) identities from the full harness inventory."""
+    ordinary = {}
+    gated = {}
+    assignments = {name: {} for name in SHARDS}
+    privileged = set()
+    hosted_excluded = set()
+    if sum(suite["local_suite"] for suite in suites.values()) != 1:
+        raise SystemExit("Expected exactly one dirt-local test executable")
     for executable, suite in suites.items():
-        excluded = set(ROOT_CASES) | HOSTED_EXCLUSIONS.keys() if suite["root_suite"] else set()
-        gated = list_tests(executable, ("--ignored",))
-        if excluded - gated:
-            raise SystemExit("The root or hosted-exclusion list disagrees with the Restic harness")
-        tests = list_tests(executable)
-        expected = len(tests - excluded)
-        args = [executable, "--include-ignored", "--nocapture"]
-        for case in sorted(excluded):
-            args.extend(["--skip", case])
-        run_suite(args, expected, suite["name"])
-        ignored += len(gated - excluded)
-        ordinary += len(tests - gated)
-    for name, reason in HOSTED_EXCLUSIONS.items():
-        print(f"Hosted exclusion {name}: {reason}", flush=True)
-    result = unittest.TextTestRunner(verbosity=1).run(unittest.defaultTestLoader.discover("experiments/tests"))
-    if not result.wasSuccessful() or result.skipped:
-        raise SystemExit("Required Python lab tests failed or skipped")
-    print(f"Ordinary user total: {ordinary} ordinary Rust, {ignored} opt-in Rust, "
-          f"{result.testsRun} Python passed", flush=True)
+        tests = list_inventory(executable)
+        ignored = list_inventory(executable, ("--ignored",))
+        if ignored - tests:
+            raise SystemExit("The ignored inventory contains an unknown test")
+        ordinary[executable] = tests - ignored
+        gated[executable] = ignored
+        if suite["root_suite"]:
+            privileged = {(executable, case) for case in ROOT_CASES}
+            hosted_excluded = {(executable, case) for case in HOSTED_EXCLUSIONS}
+        if suite["local_suite"]:
+            if RESTIC_MATRIX not in ignored:
+                raise SystemExit("The local Restic interruption matrix is missing from the ignored inventory")
+            assignments["restic-matrix"][executable] = {RESTIC_MATRIX}
+            assignments["local"][executable] = tests - {RESTIC_MATRIX}
+        else:
+            exclusions = ROOT_CASES + tuple(HOSTED_EXCLUSIONS) if suite["root_suite"] else ()
+            assignments["platform"][executable] = tests.difference(exclusions)
+
+    gated_cases = {(path, case) for path, tests in gated.items() for case in tests}
+    if (privileged | hosted_excluded) - gated_cases:
+        raise SystemExit("The root or hosted-exclusion list disagrees with the Restic harness")
+    full = gated_cases | {(path, case) for path, tests in ordinary.items() for case in tests}
+    validate_partition(full, assignments, privileged, hosted_excluded)
+    return assignments, ordinary, gated
+
+
+def validate_partition(full, assignments, privileged, hosted_excluded):
+    partitions = [
+        {(path, case) for path, tests in shard.items() for case in tests}
+        for shard in assignments.values()
+    ] + [privileged, hosted_excluded]
+    union = set().union(*partitions)
+    if full != union or len(full) != sum(map(len, partitions)):
+        raise SystemExit("The Linux opt-in shards do not partition the full test inventory")
+
+
+def unprivileged(suites, shard=None):
+    preflight()
+    assignments, ordinary, gated = partition(suites)
+    selected = (shard,) if shard else SHARDS
+    for name in selected:
+        ordinary_count = gated_count = python_count = 0
+        for executable, tests in assignments[name].items():
+            args = [executable, "--include-ignored", "--nocapture"]
+            if name == "restic-matrix":
+                args.extend(["--exact", RESTIC_MATRIX])
+            else:
+                for case in sorted((ordinary[executable] | gated[executable]) - tests):
+                    args.extend(["--skip", case])
+            run_suite(args, len(tests), suites[executable]["name"])
+            ordinary_count += len(tests & ordinary[executable])
+            gated_count += len(tests & gated[executable])
+        if name == "platform":
+            for case, reason in HOSTED_EXCLUSIONS.items():
+                print(f"Hosted exclusion {case}: {reason}", flush=True)
+            result = unittest.TextTestRunner(verbosity=1).run(
+                unittest.defaultTestLoader.discover("experiments/tests")
+            )
+            if not result.wasSuccessful() or result.skipped:
+                raise SystemExit("Required Python lab tests failed or skipped")
+            python_count = result.testsRun
+        print(f"{name}: {ordinary_count} ordinary Rust, {gated_count} opt-in Rust, "
+              f"{python_count} Python passed", flush=True)
 
 
 def root(suites):
@@ -156,12 +213,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("phase", choices=("build", "unprivileged", "root"))
     parser.add_argument("plan", type=Path)
+    parser.add_argument("--shard", choices=SHARDS)
     args = parser.parse_args()
     if args.phase == "build":
         build(args.plan)
         return
     suites = json.loads(args.plan.read_text())
-    (root if args.phase == "root" else unprivileged)(suites)
+    if args.phase == "root":
+        if args.shard not in (None, "platform"):
+            parser.error("the real-root cases belong to the platform shard")
+        partition(suites)
+        root(suites)
+    else:
+        unprivileged(suites, args.shard)
 
 
 if __name__ == "__main__":

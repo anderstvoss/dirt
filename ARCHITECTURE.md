@@ -85,24 +85,45 @@ same capture ID and time through a caller-authorized retry. It commits a verifie
 metadata record, parts and independent file data as one local store directory.
 Store records alone rebuild the history catalog.
 
-Restic publication is a separate operation per configured destination. A
-complete snapshot, its verified record marker and the destination's local index
-precede the journal's completion entry. Recovery binds native artifacts to
-existing snapshot tags and the independent host tokens reserved at intent.
-A caller can resume publication or request an orphan report. Forgetting requires
-explicit authorization for an exact owned unpublished snapshot. Git journals
-the complete commit OID, capture ref, verification, marker ref and per-remote
-replication before its index and completion. Git orphan cleanup requires its
-journaled operation and exact complete OID.
+The installation registry associates a stable logical repository ID with its
+backend kind, native locator, endpoint, executor, capabilities and binding
+fingerprint. A caller supplies the process-local handle and credentials.
+Operations select repository IDs explicitly. Native configuration cannot
+select placements in a registry-backed installation.
 
-Both adapters use coordinator-managed sibling staging, verification, an
-atomic installation and journaled recovery. Git restore requires an absent
-destination. Restic also accepts an empty directory. Recovery records the
-move before verifying the installed tree and reports any device creation
-denials recorded during staging. Restic restore retains the v1 journal
-grammar. Git restore uses v2 and binds the selected repository. Linux ext4
-conformance tests exercise both adapters through the coordinator, including
-process aborts before and after installation.
+[`dirt-backend`](crates/dirt-backend/README.md) defines the repository
+contract below the coordinator and native adapters. Its types carry logical
+capture objects, capabilities, presence, native locators and typed errors.
+Arrows point from prerequisites to consumers. Test-only dependencies are
+omitted.
+
+```mermaid
+flowchart LR
+    core[dirt-core] --> capture[dirt-capture]
+    core --> contract[dirt-backend]
+    capture --> contract
+    contract --> coordinator[dirt-local]
+    contract --> git[dirt-git]
+    contract --> restic[dirt-restic]
+```
+
+The coordinator selects and locks a repository, checks authorization, and
+records durable progress. Adapters implement publication, record-only
+listing, presence, verified retrieval, native recovery and exact orphan
+cleanup. Journal v3 carries adapter-tagged, versioned recovery payloads.
+The journal reader maps earlier v1 and v2 lines into the same model.
+The bound adapter validates its payload and checkpoint sequence before native
+work. Invalid pending payloads appear as typed recovery failures and remain
+available for inspection after compaction. The CI dependency check follows
+normal Cargo edges from `dirt-local` across every feature and target.
+
+Both adapters retrieve logical capture objects into private sibling staging.
+The coordinator then materializes from the manifest, verifies the tree and
+installs it atomically. Installation defaults to an absent destination and
+requires explicit permission to replace an empty directory. Recovery records
+the move before verifying the installed tree and reports any device creation
+denials recorded during staging. Linux ext4 conformance tests exercise both
+adapters through process aborts before and after installation.
 
 ## Future synchronization and availability
 

@@ -279,11 +279,32 @@ impl Repository {
         })
     }
 
-    /// Returns the presence of a complete snapshot, a record and an index entry.
-    /// Verifies the pair when both snapshots exist.
+    /// Reports presence of the complete and record roles without opening payloads.
     ///
     /// # Errors
-    /// Returns a verification, index or repository error.
+    /// Returns an error if native inventory is malformed or inaccessible.
+    pub fn capture_presence(
+        &self,
+        dataset: DatasetId,
+        capture: CaptureId,
+    ) -> ResultOf<(bool, bool)> {
+        self.operation(|| {
+            let inventory = self.inventory()?;
+            Ok((
+                inventory
+                    .iter()
+                    .any(|snapshot| valid_tags(snapshot, capture, dataset, "complete")),
+                inventory
+                    .iter()
+                    .any(|snapshot| valid_tags(snapshot, capture, dataset, "record")),
+            ))
+        })
+    }
+
+    /// Returns the presence of a complete snapshot, a record and an index entry.
+    ///
+    /// # Errors
+    /// Returns an inventory, index or repository error.
     pub fn publication_presence(
         &self,
         repository: &SnapshotId,
@@ -295,9 +316,6 @@ impl Repository {
             let inventory = self.inventory()?;
             let (complete, record) = snapshots_by_role(&inventory, id);
             let indexed = index::read(&self.published_index)?.contains(&id);
-            if !complete.is_empty() && !record.is_empty() {
-                self.checked_capture(id)?;
-            }
             Ok((!complete.is_empty(), !record.is_empty(), indexed))
         })
     }
@@ -325,6 +343,31 @@ impl Repository {
                 return Err(restore_error(&snapshot, report));
             }
             Ok(report)
+        })
+    }
+
+    /// Downloads a verified complete pair into an absent private directory.
+    ///
+    /// # Errors
+    /// Returns an error for a changed repository, missing pair or damaged objects.
+    pub fn retrieve_restore(
+        &self,
+        repository: &SnapshotId,
+        id: CaptureId,
+        native: &Path,
+    ) -> ResultOf<(CaptureRecord, super::CheckedParts)> {
+        self.operation(|| {
+            self.require_identity(repository)?;
+            let (snapshot, copy, parts) = self.checked_capture(id)?;
+            self.cli.restore_data(&snapshot, native)?;
+            dirt_capture::level2::verify_download(
+                &native.join("meta"),
+                &native.join("data"),
+                &copy.record,
+                &parts,
+            )
+            .map_err(|error| super::layout_error(&snapshot, error))?;
+            Ok((copy.record, parts))
         })
     }
 

@@ -16,6 +16,14 @@ The recovery README has a Git-specific introduction and the same Python rebuild
 script. The capture crate owns the common layout and materializer because both
 adapters already depend on its scanner and verified payload spool.
 
+## Coordinator binding
+
+Use `dirt_git::GitDestination` as a `dirt_backend::RepositoryBackend` in
+the coordinator's repository map. It borrows an open bare repository and
+takes explicitly supplied transfer targets. For a new registry-backed
+publication, supply an empty transfer map. The adapter owns the Git
+checkpoint sequence and the codec for its legacy v2 and v3 recovery data.
+
 ## Stored fields
 
 | Field | Value and check |

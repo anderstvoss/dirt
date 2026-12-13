@@ -7,6 +7,20 @@ user namespaces on the disposable runner and restores the previous AppArmor
 sysctl value during cleanup. The root lane uses the same unprivileged build
 and runs three exact test names with a minimal environment.
 
+Each architecture runs three parallel shards. The Restic interruption matrix
+runs by itself, the local shard runs the remaining coordinator tests, and
+the platform shard runs every other Rust binary, the Python tests and the
+three real-root cases. Each runner checks that the executable inventories
+partition exactly across these assignments and the single hosted exclusion.
+Both required check names are preserved and require the whole shard matrix
+to succeed.
+
+The [pre-split run](https://github.com/anderstvoss/dirt/actions/runs/48967531854)
+took 17m 57s on amd64 and 23m 05s on arm64. The `dirt_local` binary accounted
+for 12m 33s and 17m 07s respectively. These timings are elapsed times from
+the preceding binary's pass line to this binary's pass line. The sharded
+driver records elapsed time alongside the exact pass count for each invocation.
+
 ## Gated test inventory
 
 | Gated tests | Requirements | Coverage on both Ubuntu architectures |
@@ -60,6 +74,9 @@ export DIRT_TEST_REQUIRE=linux,ordinary,ext4,userns,group,restic,xattr,gnu-time,
 python3 scripts/linux-opt-in.py build "$TMPDIR/test-plan.json"
 python3 scripts/linux-opt-in.py unprivileged "$TMPDIR/test-plan.json"
 ```
+
+Pass `--shard restic-matrix`, `--shard local` or `--shard platform` to
+`unprivileged` to reproduce a single hosted shard.
 
 On a machine with real root and the required capabilities, set
 `DIRT_TEST_ROOT_HOME` to a root-owned private scratch directory. Invoke

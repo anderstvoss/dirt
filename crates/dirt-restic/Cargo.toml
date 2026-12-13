@@ -7,6 +7,7 @@ publish = false
 description = "Verified Restic capture storage for dirt"
 
 [dependencies]
+dirt-backend = { path = "../dirt-backend", version = "=0.0.0" }
 dirt-core = { path = "../dirt-core", version = "0.0.0" }
 dirt-platform = { path = "../dirt-platform", version = "0.0.0" }
 

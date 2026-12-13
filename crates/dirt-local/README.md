@@ -1,13 +1,51 @@
 # Local operations
 
-`dirt-local` coordinates Linux capture, publication and restore through
-Restic and Git. A caller supplies a dedicated private state directory under an existing parent
-and maps local `RepositoryId` values to configured backend handles. Use the same
-state directory and destination IDs across cooperating processes. The
-coordinator stores destination index files and their native repository bindings
-in this state directory. Repository credentials and acquisition options belong
-to the caller.
+`dirt-local` coordinates Linux capture, publication and restore. Supply a
+dedicated private state directory under an existing parent and reuse the
+same state directory across cooperating processes.
 
+## Repository registry
+
+Register a stable `RepositoryId` with `register_repository`. Supply a Git
+device/inode binding digest or a Restic native repository identifier.
+The registration also declares the backend kind, endpoint, executor,
+capabilities and optional display label. A local or mounted endpoint uses
+an absolute native path. Network declarations accept a structured URL with
+no user information, query or fragment. Supply all credentials and
+process configuration separately in repository handles passed to
+`Local::open`. Pass a single map from `RepositoryId` to boxed
+`RepositoryBackend` implementations. Trait objects let one installation
+hold a mix of native backends. The boxes can own a small adapter wrapper
+that borrows a caller-owned handle. Binding checks the native locator and
+fingerprint.
+A changed repository returns `DestinationBinding`.
+
+The `repositories` file is canonical UTF-8 with LF endings. It begins with
+`dirt-repository-registry 1`. Each subsequent row has the ID, backend,
+endpoint, executor, fingerprint, ordered capability tokens, locator and
+label separated by spaces. Locators and labels are lowercase hex of their
+native bytes and UTF-8 bytes respectively. A dash represents an absent label or empty capability set.
+Rows follow logical ID order and the final line carries a SHA-256 checksum
+of the preceding bytes. Replacement runs under the installation lock,
+syncs the temporary file, renames it and syncs the parent directory. The
+incomplete temporary file is discarded on re-open.
+
+List registrations with `repositories`, update a label with
+`relabel_repository` and remove one with `unregister_repository`. Unregister
+requires that every operation referencing the ID has reached a terminal
+phase. Native objects, refs and snapshots remain in the native repositories.
+Publications and restores select an explicit repository ID. The same binding map works on installations with an absent registry. Once the registry exists, all supplied handles must match an
+entry. New registry-backed publications cannot use the legacy replication
+map. A matching legacy map can still recover a journaled operation.
+A Git network locator is a declaration only. Git publication bindings use a
+local or mounted bare repository. Native direct and network transfer
+mechanisms are documented in [the Git adapter](../dirt-git/README.md).
+
+The common operations include publication, record-only enumeration,
+pair presence, verified retrieval for restore, publication recovery and
+cleanup of an explicitly authorized orphan. A successful presence query
+only establishes presence of the selected pair members. Use
+`verify_repository_capture` to verify all logical objects and payload bytes.
 ## Operation phases
 
 | Operation | Journal phases in order | Commit |
@@ -18,6 +56,12 @@ to the caller.
 | Restore | Intent with explicit destination → native data restored into staging → materialized and verified → moved → done | Atomically rename the staged tree into place and sync both affected directories. |
 
 One shared UTF-8 journal lets compaction replace the complete log atomically.
+Version 3 uses one publish intent and one restore intent. Their recovery
+data carries an adapter discriminator, payload version and hex-encoded
+payload. The reader normalizes v1 and v2 lines into those same intents.
+A bound backend validates its own recovery payload and checkpoint sequence.
+A malformed pending payload produces a typed recovery failure and remains
+in the journal. Compaction emits v3 for surviving operations.
 Every line repeats the immutable operation identifiers and carries a SHA-256
 checksum and a per-operation sequence. Local paths use hex-encoded native bytes.
 Only the final LF-free fragment can be discarded. A complete line with a bad
@@ -45,25 +89,23 @@ snapshot, recovers or writes the record marker and updates the index.
 `ReportOrphans` reports a complete snapshot with no publication marker.
 It still repairs an indexed or recorded publication. When Restic reports an
 incomplete backup, recovery can report its orphan without promoting it.
-`forget_unpublished`
+`cleanup_orphan`
 requires the operation and exact snapshot ID, and durably records that
 authorization before invoking Restic. There is no prune. Each destination can
-be available, partial or failed independently. A missing backend registration
-or a backend verification failure is a typed recovery result.
+be available, partial or failed independently. Recovery reports a missing backend registration or a backend verification failure as a typed result.
 
-Git publication and restore entries carry journal version 2. Existing v1 operations retain their
-original grammar and replay. The Git driver recovers immutable refs under
+The Git driver recovers immutable refs under
 `refs/dirt/` using the journal's exact capture ID. The coordinator can return
 the complete OID for authorized orphan deletion. Network and direct replication
 use the same per-remote completion phase. See [the Git adapter](../dirt-git/README.md).
 
 Restores use a private sibling directory, marked with a local user xattr.
-Only that staging entry carries the ownership marker. Linux no-replace rename
-protects an absent destination. `Local::restore_git` accepts an explicit
-dataset, capture, repository ID and absent path. The dataset scopes Git refs.
-`Local::restore` derives the dataset from Restic metadata and also accepts an
-empty directory. For the empty-directory case, the kernel refuses to replace
-a nonempty directory or a non-directory entry. Once the
+Each adapter retrieves a verified record, linked parts and payloads before
+the coordinator materializes the tree. Linux no-replace rename protects an
+absent destination by default. Supply `RestorePolicy::ReplaceEmpty` to
+`restore_from_repository` to authorize replacement of an empty directory.
+The kernel refuses to replace a nonempty directory or a non-directory
+entry. Once the
 verified staged tree is renamed, its absence from owned staging lets recovery
 record the move before reading the destination. Rollback durably enters its
 cleanup phase before deleting verified staging. Intent reserves a previously
@@ -81,7 +123,7 @@ destination index and snapshot inventory.
 
 ## Locking and limits
 
-The installation lock serializes journal and catalog mutation. Capture locks
+The installation lock serializes journal, registry and catalog mutation. Capture locks
 are per dataset. Publish locks are per capture and destination. Restore locks
 are per explicit filesystem destination, so different destinations can proceed
 concurrently. All are kernel advisory `flock` locks. Keep the lock files in

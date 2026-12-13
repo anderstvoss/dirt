@@ -288,6 +288,29 @@ pub fn materialize_verified(
     output: &Path,
     durable: bool,
 ) -> Result<Report, Error> {
+    verify_downloaded_metadata(meta, record, checked)?;
+    materialize_payload(data, &checked.metadata.manifest, output, durable)
+}
+
+/// Verifies downloaded logical objects without materializing a filesystem.
+///
+/// # Errors
+/// Returns an error if the downloaded record, parts or payload bytes differ.
+pub fn verify_download(
+    meta: &Path,
+    data: &Path,
+    record: &CaptureRecord,
+    checked: &CheckedParts,
+) -> Result<(), Error> {
+    verify_downloaded_metadata(meta, record, checked)?;
+    verify_payloads(data, &blobs(&checked.metadata.manifest)?)
+}
+
+fn verify_downloaded_metadata(
+    meta: &Path,
+    record: &CaptureRecord,
+    checked: &CheckedParts,
+) -> Result<(), Error> {
     let stored = fs::read(meta.join("record"))?;
     let sidecar = fs::read(meta.join("record.digest"))?;
     let restored = decode_record_copy(&stored, &sidecar)?;
@@ -306,7 +329,7 @@ pub fn materialize_verified(
             "unexpected metadata parts".into(),
         ));
     }
-    materialize_payload(data, &checked.metadata.manifest, output, durable)
+    Ok(())
 }
 
 fn materialize_payload(

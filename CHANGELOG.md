@@ -1,6 +1,9 @@
 # Changelog
 
 ## Unreleased
+- Move the repository contract below the adapters in `dirt-backend`. Bind Git and Restic through one coordinator API and validate legacy recovery payloads in their owning adapters.
+- Persist logical repository registrations with verified bindings and explicit capabilities. Share restore materialization across Git and Restic, require explicit empty-target replacement, and replay v1 and v2 journal lines with the v3 writer.
+- Run the Linux opt-in matrix in parallel shards while preserving the required check names and exact inventory, pass counts and real-root cases.
 - Add journaled Git restore through the Linux coordinator and a shared Git/Restic conformance suite for publication, restore and interruption recovery.
 - Capture and restore Linux FIFOs and device nodes through manifest metadata. Report device creation denials by path as a partial restore. Record skipped Unix sockets in capture provenance ([#72](https://github.com/anderstvoss/dirt/issues/72)).
 - Allow a caller-selected Git executable and discover its native helpers. Exercise authenticated SSH and HTTPS and interrupted HTTPS receive with live loopback fixtures.

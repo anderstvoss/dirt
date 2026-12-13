@@ -5,6 +5,14 @@ namespace, and an unprivileged user namespace when running as a regular user.
 It uses util-linux `unshare`, `mount`, and `setpriv` plus GNU coreutils. A
 namespace setup failure returns `NamespaceUnavailable`.
 
+## Coordinator binding
+
+A borrowed `dirt_restic::Repository` implements
+`dirt_backend::RepositoryBackend`. Supply it with the caller's normal
+credential settings and pass `Box::new(&repository)` in the coordinator's
+repository map. The adapter validates Restic v1 and v3 recovery payloads
+and preserves exact host-token and snapshot ownership checks.
+
 ## Storage and recovery
 
 A complete snapshot holds `/data` and `/meta`. File payloads live under
