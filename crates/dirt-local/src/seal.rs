@@ -1,52 +1,10 @@
-use std::{
-    fs,
-    io::{self, Write as _},
-    path::{Path, PathBuf},
-};
+use std::io;
 
 use dirt_backend::{CaptureKey, CaptureSeal, SealDigest, SealedCapture};
 use dirt_capture::{Options, PayloadSpool};
 use dirt_core::{graph::CaptureRecord, identity::CaptureId, naming::NameComparison};
-use dirt_store::{Capture, Store};
 
-use crate::{Error, Local, journal};
-
-pub(super) fn capture_dir(store: &Store, id: CaptureId) -> Result<PathBuf, Error> {
-    let payload = store.payload_dir(id);
-    Ok(payload
-        .parent()
-        .ok_or(io::Error::from(io::ErrorKind::InvalidInput))?
-        .to_owned())
-}
-
-pub(super) fn write_seal(dir: &Path, seal: &CaptureSeal) -> Result<(), Error> {
-    journal::replace(dir, "seal", "seal", |file| file.write_all(seal.bytes()))
-}
-
-pub(super) fn check_seal(
-    store: &Store,
-    stored: &Capture,
-    expected: Option<&SealDigest>,
-) -> Result<CaptureSeal, Error> {
-    let id = stored.record.id();
-    let seal = CaptureSeal::new(&stored.record, &stored.filesystem, stored.capture.as_ref())?;
-    let dir = capture_dir(store, id)?;
-    match fs::read(dir.join("seal")) {
-        Ok(bytes) if bytes == seal.bytes() => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound && expected.is_none() => {
-            // Old installations already retained canonical objects. Only
-            // adopt a seal after verifying that those objects are complete.
-            seal.verify_payloads(id, &PayloadSpool::retained(store.payload_dir(id)))?;
-            write_seal(&dir, &seal)?;
-        }
-        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
-        _ => return Err(Error::CaptureMismatch(id)),
-    }
-    if expected.is_some_and(|expected| seal.digest() != *expected) {
-        return Err(Error::CaptureMismatch(id));
-    }
-    Ok(seal)
-}
+use crate::{Error, Local, catalog_storage::check_seal, journal};
 
 impl Local<'_> {
     pub(super) fn capture_seal_for_publication(
@@ -71,7 +29,7 @@ impl Local<'_> {
     ) -> Result<SealDigest, Error> {
         let native =
             CaptureSeal::new(record, &checked.filesystem, checked.capture.as_ref())?.digest();
-        match self.store.get_record(record.id()) {
+        match self.catalog_storage.record(record.id()) {
             Ok(stored) if stored != *record => return Err(Error::CaptureMismatch(record.id())),
             Ok(_) => {}
             Err(dirt_store::StoreError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {}
@@ -97,16 +55,19 @@ impl Local<'_> {
         key: CaptureKey,
         expected: Option<&SealDigest>,
     ) -> Result<SealedCapture, Error> {
-        let stored = self.store.get_capture(key.capture)?;
+        let stored = self.catalog_storage.objects(key.capture)?;
         if stored.record.dataset() != key.dataset {
             return Err(Error::CaptureMismatch(key.capture));
         }
-        let seal = check_seal(&self.store, &stored, expected)?;
+        let seal = check_seal(self.catalog_storage.store(), &stored, expected)?;
         Ok(SealedCapture {
             record: stored.record,
             filesystem: stored.filesystem,
             capture: stored.capture,
-            spool: PayloadSpool::retained(self.store.payload_dir(key.capture)),
+            spool: PayloadSpool::retained(crate::placement::payload_path(
+                self.catalog_storage.store(),
+                key.capture,
+            )),
             expected: seal.digest(),
         })
     }

@@ -47,6 +47,62 @@ a fresh bare repository for verification. An interrupted network receive may
 retain a Git pack lock file with the server's hostname and PID, an accepted
 receiver-side residual. See the [Git adapter documentation](crates/dirt-git/README.md).
 
+## Local storage roles
+
+| Role | Owner | Contents | Removal authority |
+| --- | --- | --- | --- |
+| Catalog | `dirt-local::catalog_storage` through `dirt-store` | Installed canonical records, digest sidecars, seals and metadata bundles. The derived history index can be rebuilt from verified records. | Catalog rebuild replaces the index. Journaled capture cancellation can retire an unpublished sealed capture and its payload together. |
+| Transaction staging | `dirt-local::staging` and the adapters scoped to its work directories | Capture spools, staged stores, outbound backend staging, native verification readback and sibling restore staging. | The owning operation or its recovery removes its private work. Restore cleanup checks the operation's ownership marker. |
+| Cache | `dirt-restic::cache` and the native Restic engine | Rebuildable native repository cache. The local history index belongs to the catalog. Git has no coordinator-owned cache. | Restic manages its cache. Repository inventory can reconstruct the cached data. |
+| Durable placement | `dirt-local::placement` and the registered repository adapters | Installed local payloads and native repositories with a complete object and committed record marker. | Local payload retirement is part of explicit unpublished capture cancellation. The adapters may remove exact authorized native orphans without a committed marker. |
+
+The catalog and payload still share the atomic capture directory install.
+Scratch and readback remain transaction data even when they contain every
+payload byte. The placement query checks installed local payload and the
+native pair in each registered repository. It reports native inventory
+presence separately from full repository verification and journal completion.
+A record-only catalog entry or a native record marker whose complete object
+is missing does not satisfy placement.
+
+### Measured staging on arm64 ext4
+
+The manual test uses a fixed-seed tree with 256 MiB of unique regular data.
+It has 512 files of 16 KiB, four files of 62 MiB, two extra links to one
+large file, a symlink, a FIFO and a socket recorded as skipped provenance.
+Creation of the character and block device fixtures requires `CAP_MKNOD`,
+which was unavailable in this run. Device behavior has separate privileged
+conformance coverage. Git uses a local bare repository and a direct transfer
+to a second local bare repository. Restic uses a local repository. Replay
+begins after an abort following the direct Git complete ref update or the
+Restic complete snapshot write.
+
+The test samples allocated regular-file bytes at the start and end of each
+operation and waits 25 ms between traversals during the operation. It counts each inode once per sample and excludes the source,
+installed restore output, operation bookkeeping and filesystem metadata.
+Native repository bytes
+include writes before their record marker. Readback includes restored native
+objects and any adapter-owned tree materialized to verify them. Scratch
+excludes readback. The combined column records their largest sum in one
+sample, so independent role peaks need not add up to it. These are sampled
+peaks and elapsed times from Rust's test profile using Git 2.47.3 and Restic
+0.20.0. The test allows three payload-sized trees plus 32 MiB for metadata
+and native temporaries. It runs outside the required CI shards.
+
+| Operation | Catalog MiB | Scratch MiB | Readback MiB | Combined scratch peak MiB | Local payload MiB | Native repo MiB | Cache MiB | Seconds | Samples |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Capture to local store | 0.16 | 256.17 | 0.00 | 256.17 | 256.02 | 0.02 | 0.00 | 52.1 | 1708 |
+| Git publish | 0.16 | 256.15 | 512.29 | 768.44 | 256.02 | 518.12 | 0.00 | 142.6 | 3363 |
+| Git restore | 0.16 | 256.02 | 256.14 | 512.16 | 256.02 | 518.12 | 0.00 | 54.3 | 1394 |
+| Git interrupted publish replay | 0.16 | 0.01 | 512.27 | 512.27 | 256.02 | 518.12 | 0.00 | 59.7 | 1634 |
+| Restic publish | 0.16 | 256.15 | 512.14 | 512.14 | 256.02 | 256.34 | 0.16 | 232.9 | 8124 |
+| Restic restore | 0.16 | 256.02 | 256.14 | 512.16 | 256.02 | 256.34 | 0.16 | 371.5 | 13058 |
+| Restic interrupted publish replay | 0.16 | 0.02 | 512.14 | 512.14 | 256.02 | 256.34 | 0.16 | 224.8 | 7925 |
+
+Git publication held the outbound tree and two verified extractions at once.
+Restic released its outbound tree before readback, which held a downloaded
+tree and a separate materialized verification tree. Restore held one
+downloaded and one materialized tree in each adapter.
+
 ## Source acquisition and filesystem contract
 
 Use a backend-neutral acquisition layer with interchangeable validated live reads, linked/staged views, native filesystem snapshots and cooperative application preparation. Distinguish source consistency from binary fidelity: live-read checks cannot prove atomicity, a filesystem snapshot is not automatically application-consistent, and unsaved process memory is outside scope. Capture exact bytes, reject detected inconsistent or unreadable required files, do not publish incomplete native snapshots. All selected backends consume the same acquired state or verified equivalent staged data. Acquire metadata from original source view, not staging filesystem. Stream and hash where practical; no mandatory full copy or unbounded RAM. Provide stable path access for path-oriented engines as needed. Backend staging and source preparation are separate concerns.
@@ -60,8 +116,8 @@ the manifest and publishes from it. Git consumes the same spool. The scanner rec
 attempt's times, number of attempts, declared exclusions and limits in
 `provenance`. The in-memory report also holds failed attempts and diagnostics.
 
-A capture record stores the UTC acquisition start registered at intent. A
-retry keeps that time. Provenance records the actual accepted attempt interval.
+A capture record stores the UTC reservation time registered at intent. A
+retry keeps that time. Provenance records the accepted acquisition interval.
 
 Staging/acquisition preferences are local workspace init/attach configuration, resolved against filesystem/backend/workload and overridable. Actual strategy may be recorded as provenance but must not automatically apply on another host. Trusted opt-in local hooks can prepare/quiesce and resume apps; never execute replicated hook configuration. Future intelligent defaults/work-character profiles #17.
 

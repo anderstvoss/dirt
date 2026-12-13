@@ -21,5 +21,12 @@ digests and payload lengths and hashes against that seal before native writes.
 orphan without resuming publication. The coordinator authorizes any cleanup
 through the existing exact-locator operation.
 
+`Scope::work` is coordinator-owned transaction staging, including temporary
+adapter readback. `Scope::state` carries adapter-specific publication progress.
+The native repository owns its durable objects. The coordinator counts a
+destination when both members of `PairPresence` exist, independently of
+operation progress. Full byte verification uses verified retrieval.
+
+
 See the [architecture dependency diagram](../../ARCHITECTURE.md#local-operations-and-recovery)
 and the [coordinator guide](../dirt-local/README.md).

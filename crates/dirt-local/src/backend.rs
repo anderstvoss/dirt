@@ -1,8 +1,4 @@
-use std::{
-    fs::File,
-    io::Write as _,
-    path::{Path, PathBuf},
-};
+use std::{fs::File, io::Write as _, path::Path};
 
 use dirt_backend::{
     BackendError, CaptureKey, Checkpoint, ErrorKind, Pending, PublicationJournal,
@@ -12,22 +8,15 @@ use dirt_core::{
     graph::CaptureRecord,
     identity::{CaptureId, DatasetId, RepositoryId},
 };
-use dirt_platform::{OsRandom, RandomSource, durable, new_capture_id};
+use dirt_platform::{OsRandom, RandomSource, new_capture_id};
 
 use crate::{
     Capability, Error, Local, NativeLocator, OperationId, PairPresence, Publication,
     PublicationStatus, RecoveryAction, RecoveryMode, RepositoryBackend, checkpoint,
     ensure_private_dir,
     journal::{self, Intent, Journal, Operation, Phase},
+    staging::native_download,
 };
-
-struct Scratch<'a>(&'a Path);
-
-impl Drop for Scratch<'_> {
-    fn drop(&mut self) {
-        let _ = durable::remove_stage(self.0);
-    }
-}
 
 struct Progress<'a, 'b> {
     local: &'a Local<'b>,
@@ -87,19 +76,6 @@ impl Local<'_> {
             .ok_or(Error::BackendUnavailable(id))
     }
 
-    pub(super) fn destination_state(&self, id: RepositoryId) -> PathBuf {
-        self.root.join("destinations").join(id.to_string())
-    }
-
-    pub(super) fn prepare_work(&self, id: OperationId) -> Result<PathBuf, Error> {
-        let work = self.work(id);
-        // The coordinator already holds the operation lock, including any
-        // inherited copy held by a surviving native child.
-        durable::remove_stage(&work)?;
-        ensure_private_dir(&work)?;
-        Ok(work)
-    }
-
     /// Publishes to one explicitly selected repository.
     ///
     /// # Errors
@@ -110,7 +86,7 @@ impl Local<'_> {
         destination: RepositoryId,
         random: &dyn RandomSource,
     ) -> Result<Publication, Error> {
-        let dataset = self.store.get_record(capture)?.dataset();
+        let dataset = self.catalog_storage.record(capture)?.dataset();
         let key = CaptureKey { dataset, capture };
         let lock = self.capture_lock(dataset, true)?;
         let expected = self.capture_seal_for_publication(key)?;
@@ -130,7 +106,7 @@ impl Local<'_> {
         self.begin_transfer(&op)?;
         let state = self.destination_state(destination);
         ensure_private_dir(&state)?;
-        let work = self.prepare_work(op.id)?;
+        let work = self.staging.prepare(op.id)?;
         let scope = Scope {
             state: &state,
             work: &work,
@@ -142,7 +118,7 @@ impl Local<'_> {
             checkpoints: Vec::new(),
         };
         let published = backend.publish(scope, &recovery, &input, &mut progress)?;
-        durable::remove_stage(&work)?;
+        self.staging.remove(op.id)?;
         self.advance(&mut op, Phase::Done)?;
         Ok(published)
     }
@@ -169,7 +145,7 @@ impl Local<'_> {
         let backend = self.repository_backend(destination)?;
         let state = self.destination_state(destination);
         ensure_private_dir(&state)?;
-        let work = self.prepare_work(op.id)?;
+        let work = self.staging.prepare(op.id)?;
         let scope = Scope {
             state: &state,
             work: &work,
@@ -216,7 +192,7 @@ impl Local<'_> {
             mode,
             &mut progress,
         )?;
-        durable::remove_stage(&work)?;
+        self.staging.remove(op.id)?;
         let (phase, action) = match outcome {
             PublicationRecovery::Completed => (Phase::Done, RecoveryAction::PublicationCompleted),
             PublicationRecovery::Rejected => {
@@ -275,7 +251,7 @@ impl Local<'_> {
         )?;
         let backend = self.repository_backend(destination)?;
         let state = self.destination_state(destination);
-        let work = self.prepare_work(op.id)?;
+        let work = self.staging.prepare(op.id)?;
         let scope = Scope {
             state: &state,
             work: &work,
@@ -297,7 +273,7 @@ impl Local<'_> {
             checkpoints: checkpoints.clone(),
         };
         backend.cleanup(scope, pending, locator, &mut progress)?;
-        durable::remove_stage(&work)?;
+        self.staging.remove(op.id)?;
         self.advance(op, Phase::Forgotten)
     }
 
@@ -341,7 +317,7 @@ impl Local<'_> {
         Ok(backend.status(
             Scope {
                 state: &state,
-                work: &self.root.join("work"),
+                work: self.staging.root(),
                 lock: None,
             },
             capture,
@@ -391,19 +367,20 @@ impl Local<'_> {
         capture: CaptureId,
     ) -> Result<(), Error> {
         self.check_registration(&Journal::lock(&self.root)?, id, Some(Capability::Verify))?;
-        let path = self.work(OperationId(new_capture_id(&OsRandom)?));
-        durable::private_dir(&path)?;
-        let _scratch = Scratch(&path);
+        let scratch = self
+            .staging
+            .temporary(OperationId(new_capture_id(&OsRandom)?))?;
+        let path = scratch.path();
         let backend = self.repository_backend(id)?;
         let key = CaptureKey { dataset, capture };
         let binding = backend.prepare_verification()?;
         let state = self.destination_state(id);
         let scope = Scope {
             state: &state,
-            work: &path,
+            work: path,
             lock: None,
         };
-        let (record, checked) = backend.retrieve(scope, &binding, key, &path.join("native"))?;
+        let (record, checked) = backend.retrieve(scope, &binding, key, &native_download(path))?;
         if record.id() != capture || record.dataset() != dataset {
             return Err(Error::CaptureMismatch(capture));
         }

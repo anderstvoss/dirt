@@ -11,6 +11,7 @@ use dirt_core::manifest::Timestamp;
 use crate::{
     Error, Exit, PasswordSource, SnapshotId,
     allowlist::{self, Snapshot},
+    cache::Cache,
     json::{self, Value},
     namespace::{self, Mount},
     scratch::Scratch,
@@ -23,21 +24,9 @@ pub(crate) struct Cli {
     pub(crate) password: PasswordSource,
     pub(crate) workdir: PathBuf,
     pub(crate) scratch: PathBuf,
-    pub(crate) cache: Option<PathBuf>,
+    pub(crate) cache: Cache,
     pub(crate) mount: Mount,
     pub(crate) operation_lock: Option<std::fs::File>,
-}
-
-pub(crate) fn resolve_cache_dir(
-    restic: Option<&OsStr>,
-    xdg: Option<&OsStr>,
-    home: Option<&OsStr>,
-) -> Option<PathBuf> {
-    let absolute =
-        |value: Option<&OsStr>| value.map(PathBuf::from).filter(|path| path.is_absolute());
-    absolute(restic)
-        .or_else(|| absolute(xdg).map(|path| path.join("restic")))
-        .or_else(|| absolute(home).map(|path| path.join(".cache/restic")))
 }
 
 impl Cli {
@@ -74,10 +63,7 @@ impl Cli {
 
     fn repo_command(&self, password: &PasswordSource) -> Command {
         let mut command = self.command();
-        match &self.cache {
-            Some(path) => command.env("RESTIC_CACHE_DIR", path),
-            None => command.env_remove("RESTIC_CACHE_DIR").arg("--no-cache"),
-        };
+        self.cache.configure(&mut command);
         command.arg("--repo").arg(&self.location);
         match password {
             PasswordSource::File(path) => command.arg("--password-file").arg(path),
@@ -148,7 +134,7 @@ impl Cli {
             if let PasswordSource::File(path) = &self.password {
                 namespace::check_path(target, path, ShadowedPath::Password)?;
             }
-            if let Some(path) = &self.cache {
+            if let Some(path) = self.cache.path() {
                 namespace::check_path(target, path, ShadowedPath::Cache)?;
             }
         }

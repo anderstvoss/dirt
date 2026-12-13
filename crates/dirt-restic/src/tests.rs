@@ -346,11 +346,13 @@ fn cache_resolution_prefers_absolute_explicit_then_xdg_then_home() {
     use std::ffi::OsStr;
 
     let resolve = |restic: Option<&str>, xdg: Option<&str>, home: Option<&str>| {
-        restic::resolve_cache_dir(
+        cache::Cache::resolve(
             restic.map(OsStr::new),
             xdg.map(OsStr::new),
             home.map(OsStr::new),
         )
+        .path()
+        .map(Path::to_path_buf)
     };
     assert_eq!(
         resolve(
@@ -856,7 +858,7 @@ fn concurrent_namespaced_reads_keep_each_others_locks() {
         password: PasswordSource::File(password.clone()),
         scratch: lab.0.clone(),
         workdir: lab.0.clone(),
-        cache: Some(lab.0.join("cache")),
+        cache: cache::Cache::at(lab.0.join("cache")),
         mount: Mount::default(),
         operation_lock: None,
     };

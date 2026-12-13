@@ -20,6 +20,7 @@ ROOT_CASES = (
     "root_device_round_trip",
 )
 HOSTED_EXCLUSIONS = {
+    "tests::storage_peak::peak_storage_roles": "manual 256 MiB test exceeds the required shard budget",
     "root_security_selinux_round_trip": "Ubuntu runner images lack a relabel-capable SELinux policy",
 }
 SUMMARY = re.compile(r"test result: ok\. (\d+) passed; 0 failed; (\d+) ignored;")
@@ -130,17 +131,19 @@ def partition(suites, list_inventory=list_tests):
         gated[executable] = ignored
         if suite["root_suite"]:
             privileged = {(executable, case) for case in ROOT_CASES}
-            hosted_excluded = {(executable, case) for case in HOSTED_EXCLUSIONS}
+        hosted_excluded.update((executable, case) for case in tests if case in HOSTED_EXCLUSIONS)
         if suite["local_suite"]:
             if RESTIC_MATRIX not in ignored:
                 raise SystemExit("The local Restic interruption matrix is missing from the ignored inventory")
             assignments["restic-matrix"][executable] = {RESTIC_MATRIX}
-            assignments["local"][executable] = tests - {RESTIC_MATRIX}
+            assignments["local"][executable] = tests - {RESTIC_MATRIX, *HOSTED_EXCLUSIONS}
         else:
-            exclusions = ROOT_CASES + tuple(HOSTED_EXCLUSIONS) if suite["root_suite"] else ()
-            assignments["platform"][executable] = tests.difference(exclusions)
+            exclusions = ROOT_CASES if suite["root_suite"] else ()
+            assignments["platform"][executable] = tests.difference(exclusions, HOSTED_EXCLUSIONS)
 
     gated_cases = {(path, case) for path, tests in gated.items() for case in tests}
+    if {case for _, case in hosted_excluded} != set(HOSTED_EXCLUSIONS):
+        raise SystemExit("The hosted exclusions disagree with the executable inventory")
     if (privileged | hosted_excluded) - gated_cases:
         raise SystemExit("The root or hosted-exclusion list disagrees with the Restic harness")
     full = gated_cases | {(path, case) for path, tests in ordinary.items() for case in tests}

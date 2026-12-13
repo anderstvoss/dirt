@@ -5,7 +5,8 @@ use dirt_core::identity::CaptureId;
 use dirt_platform::durable;
 
 use crate::{
-    Capability, Error, Intent, Journal, Local, NativeLocator, Operation, Phase, checkpoint, seal,
+    Capability, Error, Intent, Journal, Local, NativeLocator, Operation, Phase,
+    catalog_storage::check_seal,
 };
 
 struct CancellationPlan {
@@ -42,26 +43,24 @@ impl Local<'_> {
         } else {
             let plan = if op.seal().is_some() {
                 let plan = self.cancellation_plan(&op, &lock)?;
-                let existing = self.store.get_record(op.capture);
+                let existing = self.catalog_storage.record(op.capture);
                 if existing.is_ok() {
-                    let stored = self.store.get_capture(op.capture)?;
-                    seal::check_seal(&self.store, &stored, op.seal())?;
-                    for id in self.store.record_ids()? {
-                        if self.store.get_record(id)?.parents().contains(&op.capture) {
-                            return Err(Error::CaptureReferenced {
-                                capture: op.capture,
-                                child: id,
-                            });
-                        }
+                    let stored = self.catalog_storage.objects(op.capture)?;
+                    check_seal(self.catalog_storage.store(), &stored, op.seal())?;
+                    if let Some(child) = self.catalog_storage.child_of(op.capture)? {
+                        return Err(Error::CaptureReferenced {
+                            capture: op.capture,
+                            child,
+                        });
                     }
-                } else if seal::capture_dir(&self.store, op.capture)?.try_exists()? {
+                } else if self.catalog_storage.contains_directory(op.capture)? {
                     existing?;
                 }
                 Some(plan)
             } else if matches!(
                 op.phase(),
                 Phase::Validated | Phase::StorePublished | Phase::Done
-            ) && seal::capture_dir(&self.store, op.capture)?.try_exists()?
+            ) && self.catalog_storage.contains_directory(op.capture)?
             {
                 return Err(Error::InvalidTransition(id));
             } else {
@@ -103,32 +102,16 @@ impl Local<'_> {
                     self.cleanup_publication(&mut publication, lock, &locator)?;
                 }
                 for mut publication in idle {
-                    durable::remove_stage(&self.work(publication.id))?;
+                    self.staging.remove(publication.id)?;
                     self.advance(&mut publication, Phase::Cancelled)?;
                 }
             }
             self.advance(op, Phase::CaptureDiscarding)?;
         }
-        let work = self.work(op.id);
         if op.seal().is_some() {
-            let installed = seal::capture_dir(&self.store, op.capture)?;
-            if installed.try_exists()? {
-                let stored = self.store.get_capture(op.capture)?;
-                seal::check_seal(&self.store, &stored, op.seal())?;
-                crate::ensure_private_dir(&work)?;
-                // Keep catalog readers from racing the disappearance of a
-                // record directory they have already enumerated.
-                let _journal = Journal::lock(&self.root)?;
-                durable::rename_new(&installed, &work.join("cancelled-capture"))?;
-                checkpoint("cancel-store-rename");
-            }
-            if let Some(parent) = installed.parent()
-                && parent.try_exists()?
-            {
-                durable::sync_dir(parent)?;
-            }
+            self.catalog_storage.retire_cancelled(op, &self.staging)?;
         }
-        durable::remove_stage(&work)?;
+        self.staging.remove(op.id)?;
         self.advance(op, Phase::Cancelled)
     }
 
@@ -189,7 +172,7 @@ impl Local<'_> {
                     .cancellation_state(
                         Scope {
                             state: &state,
-                            work: &self.root.join("work"),
+                            work: self.staging.root(),
                             lock: Some(lock),
                         },
                         key,

@@ -4,17 +4,21 @@
 
 mod backend;
 mod cancellation;
+mod catalog_storage;
 mod journal;
+mod placement;
 mod registry;
 mod seal;
+mod staging;
 mod transfer;
+pub use placement::CapturePlacement;
 pub use transfer::RestorePolicy;
 
 use std::{
     collections::BTreeMap,
     fmt,
     fs::{self, File},
-    io::{self, Write as _},
+    io,
     path::{Path, PathBuf},
     str::FromStr,
 };
@@ -26,16 +30,15 @@ pub use dirt_backend::{
 };
 use dirt_capture::{Options, PayloadSpool, Provider, RecordError, ScanError, scan_started};
 use dirt_core::{
-    encoding::{EncodeError, encode_record},
+    encoding::EncodeError,
     graph::{CaptureRecord, Catalog, CatalogError},
     hash::HashAlgorithm,
     identity::{CaptureId, DatasetId, InvalidUuid, RepositoryId},
-    manifest::{EntryKind, Manifest},
 };
 use dirt_platform::{
     CaptureStart, Clock, NameResolver, PlatformError, RandomSource, durable, new_capture_id,
 };
-use dirt_store::{Capture, Store, StoreError};
+use dirt_store::{Capture, StoreError};
 pub use registry::{EndpointKind, ExecutorKind, Registration};
 
 use journal::{Intent, Journal, Operation, Phase};
@@ -263,7 +266,8 @@ pub struct RecoveryReport {
 /// Backend options, credentials and acquisition policies remain caller-owned.
 pub struct Local<'a> {
     root: PathBuf,
-    store: Store,
+    catalog_storage: catalog_storage::CatalogStorage,
+    staging: staging::TransactionStaging,
     bindings: BTreeMap<RepositoryId, Box<dyn RepositoryBackend + 'a>>,
 }
 
@@ -280,13 +284,14 @@ impl<'a> Local<'a> {
         let root = std::env::current_dir()?.join(root);
         ensure_private_dir(&root)?;
         let root = root.canonicalize()?;
-        let store = Store::new(root.join("store"), HASH);
-        for name in ["locks", "work", "destinations"] {
-            ensure_private_dir(&root.join(name))?;
-        }
+        let catalog_storage = catalog_storage::CatalogStorage::new(&root);
+        let staging = staging::TransactionStaging::open(&root)?;
+        ensure_private_dir(&root.join("locks"))?;
+        placement::initialize(&root)?;
         let installation = Self {
             root,
-            store,
+            catalog_storage,
+            staging,
             bindings,
         };
         {
@@ -330,7 +335,7 @@ impl<'a> Local<'a> {
             }
             if journal.read()?.operations.values().any(|entry| {
                 entry.capture == op.capture && matches!(entry.intent, Intent::Capture { .. })
-            }) || seal::capture_dir(&self.store, op.capture)?.try_exists()?
+            }) || self.catalog_storage.contains_directory(op.capture)?
             {
                 return Err(Error::CaptureMismatch(op.capture));
             }
@@ -390,7 +395,7 @@ impl<'a> Local<'a> {
         let Intent::Capture { start, source } = op.intent.clone() else {
             return Err(Error::InvalidTransition(op.id));
         };
-        let work = self.work(op.id);
+        let work = self.staging.path(op.id);
         ensure_private_dir(&work)?;
         self.advance(
             op,
@@ -429,14 +434,14 @@ impl<'a> Local<'a> {
         seal.verify_payloads(record.id(), &scanned.spool)?;
         checkpoint("validated");
 
-        let staged = Store::new(work.join("staged-store"), HASH);
+        let staged = self.staging.staged_store(op.id);
         staged.put_capture(&record, &filesystem, Some(&capture))?;
         checkpoint("store-staged");
         scanned
             .spool
-            .retain(&staged.payload_dir(record.id()), checkpoint)?;
+            .retain(&placement::payload_path(&staged, record.id()), checkpoint)?;
         checkpoint("payload-retained");
-        seal::write_seal(&seal::capture_dir(&staged, record.id())?, &seal)?;
+        catalog_storage::write_seal(&staged.capture_dir(record.id()), &seal)?;
         self.advance(op, Phase::Sealed(seal.digest()))?;
         self.finish_capture(op)?;
         self.ensure_catalog(false)?;
@@ -445,34 +450,42 @@ impl<'a> Local<'a> {
 
     fn finish_capture(&self, op: &mut Operation) -> Result<RecoveryAction, Error> {
         if let Some(expected) = op.seal() {
-            let staged = Store::new(self.work(op.id).join("staged-store"), HASH);
+            let staged = self.staging.staged_store(op.id);
             if op.phase() == &Phase::Sealed(expected.clone())
-                && seal::capture_dir(&staged, op.capture)?.try_exists()?
+                && staged.capture_dir(op.capture).try_exists()?
             {
                 let capture = staged.get_capture(op.capture)?;
-                let seal = seal::check_seal(&staged, &capture, Some(expected))?;
+                let seal = catalog_storage::check_seal(&staged, &capture, Some(expected))?;
                 seal.verify_payloads(
                     op.capture,
-                    &PayloadSpool::retained(staged.payload_dir(op.capture)),
+                    &PayloadSpool::retained(placement::payload_path(&staged, op.capture)),
                 )?;
-                self.store
+                self.catalog_storage
+                    .store()
                     .install_staged_capture(&staged, op.capture, || checkpoint("store-rename"))?;
                 checkpoint("store-installed");
             }
         }
-        let capture = self.store.sync_installed_capture(op.capture)?;
+        let capture = self
+            .catalog_storage
+            .store()
+            .sync_installed_capture(op.capture)?;
         if !seal::matches_reservation(&capture.record, op) {
             return Err(Error::CaptureMismatch(op.capture));
         }
-        let description = seal::check_seal(&self.store, &capture, op.seal())?;
+        let description =
+            catalog_storage::check_seal(self.catalog_storage.store(), &capture, op.seal())?;
         description.verify_payloads(
             op.capture,
-            &PayloadSpool::retained(self.store.payload_dir(op.capture)),
+            &PayloadSpool::retained(placement::payload_path(
+                self.catalog_storage.store(),
+                op.capture,
+            )),
         )?;
         if matches!(op.phase(), Phase::Validated | Phase::Sealed(_)) {
             self.advance(op, Phase::StorePublished)?;
         }
-        durable::remove_stage(&self.work(op.id))?;
+        self.staging.remove(op.id)?;
         self.advance(op, Phase::Done)?;
         Ok(RecoveryAction::CaptureCompleted)
     }
@@ -494,26 +507,17 @@ impl<'a> Local<'a> {
             return self.finish_capture(op);
         }
         if matches!(op.phase(), Phase::Validated | Phase::StorePublished) {
-            match self.store.get_capture(op.capture) {
+            match self.catalog_storage.objects(op.capture) {
                 Ok(_) => return self.finish_capture(op),
                 Err(StoreError::MissingCaptureRecord(_)) if op.phase() == &Phase::Validated => {}
                 Err(error) => return Err(error.into()),
             }
         }
-        durable::remove_stage(&self.work(op.id))?;
+        self.staging.remove(op.id)?;
         if op.phase() != &Phase::RolledBack {
             self.advance(op, Phase::RolledBack)?;
         }
         Ok(RecoveryAction::CaptureRetryable(start))
-    }
-
-    fn verify_capture_payload(&self, capture: &Capture) -> Result<(), Error> {
-        let dir = self.store.payload_dir(capture.record.id());
-        if !fs::symlink_metadata(&dir)?.is_dir() {
-            return Err(Error::CaptureMismatch(capture.record.id()));
-        }
-        verify_payloads(&PayloadSpool::retained(dir), &capture.metadata.manifest)?;
-        Ok(())
     }
 
     /// Replays in-flight operations. A busy operation belongs to a live
@@ -610,7 +614,7 @@ impl<'a> Local<'a> {
     /// # Errors
     /// Returns a typed error on a missing or damaged capture.
     pub fn read_capture(&self, id: CaptureId) -> Result<Capture, Error> {
-        let capture = self.store.get_capture(id)?;
+        let capture = self.catalog_storage.objects(id)?;
         self.verify_capture_payload(&capture)?;
         let journal = Journal::lock(&self.root)?;
         if let Some(op) = journal
@@ -626,7 +630,7 @@ impl<'a> Local<'a> {
                 return Err(Error::InvalidTransition(op.id));
             }
             if let Some(seal) = op.seal() {
-                seal::check_seal(&self.store, &capture, Some(seal))?;
+                catalog_storage::check_seal(self.catalog_storage.store(), &capture, Some(seal))?;
             }
         }
         Ok(capture)
@@ -638,7 +642,7 @@ impl<'a> Local<'a> {
     /// Returns a store or catalog error.
     pub fn catalog(&self, dataset: DatasetId) -> Result<Catalog, Error> {
         let _journal = Journal::lock(&self.root)?;
-        Ok(self.store.rebuild_catalog(dataset)?)
+        Ok(self.catalog_storage.history(dataset)?)
     }
 
     /// Rebuilds the local catalog cache solely from verified store records.
@@ -651,34 +655,7 @@ impl<'a> Local<'a> {
 
     fn ensure_catalog(&self, force: bool) -> Result<bool, Error> {
         let _journal = Journal::lock(&self.root)?;
-        let mut catalogs = BTreeMap::new();
-        let mut canonical = b"dirt-local-catalog 1\n".to_vec();
-        for id in self.store.record_ids()? {
-            let record = self.store.get_record(id)?;
-            let bytes = encode_record(&record)?;
-            writeln!(canonical, "record {}", bytes.len())?;
-            canonical.extend_from_slice(bytes.as_bytes());
-            catalogs
-                .entry(record.dataset())
-                .or_insert_with(|| Catalog::new(record.dataset()))
-                .insert(record)?;
-        }
-        match fs::read(self.root.join("catalog")) {
-            Ok(bytes) if !force && bytes == canonical => {
-                journal::discard_replacement(&self.root, "catalog")?;
-                return Ok(false);
-            }
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
-            _ => {}
-        }
-        journal::replace(&self.root, "catalog", "catalog", |file| {
-            file.write_all(&canonical)
-        })?;
-        Ok(true)
-    }
-
-    fn work(&self, id: OperationId) -> PathBuf {
-        self.root.join("work").join(id.to_string())
+        self.catalog_storage.refresh_index(force)
     }
 
     fn find(&self, id: OperationId) -> Result<Operation, Error> {
@@ -724,19 +701,6 @@ fn ensure_private_dir(path: &Path) -> io::Result<()> {
         }
         result => result,
     }
-}
-
-fn verify_payloads(spool: &PayloadSpool, manifest: &Manifest) -> io::Result<()> {
-    let mut verified = std::collections::HashSet::new();
-    for entry in manifest.entries() {
-        if let EntryKind::RegularFile { digest, size } = &entry.kind
-            && *size != 0
-            && verified.insert((digest, size))
-        {
-            spool.verify(digest, *size)?;
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

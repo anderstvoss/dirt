@@ -3,6 +3,7 @@
 #![cfg(target_os = "linux")]
 
 mod allowlist;
+mod cache;
 mod coordinator;
 mod index;
 mod json;
@@ -325,7 +326,7 @@ impl Repository {
                 password,
                 scratch: scratch.canonicalize()?,
                 workdir,
-                cache: restic::resolve_cache_dir(
+                cache: cache::Cache::resolve(
                     env::var_os("RESTIC_CACHE_DIR").as_deref(),
                     env::var_os("XDG_CACHE_HOME").as_deref(),
                     env::var_os("HOME").as_deref(),
@@ -346,7 +347,7 @@ impl Repository {
     /// Relative paths are resolved from the working directory at handle creation.
     #[must_use]
     pub fn with_cache_dir(mut self, path: impl AsRef<Path>) -> Self {
-        self.cli.cache = Some(self.cli.workdir.join(path));
+        self.cli.cache = cache::Cache::at(self.cli.workdir.join(path));
         self
     }
 

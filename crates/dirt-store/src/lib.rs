@@ -414,7 +414,14 @@ impl Store {
     #[cfg(target_os = "linux")]
     #[must_use]
     pub fn payload_dir(&self, id: CaptureId) -> PathBuf {
-        self.captures().join(id.to_string()).join("payload")
+        self.capture_dir(id).join("payload")
+    }
+
+    /// Directory containing the atomic local capture object set.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn capture_dir(&self, id: CaptureId) -> PathBuf {
+        self.captures().join(id.to_string())
     }
 
     fn captures(&self) -> PathBuf {

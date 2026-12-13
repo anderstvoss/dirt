@@ -4,6 +4,23 @@
 dedicated private state directory under an existing parent and reuse the
 same state directory across cooperating processes.
 
+## Storage roles
+
+Installed records, bundles, seals and the history index belong to the catalog.
+The payload directory is the default local placement. They share the existing
+atomic capture installation. The transaction staging owner manages per-operation
+work, backend scratch and sibling restore staging. Capture cancellation moves
+an authorized unpublished object set from its installed directory into that
+operation's scratch before deletion.
+
+Use `Local::placement` to inventory installed local payload and complete
+native pairs at registered destinations. Existing installations without a
+registry inventory their caller-supplied bindings. A committed native pair
+can be placed while the coordinator still reports a pending publication.
+Repository verification checks native bytes separately. The [storage role
+measurements](../../ARCHITECTURE.md#local-storage-roles) include the existing
+Restic cache and show readback separately from other scratch.
+
 ## Repository registry
 
 Register a stable `RepositoryId` with `register_repository`. Supply a Git

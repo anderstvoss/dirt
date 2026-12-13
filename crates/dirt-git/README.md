@@ -29,6 +29,11 @@ A conflicting capture ID is an integrity error. Cancellation checks for
 the record ref, including an interrupted operation that has already written
 it. An unpublished capture ref can be removed through the exact orphan path.
 
+The coordinator supplies operation scratch. Git stages outbound objects
+there and reads native payloads back into separate temporary trees. An
+explicit direct transfer can hold source and destination readback together.
+Durable placement comes from the repository's complete ref and record ref.
+
 ## Stored fields
 
 | Field | Value and check |
