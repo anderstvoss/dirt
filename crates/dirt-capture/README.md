@@ -1,6 +1,9 @@
 # Capture scanner
 
 `dirt-capture` implements the first source provider for [#56](https://github.com/anderstvoss/dirt/issues/56).
+It acquires the source tree and writes the accepted payload spool. It hands
+that spool and the capture's metadata to [dirt-backend](../dirt-backend/README.md)
+for shared object access and restore assembly.
 `Provider`, `AcquiredView` and `SourceEntry` are candidate contracts under
 [#15](https://github.com/anderstvoss/dirt/issues/15). Providers acquire their
 own views and keep them alive while the scanner builds the manifest and

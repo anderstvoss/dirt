@@ -2,7 +2,7 @@
 
 use std::{fs, io, path::Path};
 
-use dirt_capture::PayloadSpool;
+use dirt_backend::PayloadSpool;
 use dirt_core::{
     capture::validate_capture,
     encoding::encode_record,
@@ -12,10 +12,8 @@ use dirt_core::{
 };
 
 use super::{
-    Cli, Error, Locators, PlatformXattrs, RecordCopy, Repository, ResultOf, Snapshot, SnapshotId,
-    check_published, compare_record, index, json, namespace, restic, restore_error,
-    snapshots_by_role,
-    tree::{self, Report},
+    Cli, Error, Locators, RecordCopy, Repository, ResultOf, Snapshot, SnapshotId, check_published,
+    compare_record, index, json, namespace, restic, restore_error, snapshots_by_role, tree::Report,
     valid_tags,
 };
 
@@ -367,16 +365,26 @@ impl Repository {
         self.operation(|| {
             self.require_identity(repository)?;
             let (snapshot, copy, parts) = self.checked_capture(id)?;
-            self.cli.restore_data(&snapshot, native)?;
-            dirt_capture::level2::verify_download(
-                &native.join("meta"),
-                &native.join("data"),
-                &copy.record,
-                &parts,
-            )
-            .map_err(|error| super::layout_error(&snapshot, error))?;
+            self.download_verified(&snapshot, &copy, &parts, native)?;
             Ok((copy.record, parts))
         })
+    }
+
+    fn download_verified(
+        &self,
+        snapshot: &SnapshotId,
+        copy: &RecordCopy,
+        parts: &super::CheckedParts,
+        native: &Path,
+    ) -> Result<(), Error> {
+        self.cli.restore_data(snapshot, native)?;
+        dirt_backend::level2::verify_download(
+            &native.join("meta"),
+            &native.join("data"),
+            &copy.record,
+            parts,
+        )
+        .map_err(|error| super::layout_error(snapshot, error))
     }
 
     /// Verifies an installed restore without modifying it.
@@ -410,10 +418,11 @@ impl Repository {
     ) -> ResultOf<Report> {
         self.operation(|| {
             self.require_identity(repository)?;
-            let (snapshot, _, parts) = self.checked_capture(id)?;
-            let manifest = &parts.metadata.manifest;
-            let mut report = tree::verify(destination, manifest, &PlatformXattrs)?;
-            report.report_denied_devices(manifest, denied);
+            let (snapshot, copy, parts) = self.checked_capture(id)?;
+            let work = super::Scratch::new(&self.cli.scratch)?;
+            self.download_verified(&snapshot, &copy, &parts, &work.0.join("native"))?;
+            let report = dirt_backend::materialize::verify_installed(destination, &parts, denied)
+                .map_err(Error::RestoreTree)?;
             if !report.matches_except_denied_devices() {
                 return Err(restore_error(&snapshot, report));
             }

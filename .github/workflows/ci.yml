@@ -67,6 +67,16 @@ jobs:
       - name: Check coordinator dependency boundary
         run: bash scripts/check-local-dependencies.sh
 
+      - name: Check native adapter dependency boundary
+        run: |
+          for adapter in dirt-git dirt-restic; do
+            tree=$(cargo tree --locked -p "$adapter" --edges normal --all-features --target all --prefix none --color never)
+            if grep -Eq '^dirt-capture v' <<< "$tree"; then
+              echo "$adapter may use dirt-capture only through development dependencies." >&2
+              exit 1
+            fi
+          done
+
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 

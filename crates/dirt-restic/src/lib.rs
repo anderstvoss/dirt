@@ -27,7 +27,7 @@ use std::{
 
 use dirt_core::{
     capture::{CaptureError, CaptureMetadata, validate_capture},
-    encoding::{DecodeError, EncodeError, decode_digest, decode_record, encode_record},
+    encoding::{DecodeError, EncodeError, encode_record},
     graph::{CaptureRecord, Catalog, CatalogError},
     hash::HashAlgorithm,
     identity::{CaptureId, DatasetId},
@@ -35,7 +35,7 @@ use dirt_core::{
     state::record_digest,
 };
 
-use dirt_capture::{
+use dirt_backend::{
     PayloadSpool,
     level2::{self, CheckedParts},
 };
@@ -51,8 +51,10 @@ use namespace::Mount;
 use restic::Cli;
 use scratch::Scratch;
 #[cfg(test)]
+use tree::PlatformXattrs;
+use tree::Report;
+#[cfg(test)]
 use tree::Xattrs;
-use tree::{PlatformXattrs, Report};
 #[cfg(test)]
 struct UnsupportedXattrs;
 #[cfg(test)]
@@ -153,6 +155,7 @@ pub enum Error {
         snapshot: Option<SnapshotId>,
         report: Box<Report>,
     },
+    RestoreTree(Box<dirt_backend::materialize::TreeFailure>),
     NamespaceUnavailable,
     Shadowed(ShadowedPath),
     UnsupportedLayout(SnapshotId),
@@ -189,6 +192,34 @@ pub enum ShadowedPath {
     Scratch,
     Program,
     WorkingDirectory,
+}
+
+impl Error {
+    /// Returns the fidelity evidence available when restore failed.
+    #[must_use]
+    pub fn fidelity_report(&self) -> Report {
+        if let Self::RestoreTree(failure) = self {
+            return failure.report.clone();
+        }
+        if let Self::Tree { report, .. } = self {
+            return (**report).clone();
+        }
+        let failed = matches!(
+            self,
+            Self::Corruption { .. }
+                | Self::RecordIntegrity(_)
+                | Self::BlobDigest { .. }
+                | Self::BlobSize { .. }
+                | Self::ConflictingRecord(_)
+                | Self::Protocol(_)
+                | Self::Restic {
+                    command: "restore",
+                    exit: Exit::Failed | Exit::Incomplete,
+                    ..
+                }
+        );
+        Report::repository_error(failed, self.to_string())
+    }
 }
 
 impl fmt::Display for Error {
@@ -239,6 +270,14 @@ impl From<CatalogError> for Error {
 pub struct OperationError {
     pub restic_version: Option<String>,
     pub error: Error,
+}
+
+impl OperationError {
+    /// Returns the fidelity evidence available when restore failed.
+    #[must_use]
+    pub fn fidelity_report(&self) -> Report {
+        self.error.fidelity_report()
+    }
 }
 
 impl fmt::Display for OperationError {
@@ -519,15 +558,14 @@ impl Repository {
         }
         let readback = Scratch::new(&self.cli.scratch)?;
         let report = self.materialize(complete, copy, &checked, &readback.0, false)?;
-        if !report.matches_except_denied_devices() {
-            return Err(restore_error(complete, report));
-        }
         if fs::read(readback.0.join("native/meta/README"))?
             != level2::recovery_readme(&checked.metadata.manifest).as_bytes()
         {
             return Err(Error::Protocol("recovery README readback"));
         }
-
+        if !report.matches_except_denied_devices() {
+            return Err(restore_error(complete, report));
+        }
         Ok(())
     }
 
@@ -689,7 +727,7 @@ impl Repository {
         durable: bool,
     ) -> Result<Report, Error> {
         let native = root.join("native");
-        level2::materialize_verified(
+        dirt_backend::materialize::materialize_verified(
             &native.join("meta"),
             &native.join("data"),
             &expected.record,
@@ -697,7 +735,10 @@ impl Repository {
             &root.join("data"),
             durable,
         )
-        .map_err(|error| layout_error(id, error))
+        .map_err(|error| match error {
+            dirt_backend::materialize::Error::Objects(error) => layout_error(id, error),
+            dirt_backend::materialize::Error::Tree(failure) => Error::RestoreTree(failure),
+        })
     }
 
     fn inventory(&self) -> Result<Vec<Snapshot>, Error> {
@@ -939,23 +980,12 @@ fn layout_error(id: &SnapshotId, error: level2::Error) -> Error {
 }
 
 fn decode_record_copy(id: &SnapshotId, bytes: Vec<u8>, digest: &[u8]) -> Result<RecordCopy, Error> {
-    let token = text(digest)?
-        .strip_suffix('\n')
-        .ok_or_else(|| Error::RecordIntegrity(id.clone()))?;
-    let expected = decode_digest(token).map_err(|_| Error::RecordIntegrity(id.clone()))?;
-    let record = decode_record(text(&bytes)?)?;
-    let actual = record_digest(&record, expected.algorithm)?;
-    if expected != actual.0 {
-        return Err(allowlist::bad(
-            id,
-            "record digest",
-            &expected.to_string(),
-            &actual.to_string(),
-        ));
-    }
-    if bytes != encode_record(&record)?.as_bytes() {
-        return Err(Error::RecordIntegrity(id.clone()));
-    }
+    let record = level2::decode_record_copy(&bytes, digest).map_err(|error| match error {
+        level2::Error::InvalidMetadata("record digest", _)
+        | level2::Error::Protocol(_)
+        | level2::Error::Decode(_) => Error::RecordIntegrity(id.clone()),
+        other => layout_error(id, other),
+    })?;
     Ok(RecordCopy { record, bytes })
 }
 
@@ -1051,10 +1081,6 @@ fn check_published(ids: &BTreeSet<CaptureId>, inventory: &[Snapshot]) -> Result<
     } else {
         Err(Error::MissingPublished(missing))
     }
-}
-
-fn text(bytes: &[u8]) -> Result<&str, Error> {
-    std::str::from_utf8(bytes).map_err(|_| Error::Protocol("metadata UTF-8"))
 }
 
 fn restore_error(snapshot: &SnapshotId, report: Report) -> Error {

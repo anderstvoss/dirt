@@ -27,7 +27,7 @@ use dirt_platform::{
 
 use crate::{
     AcquiredView, Capabilities, PayloadSpool, Provider, RelativePath, SourceEntry,
-    spool::{PayloadIo, hash_and_spool},
+    spool::{PayloadIo, SpoolWriter, hash_and_spool},
 };
 
 mod walk;
@@ -508,9 +508,8 @@ fn scan_attempt(
         .platform(&root, Stage::new(&staged_parent))
         .ok_or(FailedCapture::Rejected)?;
     let available = || view.available(&stage);
-    let spool = PayloadSpool::retained(stage.path().to_path_buf());
     let mut staging = Staging {
-        spool: &spool,
+        spool: SpoolWriter(stage.path()),
         available: &available,
         estimated,
         exhausted: None,
@@ -562,11 +561,11 @@ fn scan_attempt(
         FailedCapture::Rejected
     })?;
     validate_names(&manifest, options.names, walker.attempt);
-    if walker.attempt.failures.is_empty() {
-        Ok((PayloadSpool::new(stage), manifest, births, birth_supported))
-    } else {
-        Err(FailedCapture::Rejected)
+    if !walker.attempt.failures.is_empty() {
+        return Err(FailedCapture::Rejected);
     }
+    let spool = PayloadSpool::acquired(stage);
+    Ok((spool, manifest, births, birth_supported))
 }
 
 fn valid_birth_time(time: Timestamp) -> bool {
@@ -643,7 +642,7 @@ impl Files {
 const STAGING_RESERVE: u64 = 64 * 1024;
 
 struct Staging<'a> {
-    spool: &'a PayloadSpool,
+    spool: SpoolWriter<'a>,
     available: &'a dyn Fn() -> io::Result<u64>,
     estimated: u128,
     exhausted: Option<FailedCapture>,
@@ -701,10 +700,12 @@ impl Staging<'_> {
             return None;
         }
         let mut output = if stamp.size != 0 && available >= required {
-            self.spool
-                .temporary(stamp.size)
-                .map_err(|error| self.io_error(path, required, available, error, attempt))
-                .ok()?
+            Some(
+                self.spool
+                    .temporary()
+                    .map_err(|error| self.io_error(path, required, available, error, attempt))
+                    .ok()?,
+            )
         } else {
             // A low-space read may still identify a blob already in the spool.
             None

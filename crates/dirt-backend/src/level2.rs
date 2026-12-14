@@ -1,14 +1,15 @@
-//! Shared level-2 capture layout and verified reconstruction.
+//! Shared level-2 object layout and verification.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs, io,
+    fs::{self, File},
+    io::{self, Read},
     path::{Path, PathBuf},
 };
 
 use dirt_core::{
     capture::{CaptureMetadata, validate_capture},
-    digest::ContentDigest,
+    digest::{ContentDigest, DigestValue},
     encoding::{
         DecodeError, EncodeError, decode_digest, decode_record, digest_parts, encode_record,
     },
@@ -18,12 +19,9 @@ use dirt_core::{
     part::{Part, PartForm, PartKind, StoredPart},
     state::record_digest,
 };
-use dirt_platform::{PlatformError, materialize};
+use dirt_platform::PlatformError;
 
-use crate::{
-    PayloadSpool,
-    verify_tree::{self, Field, PlatformXattrs, Report},
-};
+use crate::PayloadSpool;
 
 // Preserve the native README blob for captures using the original entry kinds.
 pub const RESTIC_README: &str = include_str!("../RECOVERY-LEGACY.txt");
@@ -103,9 +101,16 @@ pub type Blobs<'a> = BTreeMap<String, Blob<'a>>;
 /// Rejects invalid digests and inconsistent sizes.
 pub fn blobs(manifest: &Manifest) -> Result<Blobs<'_>, Error> {
     let mut result = Blobs::new();
+    let empty = HashAlgorithm::Sha256.hasher(1).finalize();
     for entry in manifest.entries() {
         if let EntryKind::RegularFile { size, digest } = &entry.kind {
             if *size == 0 {
+                if digest.0 != empty {
+                    return Err(Error::BlobDigest {
+                        expected: empty.to_string(),
+                        actual: digest.to_string(),
+                    });
+                }
                 continue;
             }
             let (_, hex) = digest_parts(&digest.0)?;
@@ -190,7 +195,7 @@ fn verify_blob(path: &Path, blob: &Blob<'_>) -> Result<(), Error> {
             actual: metadata.len(),
         });
     }
-    let actual = verify_tree::file_digest(path, &blob.digest.0)?;
+    let actual = file_digest(path, &blob.digest.0)?;
     if actual != blob.digest.0 {
         return Err(Error::BlobDigest {
             expected: blob.digest.to_string(),
@@ -275,23 +280,6 @@ pub fn validate_objects(
     })
 }
 
-/// Verifies the record and linked bundles from staged metadata, then restores
-/// and verifies the filesystem tree using the manifest as authority.
-///
-/// # Errors
-/// Returns an error for missing or inconsistent objects or a failed restore.
-pub fn materialize_verified(
-    meta: &Path,
-    data: &Path,
-    record: &CaptureRecord,
-    checked: &CheckedParts,
-    output: &Path,
-    durable: bool,
-) -> Result<Report, Error> {
-    verify_downloaded_metadata(meta, record, checked)?;
-    materialize_payload(data, &checked.metadata.manifest, output, durable)
-}
-
 /// Verifies downloaded logical objects without materializing a filesystem.
 ///
 /// # Errors
@@ -306,7 +294,7 @@ pub fn verify_download(
     verify_payloads(data, &blobs(&checked.metadata.manifest)?)
 }
 
-fn verify_downloaded_metadata(
+pub(crate) fn verify_downloaded_metadata(
     meta: &Path,
     record: &CaptureRecord,
     checked: &CheckedParts,
@@ -330,50 +318,6 @@ fn verify_downloaded_metadata(
         ));
     }
     Ok(())
-}
-
-fn materialize_payload(
-    data: &Path,
-    manifest: &Manifest,
-    output: &Path,
-    durable: bool,
-) -> Result<Report, Error> {
-    verify_payloads(data, &blobs(manifest)?)?;
-    let payload = |digest: &dirt_core::digest::ContentDigest| {
-        let (_, hex) = digest_parts(&digest.0).ok()?;
-        blob_path(data, &hex)
-    };
-    let outcome = if durable {
-        materialize::durable_from_manifest(manifest, payload, output)
-    } else {
-        materialize::from_manifest(manifest, payload, output)
-    }?;
-    let mut report = verify_tree::verify(output, manifest, &PlatformXattrs)?;
-    report.report_denied_devices(manifest, &outcome.denied_devices);
-    for application in outcome.metadata_failures {
-        match application.field {
-            dirt_platform::Field::Xattr(name) => report.difference(
-                &application.path,
-                Field::XattrApplication {
-                    name,
-                    operation: application.operation,
-                    reason: application.reason,
-                },
-            ),
-            dirt_platform::Field::Ownership => {
-                // The verifier reports expected and observed numeric owners.
-            }
-            field => report.difference(
-                &application.path,
-                Field::MetadataApplication {
-                    field,
-                    operation: application.operation,
-                    reason: application.reason,
-                },
-            ),
-        }
-    }
-    Ok(report)
 }
 
 /// Decodes canonical record bytes and validates the companion digest.
@@ -419,4 +363,50 @@ pub fn write_complete(
         write_bundle(meta, capture)?;
     }
     Ok(())
+}
+
+pub(crate) fn file_digest(path: &Path, digest: &DigestValue) -> Result<DigestValue, PlatformError> {
+    let content_error = |error| PlatformError::Filesystem {
+        operation: "read",
+        path: path.to_owned(),
+        field: dirt_platform::Field::Content,
+        source: error,
+    };
+    let mut hash = digest.algorithm.hasher(digest.schema_version);
+    let mut file = File::open(path).map_err(content_error)?;
+    let mut buffer = [0; 16384];
+    let mut remaining = u64::MAX / 8;
+    loop {
+        let size = file.read(&mut buffer).map_err(content_error)?;
+        if size == 0 {
+            return Ok(hash.finalize());
+        }
+        remaining = remaining.checked_sub(size as u64).ok_or_else(|| {
+            content_error(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "file exceeds SHA-256 message limit",
+            ))
+        })?;
+        hash.update(&buffer[..size]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use dirt_core::encoding::decode_manifest;
+
+    use super::*;
+
+    #[test]
+    fn empty_file_payload_must_have_the_empty_digest() {
+        let bad = decode_manifest(&format!(
+            "dirt-manifest 1\nempty f 0 sha256:{}\n",
+            "0".repeat(64)
+        ))
+        .unwrap();
+        assert!(matches!(blobs(&bad), Err(Error::BlobDigest { .. })));
+        let digest = HashAlgorithm::Sha256.hasher(1).finalize();
+        let valid = decode_manifest(&format!("dirt-manifest 1\nempty f 0 {digest}\n")).unwrap();
+        assert!(blobs(&valid).unwrap().is_empty());
+    }
 }

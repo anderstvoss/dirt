@@ -143,8 +143,11 @@ absent sibling name. If a process dies between creating that directory and
 setting the marker, recovery can remove the empty reservation. It requires
 the marker before removing staging contents. A restore filesystem must
 support user xattrs, directory sync and the required rename operation.
-Both coordinator paths accept exact verification or typed device creation
-denials. If a Git pair is missing, recovery cancels the journaled staging
+Both coordinator paths accept exact target-tree verification or typed
+device creation denials. Restore and moved-tree recovery return a
+`FidelityReport` with repository integrity, byte fidelity, filesystem
+fidelity and acquisition coverage. An error exposes any restore fidelity
+evidence through `fidelity_report()`. If a Git pair is missing, recovery cancels the journaled staging
 attempt. Restic checks for the pair while resolving the dataset, before it
 creates an intent. Repository catalogs can be rebuilt from record markers
 when the complete object is missing. Git exposes missing refs through native

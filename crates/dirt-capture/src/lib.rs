@@ -13,22 +13,18 @@ pub use dirt_platform::source::RelativePath;
 use dirt_platform::{PlatformError, XattrRead, source::Stamp};
 
 #[cfg(target_os = "linux")]
-pub mod level2;
-#[cfg(target_os = "linux")]
 mod live;
 #[cfg(target_os = "linux")]
 mod scanner;
 #[cfg(target_os = "linux")]
 mod spool;
 #[cfg(target_os = "linux")]
-pub mod verify_tree;
+pub use dirt_backend::PayloadSpool;
 
 #[cfg(target_os = "linux")]
 pub use live::LinuxLive;
 #[cfg(target_os = "linux")]
 pub use scanner::*;
-#[cfg(target_os = "linux")]
-pub use spool::PayloadSpool;
 
 use dirt_platform::source::NotificationLimit;
 

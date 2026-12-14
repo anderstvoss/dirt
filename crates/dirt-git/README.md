@@ -13,8 +13,9 @@ independent SHA-256 integrity checks.
 
 The complete commit uses the same level-2 paths and metadata bytes as Restic.
 The recovery README has a Git-specific introduction and the same Python rebuild
-script. The capture crate owns the common layout and materializer because both
-adapters already depend on its scanner and verified payload spool.
+script. The shared layout and materializer live in
+[dirt-backend](../dirt-backend/README.md). Git owns commit, tree, ref and blob
+access.
 
 ## Coordinator binding
 
@@ -30,9 +31,14 @@ the record ref, including an interrupted operation that has already written
 it. An unpublished capture ref can be removed through the exact orphan path.
 
 The coordinator supplies operation scratch. Git stages outbound objects
-there and reads native payloads back into separate temporary trees. An
-explicit direct transfer can hold source and destination readback together.
-Durable placement comes from the repository's complete ref and record ref.
+there and releases them before native readback. A direct transfer releases
+the extracted source tree before reading back the target tree. Durable
+placement comes from the repository's complete ref and record ref.
+
+Restore returns a `FidelityReport`. It records native verification and the
+target tree's byte and filesystem fidelity independently of the original
+capture's declared coverage. An error exposes the report available at
+failure through `fidelity_report()`.
 
 ## Stored fields
 

@@ -1,6 +1,5 @@
 use std::{collections::BTreeMap, fmt, fmt::Write as _, str::FromStr};
 
-use dirt_capture::PayloadSpool;
 use dirt_core::{
     capture::validate_capture,
     digest::{ContentDigest, DigestValue},
@@ -13,7 +12,7 @@ use dirt_core::{
     state::record_digest,
 };
 
-use crate::{BackendError, ErrorKind, Result};
+use crate::{BackendError, ErrorKind, PayloadSpool, Result};
 
 const HASH: HashAlgorithm = HashAlgorithm::Sha256;
 

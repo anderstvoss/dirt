@@ -1,8 +1,12 @@
 # Repository contract
 
 `dirt-backend` is the Linux repository interface shared by `dirt-local`,
-`dirt-git` and `dirt-restic`. It builds on capture and core types, including
-the checked record and metadata parts used for verified retrieval.
+`dirt-git` and `dirt-restic`. Its `level2` module owns the shared blob names,
+metadata layout, canonical record decoding and object verification.
+`materialize` builds and verifies a staged Linux tree using `dirt-platform`.
+It releases each verified scratch blob after copying the last inode that
+needs it. `PayloadSpool` is the payload hand-off from acquisition or retained
+local storage.
 
 A bound `RepositoryBackend` reports its supported capabilities and
 verifies its native identity. It owns native publication, retrieval,
@@ -26,6 +30,17 @@ adapter readback. `Scope::state` carries adapter-specific publication progress.
 The native repository owns its durable objects. The coordinator counts a
 destination when both members of `PairPresence` exist, independently of
 operation progress. Full byte verification uses verified retrieval.
+
+`FidelityReport` reports repository integrity, byte fidelity, filesystem
+fidelity and acquisition coverage with typed `Fidelity` values. Each is
+`Exact`, `Degraded`, `Unverified` or `Incompatible`. The last three carry
+reasons and entry paths where available. A corrupt object returns a
+verification error. The error's `fidelity_report()` carries the integrity
+failure and any checks the restore reached. `verification()` retains the
+legacy tree verdict, while `can_install()` applies the existing policy for
+reportable differences. Acquisition coverage reflects the original
+capture's declarations, including exclusions, skipped sockets and sparse
+extent limitations.
 
 
 See the [architecture dependency diagram](../../ARCHITECTURE.md#local-operations-and-recovery)
