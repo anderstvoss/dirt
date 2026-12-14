@@ -484,11 +484,22 @@ fn legacy_vector_files_are_byte_identical() {
         let (expected, name) = line.split_once("  ").unwrap();
         let mut hash = HashAlgorithm::Sha256.hasher(1);
         hash.update(&fs::read(root.join(name)).unwrap());
-        assert_eq!(
-            hash.finalize().to_string(),
-            format!("sha256:{expected}"),
-            "{name}"
-        );
+        let actual = hash.finalize().to_string();
+        // These auxiliary files are subject to Git's checkout line endings.
+        // The vector inputs and expected digests all have eol=lf and are
+        // checked byte for byte on every platform.
+        let windows_checkout = match name {
+            ".gitattributes" => {
+                Some("sha256:16f6aa2da619c433456c6a678091f171b0e32da7c332bc49f29e3c23da0a01ff")
+            }
+            "digests/README.md" => {
+                Some("sha256:c9767c6bea44ac775c5d38d1c1b6128c03e0c224e3a95318c1496741f9c6da2c")
+            }
+            _ => None,
+        };
+        if !cfg!(windows) || windows_checkout != Some(actual.as_str()) {
+            assert_eq!(actual, format!("sha256:{expected}"), "{name}");
+        }
     }
 }
 
