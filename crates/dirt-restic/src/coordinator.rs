@@ -485,7 +485,14 @@ impl RepositoryBackend for &Repository {
     fn prepare_restore(&self, key: CaptureKey) -> Result<RecoveryPayload> {
         // Retain the existing Restic check for a complete pair before intent.
         let repository = self.fingerprint()?;
-        let record = self.read_metadata(key.capture)?.value.0;
+        let record = self
+            .operation(|| {
+                let (_, copy, checked) = self.checked_capture(key.capture)?;
+                dirt_backend::materialize::check_compatibility(&checked)
+                    .map_err(Error::RestoreTree)?;
+                Ok(copy.record)
+            })?
+            .value;
         if record.dataset() != key.dataset {
             return Err(invalid());
         }

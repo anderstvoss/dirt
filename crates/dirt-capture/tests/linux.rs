@@ -1134,6 +1134,11 @@ fn missing_required_xattr_verification_reports_partial_state() {
     let report = verify_fields(&lab.source, &manifest, None).unwrap();
     assert_eq!(report.verification(), Verification::Partial);
     assert!(!report.can_install());
-    assert_eq!(report.unverified[0].field, VerifiedField::Xattrs);
-    assert_eq!(report.unverified[0].path, manifest.entries()[0].path);
+    let [root, file] = report.unverified.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(root.field, VerifiedField::RootMetadata);
+    assert!(root.path.is_root());
+    assert_eq!(file.field, VerifiedField::Xattrs);
+    assert_eq!(file.path, manifest.entries()[0].path);
 }

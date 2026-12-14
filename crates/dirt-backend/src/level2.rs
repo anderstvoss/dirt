@@ -25,6 +25,7 @@ use crate::PayloadSpool;
 
 // Preserve the native README blob for captures using the original entry kinds.
 pub const RESTIC_README: &str = include_str!("../RECOVERY-LEGACY.txt");
+const EXTENDED_METADATA_README: &str = include_str!("../RECOVERY-METADATA.txt");
 const SPECIAL_FILES_README: &str = include_str!("../RECOVERY.txt");
 
 #[must_use]
@@ -37,7 +38,14 @@ pub fn has_special_files(manifest: &Manifest) -> bool {
 
 #[must_use]
 pub fn recovery_readme(manifest: &Manifest) -> &'static str {
-    if has_special_files(manifest) {
+    if manifest.root().is_some()
+        || manifest
+            .entries()
+            .iter()
+            .any(|entry| !entry.metadata.extended.is_empty())
+    {
+        EXTENDED_METADATA_README
+    } else if has_special_files(manifest) {
         SPECIAL_FILES_README
     } else {
         RESTIC_README
@@ -102,29 +110,24 @@ pub type Blobs<'a> = BTreeMap<String, Blob<'a>>;
 pub fn blobs(manifest: &Manifest) -> Result<Blobs<'_>, Error> {
     let mut result = Blobs::new();
     let empty = HashAlgorithm::Sha256.hasher(1).finalize();
-    for entry in manifest.entries() {
-        if let EntryKind::RegularFile { size, digest } = &entry.kind {
-            if *size == 0 {
-                if digest.0 != empty {
-                    return Err(Error::BlobDigest {
-                        expected: empty.to_string(),
-                        actual: digest.to_string(),
-                    });
-                }
-                continue;
-            }
-            let (_, hex) = digest_parts(&digest.0)?;
-            let blob = result.entry(hex.clone()).or_insert(Blob {
-                digest,
-                size: *size,
-            });
-            if blob.size != *size {
-                return Err(Error::BlobSize {
-                    digest: hex,
-                    expected: blob.size,
-                    actual: *size,
+    for (digest, size) in manifest.payloads() {
+        if size == 0 {
+            if digest.0 != empty {
+                return Err(Error::BlobDigest {
+                    expected: empty.to_string(),
+                    actual: digest.to_string(),
                 });
             }
+            continue;
+        }
+        let (_, hex) = digest_parts(&digest.0)?;
+        let blob = result.entry(hex.clone()).or_insert(Blob { digest, size });
+        if blob.size != size {
+            return Err(Error::BlobSize {
+                digest: hex,
+                expected: blob.size,
+                actual: size,
+            });
         }
     }
     Ok(result)

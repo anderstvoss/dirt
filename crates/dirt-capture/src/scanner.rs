@@ -422,8 +422,7 @@ fn scan_impl(
             }
             Ok((spool, manifest, births, birth_supported)) => {
                 let owners = manifest
-                    .entries()
-                    .iter()
+                    .all_entries()
                     .filter_map(|entry| entry.metadata.owner);
                 let (users, groups) = owner_names(resolver, owners);
                 if !resolver.supported() {
@@ -783,9 +782,13 @@ fn collect(
     limits: &mut BTreeSet<DeclaredLimit>,
     trusted: bool,
 ) -> Option<Entry> {
-    let entry_path = EntryPath::new(path.to_vec())
-        .map_err(|error| attempt.fail(path, FailureKind::InvalidName(error)))
-        .ok()?;
+    let entry_path = if path.is_empty() {
+        EntryPath::root()
+    } else {
+        EntryPath::new(path.to_vec())
+            .map_err(|error| attempt.fail(path, FailureKind::InvalidName(error)))
+            .ok()?
+    };
     if stamp.kind == Kind::Special(UnsupportedKind::Socket) {
         limits.insert(DeclaredLimit::SocketSkipped(entry_path));
         return None;
@@ -800,6 +803,18 @@ fn collect(
                 .limits
                 .iter()
                 .any(|limit| matches!(limit, Limit::XattrsUnsupported { .. }));
+            if unsupported && entry_path.is_root() {
+                attempt.fail(
+                    path,
+                    FailureKind::Platform(PlatformError::Filesystem {
+                        operation: "read root xattrs",
+                        path: ".".into(),
+                        field: dirt_platform::Field::Xattrs,
+                        source: io::ErrorKind::Unsupported.into(),
+                    }),
+                );
+                return None;
+            }
             limits.extend(read.limits.into_iter().map(|limit| match limit {
                 Limit::XattrsUnsupported { .. } => {
                     DeclaredLimit::XattrsUnsupported(entry_path.clone())
@@ -852,6 +867,7 @@ fn collect(
             owner: Some(stamp.owner),
             xattrs: xattrs?,
             hardlink_group,
+            ..EntryMetadata::default()
         },
     })
 }

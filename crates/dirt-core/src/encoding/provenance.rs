@@ -32,6 +32,9 @@ pub fn encode_provenance(value: &Provenance) -> Result<String, EncodeError> {
     write_time(&mut out, value.finished);
     out.push('\n');
     for path in &value.exclusions {
+        if path.is_root() {
+            return Err(EncodeError::RootPath);
+        }
         out.push_str("exclude ");
         write_path(&mut out, path);
         out.push('\n');
@@ -56,6 +59,9 @@ pub fn encode_provenance(value: &Provenance) -> Result<String, EncodeError> {
                 } else {
                     "xattrs-unsupported "
                 });
+                if path.is_root() {
+                    return Err(EncodeError::RootPath);
+                }
                 write_path(&mut out, path);
                 out.push('\n');
                 continue;

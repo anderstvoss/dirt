@@ -50,3 +50,7 @@ ownership, xattrs, mode and mtime without opening the node for I/O. It returns
 the manifest paths of devices whose creation returned `EPERM`.
 Durable materialization flushes the staging filesystem through a directory
 handle when it creates a FIFO or device.
+
+Linux materialization applies captured or explicitly selected root attributes
+after descendant metadata. Its pinned directory handle supports descriptor
+metadata checks, root identity validation and xattr reads.

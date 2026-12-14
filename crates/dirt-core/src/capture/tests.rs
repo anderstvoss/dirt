@@ -210,3 +210,20 @@ fn rejects_user_and_group_rows_when_the_id_is_used_only_in_the_other_role() {
         );
     }
 }
+
+#[test]
+fn root_birth_and_owner_observations_bind_to_explicit_root() {
+    let observations = decode_observations(include_str!(
+        "../../../../docs/spec/vectors/observations-root-birth.txt"
+    ))
+    .unwrap();
+    let implicit = decode_manifest("dirt-manifest 1\nchild d\n").unwrap();
+    assert!(
+        matches!(validate_observation_fixture(&implicit, Some(&observations)),
+        Err(CaptureError::UnknownBirthTimePath(path)) if path.is_root())
+    );
+    let explicit = decode_manifest("dirt-manifest 1\n/ d owner=1000:1000\nchild d\n").unwrap();
+    validate_observation_fixture(&explicit, Some(&observations)).unwrap();
+    let owners = decode_observations("dirt-observations 1\nusers supported\nuser 1000 name=alice\ngroups supported\ngroup 1000 name=group\nbirth-times unsupported\n").unwrap();
+    validate_observation_fixture(&explicit, Some(&owners)).unwrap();
+}

@@ -1,0 +1,3 @@
+dirt-manifest 1
+/ d mode=750 owner=1000:1001 mtime=1.123456789 xattrs x=user.root=raw
+child d

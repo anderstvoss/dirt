@@ -242,3 +242,14 @@ pub(crate) fn set_xattr(path: &Path, name: &[u8], value: &[u8]) -> Result<(), Pl
 pub(crate) fn remove_xattr(path: &Path, name: &[u8]) -> Result<(), PlatformError> {
     Target::NoFollow(super::final_entry(path)).remove(path, name)
 }
+
+pub(crate) fn read_pinned_xattrs(
+    descriptor: &std::fs::File,
+    path: &Path,
+) -> Result<XattrRead, PlatformError> {
+    read(
+        Target::Pinned(&super::proc_path(descriptor)),
+        path,
+        super::trusted_xattrs_visible(),
+    )
+}

@@ -1,0 +1,2 @@
+dirt-manifest 1
+a d dirt.a=x !dirt.a=y

@@ -557,14 +557,18 @@ impl Repository {
             return Err(metadata_mismatch(complete));
         }
         let readback = Scratch::new(&self.cli.scratch)?;
-        let report = self.materialize(complete, copy, &checked, &readback.0, false)?;
+        let native = readback.0.join("native");
+        self.download_verified(complete, copy, &checked, &native)?;
         if fs::read(readback.0.join("native/meta/README"))?
             != level2::recovery_readme(&checked.metadata.manifest).as_bytes()
         {
             return Err(Error::Protocol("recovery README readback"));
         }
-        if !report.matches_except_denied_devices() {
-            return Err(restore_error(complete, report));
+        if dirt_backend::materialize::check_compatibility(&checked).is_ok() {
+            let report = Self::materialize_download(complete, copy, &checked, &readback.0, false)?;
+            if !report.matches_except_denied_devices() {
+                return Err(restore_error(complete, report));
+            }
         }
         Ok(())
     }
@@ -875,6 +879,7 @@ impl Repository {
         let destination = env::current_dir()?.join(destination);
         let parent = destination.parent().ok_or(Error::DestinationOccupied)?;
         let (snapshot, copy, parts) = self.checked_capture(id)?;
+        dirt_backend::materialize::check_compatibility(&parts).map_err(Error::RestoreTree)?;
         let scratch = Scratch::new(parent)?;
         let report = self.materialize(&snapshot, &copy, &parts, &scratch.0, false)?;
         install_restore(&scratch.0, &destination, &snapshot, report)

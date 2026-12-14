@@ -1,6 +1,7 @@
 use std::{collections::BTreeMap, fmt::Write as _};
 
 use crate::{
+    attribute::{Attribute, AttributeKey, Class, Value},
     digest::ContentDigest,
     manifest::{
         DeviceKind, Entry, EntryKind, EntryMetadata, HardlinkGroup, Manifest, ManifestBuilder,
@@ -10,7 +11,7 @@ use crate::{
 
 use super::{
     DecodeError, EncodeError, EscapeSet, Kind, Parsed, at_line, checked_line, digest, escape,
-    number, object_lines, parse_path, parse_time, unescape, validate_time, write_digest,
+    number, object_lines, parse_metadata_path, parse_time, unescape, validate_time, write_digest,
     write_path, write_time,
 };
 
@@ -33,7 +34,10 @@ pub(crate) fn encode_content_tree(manifest: &Manifest) -> Result<String, EncodeE
 fn encode(manifest: &Manifest, include_metadata: bool) -> Result<String, EncodeError> {
     // Formatting into a String cannot fail.
     let mut out = format!("{HEADER}\n");
-    for entry in manifest.entries() {
+    for entry in manifest.all_entries() {
+        if entry.path.is_root() && !include_metadata {
+            continue;
+        }
         write_path(&mut out, &entry.path);
         match &entry.kind {
             EntryKind::Directory => out.push_str(" d"),
@@ -61,14 +65,14 @@ fn encode(manifest: &Manifest, include_metadata: bool) -> Result<String, EncodeE
             validate_time(mtime)?;
         }
         if include_metadata {
-            write_metadata(&mut out, metadata);
+            write_metadata(&mut out, metadata)?;
         }
         out.push('\n');
     }
     Ok(out)
 }
 
-fn write_metadata(out: &mut String, metadata: &EntryMetadata) {
+fn write_metadata(out: &mut String, metadata: &EntryMetadata) -> Result<(), EncodeError> {
     if let Some(mode) = metadata.mode {
         let _ = write!(out, " mode={mode:o}");
     }
@@ -92,6 +96,24 @@ fn write_metadata(out: &mut String, metadata: &EntryMetadata) {
         out.push_str(" hardlink=");
         escape(out, &group.0, EscapeSet::NameOrKey);
     }
+    for (key, attribute) in &metadata.extended {
+        out.push(' ');
+        if attribute.class == Class::Critical {
+            out.push('!');
+        }
+        out.push_str(key.as_str());
+        match &attribute.value {
+            Value::Inline(value) => {
+                out.push('=');
+                escape(out, value, EscapeSet::Value);
+            }
+            Value::Payload { size, digest } => {
+                let _ = write!(out, "@{size},");
+                write_digest(out, &digest.0)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Reads a canonical v1 manifest and validates it with the manifest builder.
@@ -118,6 +140,8 @@ pub fn decode_manifest(text: &str) -> Result<Manifest, DecodeError> {
             | ManifestError::ParentNotDirectory { path, .. }
             | ManifestError::UnsupportedKind { path, .. }
             | ManifestError::InvalidDeviceNumber(path)
+            | ManifestError::InvalidRootKind(path)
+            | ManifestError::InvalidAttribute { path, .. }
             | ManifestError::HardlinkOnNonRegularFile(path)
             | ManifestError::InconsistentHardlinkGroup { other: path, .. } => path,
         };
@@ -138,7 +162,7 @@ pub fn decode_manifest(text: &str) -> Result<Manifest, DecodeError> {
 
 fn parse_entry(line: &str) -> Parsed<Entry> {
     let mut tokens = checked_line(Some(line))?.split(' ');
-    let path = parse_path(tokens.next().ok_or(Kind::Field)?)?;
+    let path = parse_metadata_path(tokens.next().ok_or(Kind::Field)?)?;
     let kind = match tokens.next().ok_or(Kind::Field)? {
         "d" => EntryKind::Directory,
         "f" => EntryKind::RegularFile {
@@ -203,8 +227,16 @@ fn parse_entry(line: &str) -> Parsed<Entry> {
     let hardlink_group = field_value(&mut tokens, "hardlink=")
         .map(|key| unescape(key, EscapeSet::NameOrKey).map(HardlinkGroup))
         .transpose()?;
-    if tokens.next().is_some() {
-        return Err(Kind::Field);
+    let mut extended = BTreeMap::new();
+    for token in tokens {
+        let (key, attribute) = parse_attribute(token)?;
+        if extended
+            .last_key_value()
+            .is_some_and(|(previous, _)| previous >= &key)
+        {
+            return Err(Kind::AttributeOrder);
+        }
+        extended.insert(key, attribute);
     }
     Ok(Entry {
         path,
@@ -215,8 +247,28 @@ fn parse_entry(line: &str) -> Parsed<Entry> {
             mtime,
             xattrs,
             hardlink_group,
+            extended,
         },
     })
+}
+
+fn parse_attribute(token: &str) -> Parsed<(AttributeKey, Attribute)> {
+    let (class, token) = token
+        .strip_prefix('!')
+        .map_or((Class::Ancillary, token), |rest| (Class::Critical, rest));
+    let separator = token.find(['=', '@']).ok_or(Kind::Field)?;
+    let key = AttributeKey::new(&token[..separator]).ok_or(Kind::Field)?;
+    let value = &token[separator + 1..];
+    let value = if token.as_bytes()[separator] == b'=' {
+        Value::Inline(unescape(value, EscapeSet::Value)?)
+    } else {
+        let (size, value) = value.split_once(',').ok_or(Kind::Field)?;
+        Value::Payload {
+            size: number(size)?,
+            digest: ContentDigest(digest(value)?),
+        }
+    };
+    Ok((key, Attribute { class, value }))
 }
 
 fn field_value<'a>(

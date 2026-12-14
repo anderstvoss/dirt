@@ -34,12 +34,36 @@ storing the input literally would violate the repository's text-file checks.
 | provenance-sockets.txt | Escaped skipped socket paths in raw component order. |
 | filesystem-bundle.hex | UTF-8 entries and unknown ancillary evidence with byte-count framing. |
 
+| root-attributes.txt | Root directory metadata and a descendant. |
+| root-attributes-projection.txt | Content-tree input for root-attributes.txt. |
+| root-empty.txt | An explicit root with no declared attributes. |
+| root-empty-projection.txt | Content-tree input for root-empty.txt. |
+| attribute-ancillary.txt | An opaque ancillary value with invalid UTF-8, slash, NUL and equals. |
+| attribute-ancillary-projection.txt | Content-tree input for attribute-ancillary.txt. |
+| attribute-critical.txt | A reserved critical attribute. Restore refuses it with the key named. |
+| attribute-critical-projection.txt | Content-tree input for attribute-critical.txt. |
+| attribute-unknown-critical.txt | An unknown critical attribute. The codec accepts it and restore refuses it. |
+| attribute-unknown-critical-projection.txt | Content-tree input for attribute-unknown-critical.txt. |
+| attribute-payload.txt | A root attribute referencing the blob containing the ASCII bytes of attribute. |
+| attribute-payload-projection.txt | Content-tree input for attribute-payload.txt. |
+| attribute-order.txt | Criticality does not affect key order. |
+| attribute-order-projection.txt | Content-tree input for attribute-order.txt. |
+| observations-root-birth.txt | Root birth time sorting before a descendant. |
+
 Expected structured digests are indexed by filename in [digests/](digests/README.md).
 
 ## Rejected
 
 | File | Object | First error | Line | Violation |
 | --- | --- | --- | --- | --- |
+| invalid/attribute-unsorted.txt | manifest | AttributeOrder | 2 | Key order ignores the critical marker. |
+| invalid/attribute-duplicate.txt | manifest | AttributeOrder | 2 | A key occurs twice. |
+| invalid/attribute-class.txt | manifest | InvalidAttribute | 2 | Critical reserved key lacks its marker. |
+| invalid/attribute-linux-data-reserved.txt | manifest | InvalidAttribute | 2 | The sparse-map value grammar is pending #81. |
+| invalid/root-hardlink.txt | manifest | HardlinkOnNonRegularFile | 2 | The root cannot be a hardlink. |
+| invalid/root-late.txt | manifest | EntryOrder | 3 | The root row occurs after another entry. |
+| invalid/observations-root-late.txt | observations | EntryOrder | 6 | The root birth time must occur first. |
+| invalid/observations-root-duplicate.txt | observations | EntryOrder | 6 | The root birth time occurs twice. |
 | invalid/wrong-type.txt | manifest | Header | 1 | Unknown object type. |
 | invalid/wrong-version.txt | manifest | Header | 1 | Unknown object version. |
 | invalid/bom.txt | manifest | LineFormat | 1 | Initial BOM. |
@@ -124,3 +148,8 @@ Expected structured digests are indexed by filename in [digests/](digests/README
 | invalid/fifo-hardlink.txt | manifest | HardlinkOnNonRegularFile | 2 | Hardlink key on a FIFO. |
 | invalid/provenance-socket-order.txt | provenance | Field | 8 | Skipped socket paths outside component order. |
 | invalid/provenance-socket-duplicate.txt | provenance | Field | 8 | Duplicate skipped socket path. |
+
+The new manifest digest files record the full-state digest of the named
+fixture and the content-tree digest of its paired projection. Compatibility
+is evaluated at restore. Critical tokens remain valid canonical inputs.
+A root birth row also requires a matching root entry during capture validation.

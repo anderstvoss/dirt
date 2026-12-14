@@ -46,6 +46,7 @@ impl<V: AcquiredView> Walk<'_, V> {
                 .platform(&root_path, self.view.watch(&root, &root_stamp));
         }
         inventory.insert(root_path.clone(), root_stamp.clone());
+        visit(&root_path, &root, &root_stamp, self.attempt);
         let Some(frame) = self.frame(root, root_path, root_stamp) else {
             return inventory;
         };

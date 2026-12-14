@@ -28,6 +28,7 @@ pub enum EncodeError {
     DigestLength { expected: usize, actual: usize },
     NanosecondOffset(u32),
     UnsupportedKind(UnsupportedKind),
+    RootPath,
 }
 
 impl fmt::Display for EncodeError {
@@ -41,6 +42,7 @@ impl fmt::Display for EncodeError {
                 write!(out, "expected {expected} digest bytes, got {actual}")
             }
             Self::NanosecondOffset(nanos) => write!(out, "invalid nanosecond offset {nanos}"),
+            Self::RootPath => write!(out, "root path is outside this v1 field"),
             Self::UnsupportedKind(kind) => write!(out, "unsupported entry kind {kind}"),
         }
     }
@@ -69,6 +71,7 @@ pub enum DecodeErrorKind {
     Path(PathError),
     EntryOrder,
     XattrOrder,
+    AttributeOrder,
     ObservationIdOrder,
     Manifest(ManifestError),
     RepeatedParent,
@@ -89,6 +92,7 @@ impl fmt::Display for DecodeError {
             DecodeErrorKind::Digest => "invalid or noncanonical digest",
             DecodeErrorKind::Path(error) => return error.fmt(out),
             DecodeErrorKind::EntryOrder => "entry paths must be strictly increasing",
+            DecodeErrorKind::AttributeOrder => "attribute keys must be strictly increasing",
             DecodeErrorKind::XattrOrder => "xattr names must be strictly increasing",
             DecodeErrorKind::ObservationIdOrder => "observation IDs must be strictly increasing",
             DecodeErrorKind::Manifest(error) => return error.fmt(out),
@@ -154,6 +158,10 @@ fn field<'a>(line: Option<&'a str>, prefix: &str) -> Parsed<&'a str> {
 }
 
 pub(crate) fn write_path(out: &mut String, path: &EntryPath) {
+    if path.is_root() {
+        out.push('/');
+        return;
+    }
     for (index, name) in path.components().iter().enumerate() {
         if index != 0 {
             out.push('/');
@@ -164,6 +172,14 @@ pub(crate) fn write_path(out: &mut String, path: &EntryPath) {
 
 pub(crate) fn write_path_component(out: &mut String, component: &[u8]) {
     escape(out, component, EscapeSet::NameOrKey);
+}
+
+fn parse_metadata_path(token: &str) -> Parsed<EntryPath> {
+    if token == "/" {
+        Ok(EntryPath::root())
+    } else {
+        parse_path(token)
+    }
 }
 
 fn parse_path(token: &str) -> Parsed<EntryPath> {

@@ -9,7 +9,7 @@ use dirt_backend::PayloadSpool;
 use dirt_backend::{CaptureKey, SealDigest};
 use dirt_core::{
     identity::{CaptureId, DatasetId, RepositoryId},
-    manifest::{EntryKind, Manifest},
+    manifest::Manifest,
 };
 use dirt_store::{Capture, Store, StoreError};
 
@@ -123,12 +123,9 @@ impl Local<'_> {
 
 fn verify_payloads(spool: &PayloadSpool, manifest: &Manifest) -> io::Result<()> {
     let mut verified = std::collections::HashSet::new();
-    for entry in manifest.entries() {
-        if let EntryKind::RegularFile { digest, size } = &entry.kind
-            && *size != 0
-            && verified.insert((digest, size))
-        {
-            spool.verify(digest, *size)?;
+    for (digest, size) in manifest.payloads() {
+        if size != 0 && verified.insert((digest, size)) {
+            spool.verify(digest, size)?;
         }
     }
     Ok(())

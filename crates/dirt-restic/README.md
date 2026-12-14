@@ -168,3 +168,7 @@ namespaces, and a secondary group for the ordinary-user fixtures. Privileged
 xattr cases require real root in the initial user namespace, CAP_SYS_ADMIN,
 CAP_SETFCAP and an active SELinux policy. Supply a valid alternate context
 with `DIRT_TEST_SELINUX_LABEL` where the policy permits relabeling.
+
+Restic stores extended attribute payloads in the existing digest-sharded
+layout and verifies them without interpreting their keys. Restore checks
+critical attribute compatibility before staging.

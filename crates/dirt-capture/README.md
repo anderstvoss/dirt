@@ -88,3 +88,7 @@ successful attempt's limits. Paths in provenance are capture-relative.
 The in-memory report includes overall and per-attempt intervals, detected
 changes, staging estimates and failures. The local store holds metadata and
 Restic also holds and verifies the file payloads.
+
+The Linux scanner reads root metadata from the pinned source inode and records
+the optional root birth time as an observation at `/`. The root row includes
+mode, numeric ownership, mtime, xattrs and ACLs.
