@@ -8,7 +8,7 @@ description = "Repository contract shared by dirt coordinators and native adapte
 
 [dependencies]
 dirt-core = { path = "../dirt-core", version = "=0.0.0" }
-dirt-capture = { path = "../dirt-capture", version = "=0.0.0" }
+dirt-platform = { path = "../dirt-platform", version = "=0.0.0" }
 
 [lints]
 workspace = true

@@ -39,7 +39,7 @@ marker has the same two roots, with empty `/data` and the record and digest in
 level-2 fixtures with standalone manifests use the superseded unfrozen
 record grammar.
 
-Publish takes the [capture scanner's private spool](../dirt-capture/README.md)
+Publish takes the shared [payload spool](../dirt-backend/README.md)
 and the corresponding record and metadata parts. The adapter stages blobs
 by reflink or extent copy and verifies their digests. Restic receives the
 complete blob set of every capture and may deduplicate at the chunk layer.
@@ -53,11 +53,15 @@ the blob inventory with the digest-verified capture objects.
 
 Restore takes an explicit destination, restores the native trees privately,
 and verifies every blob before assembling the filesystem tree next to the
-destination. The manifest supplies the raw names, links, ownership, modes,
+destination. The shared materializer frees each downloaded blob after its
+last copy. The manifest supplies the raw names, links, ownership, modes,
 xattrs and nanosecond mtimes. FIFOs and devices use only the filesystem
 bundle. Device creation can return `EPERM` when the restore lacks
 `CAP_MKNOD`. The restore continues and reports each path as
-`DeviceNotRestored` with `Verification::Partial`. Successful reports can
+`DeviceNotRestored` with `Verification::Partial`. `FidelityReport` keeps
+repository integrity, file bytes, filesystem fidelity and declared capture
+coverage separate. A failed restore exposes the evidence available at
+failure through `fidelity_report()`. Successful reports can
 also contain ownership and xattr application differences. Content differences,
 unverified required fields, or other metadata differences prevent
 installation. Source xattrs are never written into native Restic nodes.

@@ -7,8 +7,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use dirt_backend::PayloadSpool;
 use dirt_backend::{CaptureSeal, SealDigest};
-use dirt_capture::PayloadSpool;
 use dirt_core::{
     encoding::encode_record,
     graph::{CaptureRecord, Catalog},

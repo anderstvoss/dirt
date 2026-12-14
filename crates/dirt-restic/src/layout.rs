@@ -5,15 +5,15 @@ use std::{
 };
 
 #[cfg(test)]
-pub(crate) use dirt_capture::level2::blob_path;
-pub(crate) use dirt_capture::level2::{Blobs, blobs, expected_meta};
+pub(crate) use dirt_backend::level2::blob_path;
+pub(crate) use dirt_backend::level2::{Blobs, blobs, expected_meta};
 
 pub(crate) fn stage(
-    spool: &dirt_capture::PayloadSpool,
+    spool: &dirt_backend::PayloadSpool,
     data: &Path,
     blobs: &Blobs<'_>,
 ) -> Result<(), Error> {
-    Ok(dirt_capture::level2::stage(spool, data, blobs)?)
+    Ok(dirt_backend::level2::stage(spool, data, blobs)?)
 }
 use dirt_core::manifest::Timestamp;
 

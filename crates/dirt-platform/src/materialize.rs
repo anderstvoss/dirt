@@ -65,7 +65,9 @@ pub fn from_manifest(
     source: impl Fn(&ContentDigest) -> Option<PathBuf>,
     destination: &Path,
 ) -> Result<Outcome, PlatformError> {
-    build(manifest, source, destination, false)
+    build_with_payloads(manifest, destination, false, |digest, path| {
+        copy_from(&source, digest, path)
+    })
 }
 
 /// Builds and flushes a privately staged tree before its caller installs it.
@@ -77,14 +79,38 @@ pub fn durable_from_manifest(
     source: impl Fn(&ContentDigest) -> Option<PathBuf>,
     destination: &Path,
 ) -> Result<Outcome, PlatformError> {
-    build(manifest, source, destination, true)
+    build_with_payloads(manifest, destination, true, |digest, path| {
+        copy_from(&source, digest, path)
+    })
 }
 
-fn build(
+fn copy_from(
+    source: &impl Fn(&ContentDigest) -> Option<PathBuf>,
+    digest: &ContentDigest,
+    destination: &Path,
+) -> Result<(), PlatformError> {
+    let payload = source(digest).ok_or_else(|| {
+        filesystem_error(
+            "resolve payload",
+            destination,
+            Field::Content,
+            io::Error::from(io::ErrorKind::NotFound),
+        )
+    })?;
+    crate::copy_payload(&payload, destination)
+}
+
+/// Builds a tree using a caller-supplied writer for each nonempty file inode.
+/// The destination is new and inside caller-owned private staging. Hardlink
+/// aliases are created by the platform and do not call the writer.
+///
+/// # Errors
+/// Returns creation, payload writer and durability failures.
+pub fn build_with_payloads(
     manifest: &Manifest,
-    source: impl Fn(&ContentDigest) -> Option<PathBuf>,
     destination: &Path,
     durable: bool,
+    mut write_payload: impl FnMut(&ContentDigest, &Path) -> Result<(), PlatformError>,
 ) -> Result<Outcome, PlatformError> {
     let mkdir = |path: &Path| {
         fs::DirBuilder::new()
@@ -123,9 +149,7 @@ fn build(
                         .open(&local)
                         .map_err(error)?;
                 } else {
-                    let payload =
-                        source(digest).ok_or_else(|| error(io::ErrorKind::NotFound.into()))?;
-                    crate::copy_payload(&payload, &local)?;
+                    write_payload(digest, &local)?;
                 }
                 if let Some(std::collections::btree_map::Entry::Vacant(group)) = link {
                     group.insert((local, entry.metadata.clone()));

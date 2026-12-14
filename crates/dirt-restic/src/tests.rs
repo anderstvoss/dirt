@@ -286,7 +286,10 @@ fn install_restore_returns_an_ownership_only_report() {
     let destination = root.0.join("destination");
     fs::create_dir(root.0.join("data")).unwrap();
     fs::write(root.0.join("data/fixture"), b"fixture").unwrap();
-    let mut report = Report::default();
+    let mut report = Report {
+        tree_checked: true,
+        ..Report::default()
+    };
     report.difference(
         &EntryPath::new(vec![b"fixture".to_vec()]).unwrap(),
         Field::Ownership {

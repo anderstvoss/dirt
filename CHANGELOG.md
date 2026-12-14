@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Move level-2 object layout and restore assembly into dirt-backend and release temporary payloads earlier. Git, Restic and coordinator restores report repository integrity, byte fidelity, filesystem fidelity and declared acquisition coverage independently.
+
 - Give catalog, transaction staging, native cache and durable placement separate owners. Report complete durable placement and add an opt-in peak staging measurement for capture, Git and Restic publication, restore and replay.
 
 - Seal each capture's canonical record, metadata and payloads in the local store before publication. Journal v4 binds Git and Restic replay to the seal, supports explicit cancellation of unpublished captures, and separates reservation time from acquisition provenance.

@@ -19,10 +19,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use dirt_capture::{
-    PayloadSpool, level2,
-    verify_tree::{self, PlatformXattrs, Report},
-};
+use dirt_backend::{PayloadSpool, level2, verify_tree::Report};
 use dirt_core::{
     graph::{CaptureRecord, Catalog, CatalogError},
     identity::{CaptureId, DatasetId},
@@ -87,7 +84,30 @@ pub enum Error {
     Missing,
     StaleLock(PathBuf),
     DestinationOccupied,
+    RestoreTree(Box<dirt_backend::materialize::TreeFailure>),
     RestoreDifference(Box<Report>),
+}
+
+impl Error {
+    /// Returns the fidelity evidence available when restore failed.
+    #[must_use]
+    pub fn fidelity_report(&self) -> Report {
+        if let Self::RestoreTree(failure) = self {
+            return failure.report.clone();
+        }
+        if let Self::RestoreDifference(report) = self {
+            return (**report).clone();
+        }
+        let failed = matches!(
+            self,
+            Self::Layout(_)
+                | Self::Protocol(_)
+                | Self::Corruption(_)
+                | Self::Conflict
+                | Self::Process("cat-file", _)
+        );
+        Report::repository_error(failed, self.to_string())
+    }
 }
 
 impl fmt::Display for Error {
@@ -300,10 +320,13 @@ impl Repository {
             )?;
             let tree = self.write_tree(&stage.0, &mut progress)?;
             let complete = self.commit(record, &encoded, &tree)?;
+            durable::remove_stage(&data)?;
             if known.is_some_and(|oid| oid != &complete) {
                 return Err(Error::Conflict);
             }
-            self.verify_complete(key, &complete, &stage.0.join("before-ref"), Some(input))?;
+            let readback = stage.0.join("before-ref");
+            self.verify_complete(key, &complete, &readback, Some(input))?;
+            durable::remove_stage(&readback)?;
             complete
         };
         progress(PublicationEvent::Complete(&complete))?;
@@ -317,7 +340,9 @@ impl Repository {
         if observed.complete.as_ref() != Some(&complete) {
             return Err(Error::Conflict);
         }
-        self.verify_complete(key, &complete, &stage.0.join("readback"), Some(input))?;
+        let readback = stage.0.join("readback");
+        self.verify_complete(key, &complete, &readback, Some(input))?;
+        durable::remove_stage(&readback)?;
         progress(PublicationEvent::Verified)?;
         let marker = if let Some(marker) = observed.record {
             if self.verify_record(key, &marker)? != *record {
@@ -413,14 +438,18 @@ impl Repository {
     ) -> Result<Report, Error> {
         let (record, checked) = self.retrieve_restore(dataset, capture, &stage.join("native"))?;
         retrieved()?;
-        let report = level2::materialize_verified(
+        let report = dirt_backend::materialize::materialize_verified(
             &stage.join("native/meta"),
             &stage.join("native/data"),
             &record,
             &checked,
             &stage.join("data"),
             true,
-        )?;
+        )
+        .map_err(|error| match error {
+            dirt_backend::materialize::Error::Objects(error) => error.into(),
+            dirt_backend::materialize::Error::Tree(failure) => Error::RestoreTree(failure),
+        })?;
         Self::installable(report)
     }
 
@@ -439,9 +468,8 @@ impl Repository {
         denied: &BTreeSet<EntryPath>,
     ) -> Result<Report, Error> {
         let (_, checked) = self.retrieve_restore(dataset, capture, scratch)?;
-        let manifest = &checked.metadata.manifest;
-        let mut report = verify_tree::verify(destination, manifest, &PlatformXattrs)?;
-        report.report_denied_devices(manifest, denied);
+        let report = dirt_backend::materialize::verify_installed(destination, &checked, denied)
+            .map_err(Error::RestoreTree)?;
         Self::installable(report)
     }
 

@@ -106,8 +106,9 @@ pub enum Error {
         destination: RepositoryId,
     },
     DestinationBinding(RepositoryId),
-    RestoreObjects(dirt_capture::level2::Error),
-    RestoreDifference(Box<dirt_capture::verify_tree::Report>),
+    RestoreObjects(dirt_backend::level2::Error),
+    RestoreTree(Box<dirt_backend::materialize::TreeFailure>),
+    RestoreDifference(Box<dirt_backend::verify_tree::Report>),
     CorruptRegistry,
     InvalidRegistration(RepositoryId),
     RepositoryAlreadyRegistered(RepositoryId),
@@ -124,7 +125,7 @@ macro_rules! from_error {
 }
 
 from_error!(Io: io::Error, Platform: PlatformError, Record: RecordError, Store: StoreError,
-    Catalog: CatalogError, Encode: EncodeError, RestoreObjects: dirt_capture::level2::Error);
+    Catalog: CatalogError, Encode: EncodeError, RestoreObjects: dirt_backend::level2::Error);
 
 impl From<ScanError> for Error {
     fn from(error: ScanError) -> Self {
@@ -138,11 +139,28 @@ impl From<BackendError> for Error {
     }
 }
 
+impl Error {
+    /// Returns the fidelity evidence available when restore failed.
+    #[must_use]
+    pub fn fidelity_report(&self) -> dirt_backend::FidelityReport {
+        match self {
+            Self::RestoreTree(failure) => failure.report.clone(),
+            Self::RestoreDifference(report) => (**report).clone(),
+            Self::Backend(error) => error.fidelity_report(),
+            error => dirt_backend::FidelityReport::repository_error(
+                matches!(error, Self::CaptureMismatch(_) | Self::RestoreObjects(_)),
+                error.to_string(),
+            ),
+        }
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(e) => e.fmt(out),
             Self::Platform(e) => e.fmt(out),
+            Self::RestoreTree(failure) => failure.source.fmt(out),
             Self::Scan(e) => e.fmt(out),
             Self::Record(e) => e.fmt(out),
             Self::Store(e) => e.fmt(out),
@@ -243,7 +261,7 @@ pub enum RecoveryAction {
     Orphan(NativeLocator),
     OrphanRemoved(NativeLocator),
     RestoreCancelled,
-    RestoreCompleted(dirt_capture::verify_tree::Report),
+    RestoreCompleted(dirt_backend::verify_tree::Report),
     Failed(Error),
 }
 

@@ -6,13 +6,13 @@ use std::{
     path::Path,
 };
 
+use dirt_backend::verify_tree::Report;
 use dirt_backend::{
     BackendError, CancellationState, Capability, CaptureKey, Checkpoint, ErrorKind, NativeLocator,
     PairPresence, Pending, Publication, PublicationJournal, PublicationRecovery, PublicationStatus,
     RecoveryMode, RecoveryPayload, RepositoryBackend, Result, Scope, SealedCapture,
     VerifiedCapture,
 };
-use dirt_capture::verify_tree::Report;
 use dirt_core::{
     graph::CaptureRecord,
     hash::HashAlgorithm,
@@ -49,10 +49,13 @@ impl From<Error> for BackendError {
             | Error::Protocol(_)
             | Error::Corruption(_)
             | Error::Layout(_)
-            | Error::RestoreDifference(_) => ErrorKind::Integrity,
+            | Error::RestoreDifference(_)
+            | Error::Process("cat-file", _) => ErrorKind::Integrity,
             _ => ErrorKind::NativeFailure,
         };
-        Self::new(kind, error.to_string()).with_source(error)
+        Self::new(kind, error.to_string())
+            .with_fidelity_report(error.fidelity_report())
+            .with_source(error)
     }
 }
 

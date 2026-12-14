@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, fmt::Write as _, fs, path::Path};
 
-use dirt_capture::level2::{self, CheckedParts};
+use dirt_backend::level2::{self, CheckedParts};
 use dirt_core::{encoding::encode_record, graph::CaptureRecord, manifest::Manifest};
 
 use crate::{Capture, Error, Oid, PublicationEvent, Repository, driver, refs::Key};

@@ -6,7 +6,7 @@ use std::{
     process::Command,
 };
 
-use dirt_capture::level2;
+use dirt_backend::level2;
 use dirt_core::identity::{CaptureId, DatasetId};
 
 use crate::{
@@ -192,8 +192,9 @@ impl Repository {
     ) -> Result<Locators, Error> {
         let local = self.pair(key)?.required()?;
         let stage = Scratch::new(scratch)?;
-        let (record, _) =
-            self.verify_complete(key, &local.complete, &stage.0.join("source"), None)?;
+        let source = stage.0.join("source");
+        let (record, _) = self.verify_complete(key, &local.complete, &source, None)?;
+        dirt_platform::durable::remove_stage(&source)?;
         if self.verify_record(key, &local.record)? != record {
             return Err(Error::Corruption("local record pair"));
         }
@@ -208,8 +209,9 @@ impl Repository {
         if readback != local.complete {
             return Err(Error::Conflict);
         }
-        let (restored, _) =
-            verification.verify_complete(key, &readback, &stage.0.join("readback"), None)?;
+        let download = stage.0.join("readback");
+        let (restored, _) = verification.verify_complete(key, &readback, &download, None)?;
+        dirt_platform::durable::remove_stage(&download)?;
         if restored != record {
             return Err(Error::Corruption("remote complete record"));
         }
@@ -291,6 +293,7 @@ impl Repository {
             _ => Ok(()),
         };
         let tree = target.write_tree(&native, &mut on_blob)?;
+        dirt_platform::durable::remove_stage(&native)?;
         if target.commit(&record, &message, &tree)? != pair.complete {
             return Err(Error::Corruption("transferred complete object ID"));
         }
@@ -299,12 +302,14 @@ impl Repository {
             progress("git-direct-capture-ref-prepared")
         })?;
         progress("git-direct-after-capture-ref")?;
+        let download = stage.0.join("target");
         target.verify_complete(
             key,
             &pair.complete,
-            &stage.0.join("target"),
+            &download,
             Some((&record, &parts.filesystem, parts.capture.as_ref())),
         )?;
+        dirt_platform::durable::remove_stage(&download)?;
         progress("git-direct-verified")?;
 
         let marker = stage.0.join("marker");

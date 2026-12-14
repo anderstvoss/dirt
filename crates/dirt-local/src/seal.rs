@@ -25,7 +25,7 @@ impl Local<'_> {
     pub(super) fn bind_restore_objects(
         &self,
         record: &CaptureRecord,
-        checked: &dirt_capture::level2::CheckedParts,
+        checked: &dirt_backend::level2::CheckedParts,
     ) -> Result<SealDigest, Error> {
         let native =
             CaptureSeal::new(record, &checked.filesystem, checked.capture.as_ref())?.digest();

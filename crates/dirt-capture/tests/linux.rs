@@ -1126,7 +1126,7 @@ fn require_or_skip(requirement: &str, reason: &str) {
 
 #[test]
 fn missing_required_xattr_verification_reports_partial_state() {
-    use dirt_capture::verify_tree::{Field as VerifiedField, Verification, verify_fields};
+    use dirt_backend::verify_tree::{Field as VerifiedField, Verification, verify_fields};
 
     let lab = Lab::new();
     fs::write(lab.source.join("file"), []).unwrap();

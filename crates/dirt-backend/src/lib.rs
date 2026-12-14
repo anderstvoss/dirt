@@ -2,10 +2,17 @@
 #![forbid(unsafe_code)]
 #![cfg(target_os = "linux")]
 
+pub mod fidelity;
+pub mod level2;
+pub mod materialize;
 mod seal;
+mod spool;
+pub mod verify_tree;
 pub use seal::{CaptureSeal, SealDigest, SealedCapture};
+pub use spool::PayloadSpool;
+pub use verify_tree::FidelityReport;
 
-use dirt_capture::{level2::CheckedParts, verify_tree::Report};
+use crate::{level2::CheckedParts, verify_tree::Report};
 use dirt_core::{
     graph::CaptureRecord,
     identity::{CaptureId, DatasetId, RepositoryId},
@@ -83,6 +90,7 @@ pub struct BackendError {
     pub kind: ErrorKind,
     message: String,
     source: Option<Box<dyn Error + Send + Sync>>,
+    fidelity: Option<Box<FidelityReport>>,
 }
 
 impl BackendError {
@@ -91,7 +99,24 @@ impl BackendError {
             kind,
             message: message.into(),
             source: None,
+            fidelity: None,
         }
+    }
+
+    #[must_use]
+    pub fn fidelity_report(&self) -> FidelityReport {
+        self.fidelity.as_deref().cloned().unwrap_or_else(|| {
+            FidelityReport::repository_error(
+                self.kind == ErrorKind::Integrity,
+                self.message.clone(),
+            )
+        })
+    }
+
+    #[must_use]
+    pub fn with_fidelity_report(mut self, report: FidelityReport) -> Self {
+        self.fidelity = Some(Box::new(report));
+        self
     }
 
     #[must_use]

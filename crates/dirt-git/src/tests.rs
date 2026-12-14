@@ -9,10 +9,8 @@ use std::{
     process::{Command, Output},
 };
 
-use dirt_capture::{
-    LinuxLive, Options, Scanned,
-    verify_tree::{PlatformXattrs, verify},
-};
+use dirt_backend::verify_tree::{PlatformXattrs, verify};
+use dirt_capture::{LinuxLive, Options, Scanned};
 use dirt_core::manifest::Timestamp;
 
 use super::*;

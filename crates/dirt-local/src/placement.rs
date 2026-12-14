@@ -5,8 +5,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use dirt_backend::PayloadSpool;
 use dirt_backend::{CaptureKey, SealDigest};
-use dirt_capture::PayloadSpool;
 use dirt_core::{
     identity::{CaptureId, DatasetId, RepositoryId},
     manifest::{EntryKind, Manifest},

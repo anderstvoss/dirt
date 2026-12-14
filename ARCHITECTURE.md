@@ -88,20 +88,31 @@ peaks and elapsed times from Rust's test profile using Git 2.47.3 and Restic
 0.20.0. The test allows three payload-sized trees plus 32 MiB for metadata
 and native temporaries. It runs outside the required CI shards.
 
+The original measurements are from the [#79 report](https://github.com/anderstvoss/dirt/issues/79#issuecomment-7671381687). Before and after use the same workload and sampler. Peak is the maximum sampled simultaneous scratch and readback. Interruption and conformance tests ran concurrently with the second measurement, so elapsed times describe the individual runs.
+
+| Operation | Before peak MiB | After peak MiB | Before seconds | After seconds |
+| --- | ---: | ---: | ---: | ---: |
+| Capture to local store | 256.17 | 256.17 | 52.1 | 144.9 |
+| Git publish | 768.44 | 256.26 | 142.6 | 124.4 |
+| Git restore | 512.16 | 288.24 | 54.3 | 64.1 |
+| Git interrupted publish replay | 512.27 | 256.14 | 59.7 | 70.5 |
+| Restic publish | 512.14 | 295.73 | 232.9 | 261.4 |
+| Restic restore | 512.16 | 300.33 | 371.5 | 391.7 |
+| Restic interrupted publish replay | 512.14 | 301.32 | 224.8 | 231.1 |
+
+Post-split storage roles and sample counts
+
 | Operation | Catalog MiB | Scratch MiB | Readback MiB | Combined scratch peak MiB | Local payload MiB | Native repo MiB | Cache MiB | Seconds | Samples |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Capture to local store | 0.16 | 256.17 | 0.00 | 256.17 | 256.02 | 0.02 | 0.00 | 52.1 | 1708 |
-| Git publish | 0.16 | 256.15 | 512.29 | 768.44 | 256.02 | 518.12 | 0.00 | 142.6 | 3363 |
-| Git restore | 0.16 | 256.02 | 256.14 | 512.16 | 256.02 | 518.12 | 0.00 | 54.3 | 1394 |
-| Git interrupted publish replay | 0.16 | 0.01 | 512.27 | 512.27 | 256.02 | 518.12 | 0.00 | 59.7 | 1634 |
-| Restic publish | 0.16 | 256.15 | 512.14 | 512.14 | 256.02 | 256.34 | 0.16 | 232.9 | 8124 |
-| Restic restore | 0.16 | 256.02 | 256.14 | 512.16 | 256.02 | 256.34 | 0.16 | 371.5 | 13058 |
-| Restic interrupted publish replay | 0.16 | 0.02 | 512.14 | 512.14 | 256.02 | 256.34 | 0.16 | 224.8 | 7925 |
+| Capture to local store | 0.16 | 256.17 | 0.00 | 256.17 | 256.02 | 0.02 | 0.00 | 144.9 | 4751 |
+| Git publish | 0.16 | 256.14 | 256.14 | 256.26 | 256.02 | 518.12 | 0.00 | 124.4 | 3548 |
+| Git restore | 0.16 | 256.02 | 256.14 | 288.24 | 256.02 | 518.12 | 0.00 | 64.1 | 1593 |
+| Git interrupted publish replay | 0.16 | 0.00 | 256.14 | 256.14 | 256.02 | 518.12 | 0.00 | 70.5 | 1780 |
+| Restic publish | 0.16 | 256.14 | 295.73 | 295.73 | 256.02 | 256.34 | 0.16 | 261.4 | 8061 |
+| Restic restore | 0.16 | 256.02 | 256.14 | 300.33 | 256.02 | 256.34 | 0.16 | 391.7 | 11923 |
+| Restic interrupted publish replay | 0.16 | 0.02 | 301.32 | 301.32 | 256.02 | 256.34 | 0.16 | 231.1 | 7030 |
 
-Git publication held the outbound tree and two verified extractions at once.
-Restic released its outbound tree before readback, which held a downloaded
-tree and a separate materialized verification tree. Restore held one
-downloaded and one materialized tree in each adapter.
+Git releases outbound staging before verifying the complete commit and releases each extraction after its check. Direct transfer releases its source extraction before target readback. Both adapters release each verified download blob after its final copy into the materialized tree. Restic publication still checks the materialized tree before it publishes the record marker.
 
 ## Source acquisition and filesystem contract
 
@@ -153,6 +164,12 @@ select placements in a registry-backed installation.
 [`dirt-backend`](crates/dirt-backend/README.md) defines the repository
 contract below the coordinator and native adapters. Its types carry logical
 capture objects, capabilities, presence, native locators and typed errors.
+The scanner acquires a view and writes the payload spool. The shared
+`dirt-backend::level2` module owns blob naming, metadata layout, canonical
+record decoding and logical-object verification. Its separate `materialize`
+module builds and verifies a Linux target tree using `dirt-platform` for
+filesystem operations. The adapters own native access and pair validation.
+
 Arrows point from prerequisites to consumers. Test-only dependencies are
 omitted.
 
@@ -160,8 +177,10 @@ omitted.
 flowchart LR
     core[dirt-core] --> capture[dirt-capture]
     core --> contract[dirt-backend]
-    capture --> contract
-    contract --> coordinator[dirt-local]
+    platform[dirt-platform] --> contract
+    contract --> capture
+    capture --> coordinator[dirt-local]
+    contract --> coordinator
     contract --> git[dirt-git]
     contract --> restic[dirt-restic]
 ```
@@ -176,7 +195,9 @@ Legacy intents can adopt a seal from their verified retained store objects.
 The bound adapter validates its payload and checkpoint sequence before native
 work. Invalid pending payloads appear as typed recovery failures and remain
 available for inspection after compaction. The CI dependency check follows
-normal Cargo edges from `dirt-local` across every feature and target.
+normal Cargo edges across every feature and target. The coordinator has
+no normal dependency on either native adapter, and the adapters have no
+normal dependency on the scanner.
 
 Explicit cancellation checks all registered destinations for record markers
 before removing authorized unpublished objects and the local candidate.
@@ -192,6 +213,21 @@ requires explicit permission to replace an empty directory. Recovery records
 the move before verifying the installed tree and reports any device creation
 denials recorded during staging. Linux ext4 conformance tests exercise both
 adapters through process aborts before and after installation.
+
+`FidelityReport` carries independent repository integrity, byte fidelity,
+filesystem fidelity and acquisition coverage. Repository verification checks
+the native pair, record, parts and content-addressed payloads. The coordinator
+also compares the record and seal with its catalog when available. Byte
+verification compares file streams and symlink targets with the manifest's
+content identities. The filesystem check compares the represented paths,
+kinds, modes, ownership, mtimes, xattrs (including Linux ACLs), hardlinks
+and special objects. A denied device is a named filesystem difference even
+when ordinary file bytes match. Acquisition coverage records exclusions and
+declared limits, including skipped sockets. A missing provenance section
+leaves acquisition coverage unverified. The v1 implicit root has no captured
+attributes, and sparse maps remain a declared acquisition limit. The
+existing target-tree verdict and installation policy derive from the same
+per-entry evidence.
 
 ## Future synchronization and availability
 

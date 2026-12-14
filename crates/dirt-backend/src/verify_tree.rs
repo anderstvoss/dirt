@@ -2,8 +2,8 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, File, Metadata},
-    io::{self, Read},
+    fs::{self, Metadata},
+    io,
     os::unix::{
         ffi::OsStrExt,
         fs::{FileTypeExt, MetadataExt},
@@ -12,11 +12,13 @@ use std::{
 };
 
 use dirt_core::{
-    digest::DigestValue,
     manifest::{DeviceKind, EntryKind, EntryPath, HardlinkGroup, Manifest, Ownership},
+    provenance::Provenance,
 };
 
 use dirt_platform::{Attributes, Limit, PlatformError, XattrRead};
+
+use crate::fidelity::{self, CoverageIssue, Fidelity, IntegrityIssue};
 
 /// Reads opaque xattrs and their visibility limits.
 pub trait Xattrs {
@@ -34,7 +36,7 @@ impl Xattrs for PlatformXattrs {
     }
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Field {
     Missing,
     /// Linux denied creation of this device with EPERM.
@@ -58,6 +60,10 @@ pub enum Field {
     },
     Hardlinks,
     Xattrs,
+    XattrsUnsupported,
+    XattrVisibility {
+        name: Vec<u8>,
+    },
     Xattr {
         name: Vec<u8>,
     },
@@ -68,7 +74,7 @@ pub enum Field {
     },
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Difference {
     pub path: EntryPath,
     pub field: Field,
@@ -81,22 +87,152 @@ pub enum Verification {
     Mismatch,
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct Report {
+/// A target-tree issue or a reason the tree checks did not run.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TreeIssue {
+    Entry(Difference),
+    NotChecked,
+    Operation {
+        path: Option<EntryPath>,
+        reason: String,
+    },
+}
+
+/// Tracks verification of repository objects, file bytes, filesystem state and
+/// declared acquisition coverage independently. The legacy verdict methods
+/// compare the target tree with the checks required by the Linux manifest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FidelityReport {
     pub differences: Vec<Difference>,
     pub unverified: Vec<Difference>,
     pub limits: BTreeSet<Limit>,
+    pub repository_integrity: Fidelity<IntegrityIssue>,
+    pub acquisition_coverage: Fidelity<CoverageIssue>,
+    pub tree_checked: bool,
+    #[doc(hidden)]
+    pub tree_failure: Option<(TreeIssue, bool)>,
 }
 
-impl Report {
+impl Default for FidelityReport {
+    fn default() -> Self {
+        Self {
+            differences: Vec::new(),
+            unverified: Vec::new(),
+            limits: BTreeSet::new(),
+            repository_integrity: Fidelity::Unverified(vec![IntegrityIssue::NotChecked]),
+            acquisition_coverage: Fidelity::Unverified(vec![CoverageIssue::NotChecked]),
+            tree_checked: false,
+            tree_failure: None,
+        }
+    }
+}
+
+pub type Report = FidelityReport;
+
+impl FidelityReport {
+    /// Records a verified native record, parts and payload set and its coverage.
+    pub fn record_verified_capture(&mut self, provenance: Option<&Provenance>) {
+        self.repository_integrity = Fidelity::Exact;
+        self.acquisition_coverage = fidelity::coverage(provenance);
+    }
+
+    /// Gives the report for a restore stopped before target verification.
+    #[must_use]
+    pub fn repository_error(integrity_failure: bool, reason: String) -> Self {
+        let issue = if integrity_failure {
+            IntegrityIssue::Failed(reason)
+        } else {
+            IntegrityIssue::Interrupted(reason)
+        };
+        Self {
+            repository_integrity: Fidelity::Unverified(vec![issue]),
+            ..Self::default()
+        }
+    }
+
+    /// Verifies the represented byte streams against the manifest's content
+    /// identities. Metadata-only entries are accounted for by filesystem fidelity.
+    #[must_use]
+    pub fn byte_fidelity(&self) -> Fidelity<TreeIssue> {
+        if let Some((issue, _)) = &self.tree_failure {
+            return Fidelity::Unverified(vec![issue.clone()]);
+        }
+        self.tree_fidelity(|field| {
+            matches!(
+                field,
+                Field::Size
+                    | Field::Digest
+                    | Field::Target
+                    | Field::Missing
+                    | Field::Extra
+                    | Field::Kind
+            )
+        })
+    }
+
+    /// Verifies the target's captured metadata, links and special objects.
+    #[must_use]
+    pub fn filesystem_fidelity(&self) -> Fidelity<TreeIssue> {
+        if let Some((issue, incompatible)) = &self.tree_failure {
+            return if *incompatible {
+                Fidelity::Incompatible(vec![issue.clone()])
+            } else {
+                Fidelity::Unverified(vec![issue.clone()])
+            };
+        }
+        self.tree_fidelity(|field| !matches!(field, Field::Size | Field::Digest | Field::Target))
+    }
+
+    fn tree_fidelity(&self, applies: impl Fn(&Field) -> bool) -> Fidelity<TreeIssue> {
+        if !self.tree_checked {
+            return Fidelity::Unverified(vec![TreeIssue::NotChecked]);
+        }
+        let mut issues = Vec::new();
+        let mut incompatible = false;
+        let mut unverified = false;
+        for difference in self.differences.iter().filter(|diff| applies(&diff.field)) {
+            incompatible |= matches!(
+                difference.field,
+                Field::XattrApplication {
+                    reason: io::ErrorKind::Unsupported,
+                    ..
+                } | Field::MetadataApplication {
+                    reason: io::ErrorKind::Unsupported,
+                    ..
+                }
+            );
+            issues.push(TreeIssue::Entry(difference.clone()));
+        }
+        for difference in self.unverified.iter().filter(|diff| applies(&diff.field)) {
+            if difference.field == Field::XattrsUnsupported {
+                incompatible = true;
+            } else {
+                unverified = true;
+            }
+            issues.push(TreeIssue::Entry(difference.clone()));
+        }
+        if incompatible {
+            Fidelity::Incompatible(issues)
+        } else if unverified {
+            Fidelity::Unverified(issues)
+        } else if issues.is_empty() {
+            Fidelity::Exact
+        } else {
+            Fidelity::Degraded(issues)
+        }
+    }
+
     #[must_use]
     pub fn is_match(&self) -> bool {
-        self.differences.is_empty() && self.unverified.is_empty()
+        self.tree_checked && self.differences.is_empty() && self.unverified.is_empty()
     }
 
     #[must_use]
     pub fn verification(&self) -> Verification {
-        if self.is_match() {
+        if matches!(&self.repository_integrity, Fidelity::Unverified(issues) if issues.iter().any(|issue| matches!(issue, IntegrityIssue::Failed(_))))
+        {
+            Verification::Mismatch
+        } else if self.is_match() {
             Verification::FullStateMatch
         } else if !self.unverified.is_empty()
             || self.can_install()
@@ -144,7 +280,8 @@ impl Report {
     /// A complete match or an outcome with only denied device nodes.
     #[must_use]
     pub fn matches_except_denied_devices(&self) -> bool {
-        self.unverified.is_empty()
+        self.tree_checked
+            && self.unverified.is_empty()
             && self
                 .differences
                 .iter()
@@ -165,7 +302,8 @@ impl Report {
                 _ => None,
             })
             .collect();
-        self.unverified.is_empty()
+        self.tree_checked
+            && self.unverified.is_empty()
             && self.differences.iter().all(|diff| match &diff.field {
                 Field::Ownership { .. } | Field::DeviceNotRestored => true,
                 Field::Xattr { name } | Field::XattrApplication { name, .. } => {
@@ -234,27 +372,6 @@ fn entries(root: &Path) -> Result<Entries, PlatformError> {
     Ok(found)
 }
 
-pub(crate) fn file_digest(path: &Path, digest: &DigestValue) -> Result<DigestValue, PlatformError> {
-    let content_error = |error| read_error("read", path, dirt_platform::Field::Content, error);
-    let mut hash = digest.algorithm.hasher(digest.schema_version);
-    let mut file = File::open(path).map_err(content_error)?;
-    let mut buffer = [0; 16384];
-    let mut remaining = u64::MAX / 8;
-    loop {
-        let size = file.read(&mut buffer).map_err(content_error)?;
-        if size == 0 {
-            return Ok(hash.finalize());
-        }
-        remaining = remaining.checked_sub(size as u64).ok_or_else(|| {
-            content_error(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "file exceeds SHA-256 message limit",
-            ))
-        })?;
-        hash.update(&buffer[..size]);
-    }
-}
-
 #[derive(Default)]
 struct Links<'a> {
     by_group: BTreeMap<&'a HardlinkGroup, BTreeSet<Inode>>,
@@ -301,7 +418,7 @@ fn verify_kind(
             if actual.len() != *size {
                 report.difference(&expected.path, Field::Size);
             }
-            if file_digest(path, &digest.0)? != digest.0 {
+            if crate::level2::file_digest(path, &digest.0)? != digest.0 {
                 report.difference(&expected.path, Field::Digest);
             }
         }
@@ -353,7 +470,10 @@ pub fn verify_fields(
     xattrs: Option<&dyn Xattrs>,
 ) -> Result<Report, PlatformError> {
     let mut actual = entries(root)?;
-    let mut report = Report::default();
+    let mut report = Report {
+        tree_checked: true,
+        ..Report::default()
+    };
     let mut links = Links::default();
     for entry in manifest.entries() {
         let Some((path, meta)) = actual.remove(&entry.path) else {
@@ -394,23 +514,32 @@ pub fn verify_fields(
                 .map(|reader| reader.read(&path))
                 .transpose()?
                 .flatten();
-            let supported = if let Some(read) = observed {
-                let supported = !read
+            let unavailable = if let Some(read) = observed {
+                let unsupported = read
                     .limits
                     .iter()
                     .any(|limit| matches!(limit, Limit::XattrsUnsupported { .. }));
+                let trusted_hidden = read.limits.contains(&Limit::TrustedXattrsMayBeHidden);
                 report.limits.extend(read.limits);
-                if supported {
-                    compare_xattrs(&entry.path, expected, &read.attributes, &mut report);
+                if unsupported {
+                    Some(Field::XattrsUnsupported)
+                } else {
+                    compare_xattrs(
+                        &entry.path,
+                        expected,
+                        &read.attributes,
+                        trusted_hidden,
+                        &mut report,
+                    );
+                    None
                 }
-                supported
             } else {
-                false
+                Some(Field::Xattrs)
             };
-            if !supported {
+            if let Some(field) = unavailable {
                 report.unverified.push(Difference {
                     path: entry.path.clone(),
-                    field: Field::Xattrs,
+                    field,
                 });
             }
         }
@@ -426,9 +555,16 @@ fn compare_xattrs(
     path: &EntryPath,
     expected: &Attributes,
     actual: &Attributes,
+    trusted_hidden: bool,
     report: &mut Report,
 ) {
     for (name, value) in expected {
+        if trusted_hidden && name.starts_with(b"trusted.") && !actual.contains_key(name) {
+            report.unverified.push(Difference {
+                path: path.clone(),
+                field: Field::XattrVisibility { name: name.clone() },
+            });
+        }
         if actual.get(name) != Some(value) {
             report.difference(path, Field::Xattr { name: name.clone() });
         }

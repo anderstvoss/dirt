@@ -2,15 +2,27 @@ use std::{
     ffi::OsStr,
     fmt::Write as _,
     io::Seek as _,
-    os::unix::{
-        ffi::OsStrExt as _,
-        fs::{FileTypeExt as _, symlink},
+    num::NonZeroU16,
+    os::{
+        fd::AsRawFd as _,
+        unix::{
+            ffi::OsStrExt as _,
+            fs::{FileTypeExt as _, symlink},
+            net::UnixListener,
+        },
     },
 };
 
-use dirt_capture::verify_tree::{self, Field, PlatformXattrs, Report, Verification};
+use dirt_backend::{
+    fidelity::{CoverageIssue, Fidelity, IntegrityIssue},
+    verify_tree::{self, Field, PlatformXattrs, Report, TreeIssue, Verification},
+};
 use dirt_core::{
-    encoding::decode_manifest, manifest::EntryPath, part::Part, state::full_state_digest,
+    encoding::decode_manifest,
+    manifest::EntryPath,
+    part::Part,
+    provenance::{Consistency, DeclaredLimit, Provenance, Provider},
+    state::full_state_digest,
 };
 
 use super::*;
@@ -40,6 +52,9 @@ trait Backend {
         repository: RepositoryId,
         path: &Path,
     ) -> Result<Report, Error>;
+
+    fn restore_native(&self, record: &CaptureRecord, path: &Path) -> Result<Report, Box<Report>>;
+    fn damage_blob(&self, lab: &Lab, publication: &Publication);
 
     fn native_pair(&self, local: &Local<'_>, record: &CaptureRecord) -> NativePair;
 
@@ -160,6 +175,24 @@ impl Backend for dirt_git::Repository {
         )
     }
 
+    fn restore_native(&self, record: &CaptureRecord, path: &Path) -> Result<Report, Box<Report>> {
+        self.restore_capture(record.dataset(), record.id(), path)
+            .map_err(|error| Box::new(error.fidelity_report()))
+    }
+
+    fn damage_blob(&self, _: &Lab, publication: &Publication) {
+        let tree = successful(
+            Command::new("/usr/bin/git")
+                .arg("--git-dir")
+                .arg(self.path())
+                .args(["ls-tree", "-r", publication.complete.as_str(), "data"]),
+        );
+        let (header, _) = tree.trim_end().split_once('\t').unwrap();
+        let oid = header.split_whitespace().last().unwrap();
+        let (shard, rest) = oid.split_at(2);
+        damage(self.path().join("objects").join(shard).join(rest));
+    }
+
     fn native_pair(&self, _: &Local<'_>, record: &CaptureRecord) -> NativePair {
         let pair = self.capture_refs(record.dataset(), record.id()).unwrap();
         NativePair {
@@ -253,6 +286,30 @@ impl Backend for Repository {
             RestorePolicy::NoReplace,
             &OsRandom,
         )
+    }
+
+    fn restore_native(&self, record: &CaptureRecord, path: &Path) -> Result<Report, Box<Report>> {
+        self.restore_capture(record.id(), path)
+            .map(|operation| operation.value)
+            .map_err(|error| Box::new(error.fidelity_report()))
+    }
+
+    fn damage_blob(&self, lab: &Lab, _: &Publication) {
+        let mut hash = HASH.hasher(1);
+        hash.update(PAYLOAD);
+        let digest = hash.finalize().to_string();
+        let (_, hex) = digest.split_once(':').unwrap();
+        let found = successful(
+            lab.native_restic()
+                .args(["find", "--show-pack-id", "--blob", hex]),
+        );
+        let pack = found
+            .lines()
+            .find_map(|line| line.strip_prefix("Object belongs to pack "))
+            .unwrap();
+        let pack = SnapshotId::parse(pack).unwrap();
+        let pack = pack.as_str();
+        damage(lab.0.join("repo/data").join(&pack[..2]).join(pack));
     }
 
     fn native_pair(&self, local: &Local<'_>, record: &CaptureRecord) -> NativePair {
@@ -678,6 +735,11 @@ fn device_denial(fixture: &Fixture) {
         .restore(&local, &record, &lab.0.join("direct"))
         .unwrap();
     assert_device_denial(&direct);
+    assert_device_denial(
+        &backend
+            .restore_native(&record, &lab.0.join("native-device"))
+            .unwrap(),
+    );
 
     select(&lab, &record);
     fixture.crash(&lab, "restore", "restore-rename");
@@ -699,8 +761,191 @@ fn device_denial(fixture: &Fixture) {
     recover_clean(&local, &lab);
 }
 
+fn damage(path: PathBuf) {
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[0] ^= 0xff;
+    fs::remove_file(&path).unwrap();
+    fs::write(path, bytes).unwrap();
+}
+
+fn coverage_path(name: &[u8]) -> EntryPath {
+    EntryPath::new(vec![name.to_vec()]).unwrap()
+}
+
+fn fidelity_round_trips(fixture: &Fixture) {
+    let lab = Lab::new();
+    let backend = (fixture.init)(&lab);
+    let local = open(&lab, [(destination(), backend.as_ref())]);
+    let source = lab.0.join("source");
+    // Identical payload reused by two independent inodes and one hardlink group.
+    fs::write(source.join("duplicate"), PAYLOAD).unwrap();
+    fs::hard_link(source.join("file"), source.join("file-link")).unwrap();
+    dirt_platform::set_xattr(&source.join("file"), b"user.fixture", b"test").unwrap();
+    let scan = dirt_capture::scan(
+        &LinuxLive,
+        &source,
+        &lab.0,
+        &dirt_capture::Options::default(),
+        &OsClock,
+        &OsRandom,
+        &mut OsNameResolver::default(),
+    )
+    .unwrap();
+    let filesystem = Part::filesystem(&scan.manifest, Some(&scan.observations)).unwrap();
+    // Use a synthetic complete-coverage declaration to exercise the exact
+    // state. The Linux live scanner always declares acquisition limitations.
+    let no_limits = Part::capture(&Provenance {
+        provider: Provider::LinuxLive,
+        consistency: Consistency::FilesystemSnapshot,
+        attempts: NonZeroU16::MIN,
+        started: scan.provenance.started,
+        finished: scan.provenance.finished,
+        exclusions: BTreeSet::new(),
+        limits: BTreeSet::new(),
+    })
+    .unwrap();
+    let record = CaptureRecord::try_new(
+        new_capture_id(&OsRandom).unwrap(),
+        dataset(),
+        OsClock.now(),
+        vec![],
+        full_state_digest(&scan.manifest, HASH).unwrap(),
+        filesystem.digest(HASH),
+    )
+    .unwrap()
+    .with_capture(no_limits.digest(HASH));
+    let store = local.catalog_storage.store();
+    store
+        .put_capture(&record, &filesystem, Some(&no_limits))
+        .unwrap();
+    scan.spool
+        .retain(&store.payload_dir(record.id()), |_| {})
+        .unwrap();
+    local
+        .publish_to(record.id(), destination(), &OsRandom)
+        .unwrap();
+
+    for report in [
+        backend
+            .restore_native(&record, &lab.0.join("exact-native"))
+            .unwrap(),
+        backend
+            .restore(&local, &record, &lab.0.join("exact-local"))
+            .unwrap(),
+    ] {
+        assert_exact_tree(&report);
+        assert_eq!(report.acquisition_coverage, Fidelity::Exact);
+    }
+
+    fs::write(source.join("excluded"), b"excluded").unwrap();
+    // Bind through a short descriptor-relative pathname even when the
+    // runner puts the source under a long scratch directory.
+    let source_fd = File::open(&source).unwrap();
+    let socket_path = format!("/proc/self/fd/{}/socket", source_fd.as_raw_fd());
+    let _socket = UnixListener::bind(socket_path).unwrap();
+    let mut names = OsNameResolver::default();
+    let options = dirt_capture::Options {
+        exclusions: dirt_capture::Exclusions::exact([b"excluded"]).unwrap(),
+        ..dirt_capture::Options::default()
+    };
+    let request = Acquisition {
+        options: &options,
+        ..acquisition(&LinuxLive, &OsClock, &mut names)
+    };
+    let record = local
+        .capture(dataset(), &source, &OsRandom, request)
+        .unwrap();
+    local
+        .publish_to(record.id(), destination(), &OsRandom)
+        .unwrap();
+
+    let native = lab.0.join("coverage-native");
+    let coordinated = lab.0.join("coverage-local");
+    for (path, report) in [
+        (&native, backend.restore_native(&record, &native).unwrap()),
+        (
+            &coordinated,
+            backend.restore(&local, &record, &coordinated).unwrap(),
+        ),
+    ] {
+        assert_exact_tree(&report);
+        let Fidelity::Degraded(issues) = report.acquisition_coverage else {
+            panic!("{report:?}");
+        };
+        assert!(issues.contains(&CoverageIssue::Excluded(coverage_path(b"excluded"))));
+        assert!(
+            issues.contains(&CoverageIssue::Declared(DeclaredLimit::SocketSkipped(
+                coverage_path(b"socket")
+            )))
+        );
+        assert!(!path.join("excluded").exists());
+        assert!(!path.join("socket").exists());
+    }
+}
+
+fn assert_exact_tree(report: &Report) {
+    assert_eq!(report.repository_integrity, Fidelity::Exact);
+    assert_eq!(report.byte_fidelity(), Fidelity::Exact);
+    assert_eq!(report.filesystem_fidelity(), Fidelity::Exact);
+    assert_eq!(report.verification(), Verification::FullStateMatch);
+}
+
+fn fidelity_integrity_failure(fixture: &Fixture) {
+    let lab = Lab::new();
+    let backend = (fixture.init)(&lab);
+    let local = open(&lab, [(destination(), backend.as_ref())]);
+    let record = lab.capture(&local);
+    let publication = local
+        .publish_to(record.id(), destination(), &OsRandom)
+        .unwrap();
+    backend.damage_blob(&lab, &publication);
+
+    let native = lab.0.join("damaged-native");
+    let coordinated = lab.0.join("damaged-local");
+    let error = backend.restore(&local, &record, &coordinated).unwrap_err();
+    assert!(
+        matches!(&error, Error::Backend(e) if e.kind == ErrorKind::Integrity),
+        "{error:?}"
+    );
+    for report in [
+        *backend.restore_native(&record, &native).unwrap_err(),
+        error.fidelity_report(),
+    ] {
+        assert_eq!(report.verification(), Verification::Mismatch);
+        assert!(
+            matches!(&report.repository_integrity, Fidelity::Unverified(issues)
+            if matches!(issues.as_slice(), [IntegrityIssue::Failed(reason)] if !reason.is_empty()))
+        );
+        assert_eq!(
+            report.byte_fidelity(),
+            Fidelity::Unverified(vec![TreeIssue::NotChecked])
+        );
+        assert_eq!(
+            report.filesystem_fidelity(),
+            Fidelity::Unverified(vec![TreeIssue::NotChecked])
+        );
+        assert_eq!(
+            report.acquisition_coverage,
+            Fidelity::Unverified(vec![CoverageIssue::NotChecked])
+        );
+        assert!(!report.can_install());
+    }
+    assert!(!native.exists());
+    assert!(!coordinated.exists());
+}
+
 fn assert_device_denial(report: &Report) {
     assert_eq!(report.verification(), Verification::Partial);
+    assert_eq!(report.repository_integrity, Fidelity::Exact);
+    assert_eq!(report.byte_fidelity(), Fidelity::Exact);
+    assert_eq!(
+        report.filesystem_fidelity(),
+        Fidelity::Degraded(vec![TreeIssue::Entry(report.differences[0].clone())])
+    );
+    assert_eq!(
+        report.acquisition_coverage,
+        Fidelity::Unverified(vec![CoverageIssue::NoProvenance])
+    );
     assert_eq!(report.differences.len(), 1);
     assert_eq!(report.differences[0].field, Field::DeviceNotRestored);
     assert_eq!(
@@ -1159,6 +1404,19 @@ fn restic_conformance_round_trip_orphans_and_device_denial() {
     round_trip(&RESTIC);
     orphan_cleanup(&RESTIC);
     device_denial(&RESTIC);
+}
+
+#[test]
+fn git_conformance_fidelity_report() {
+    fidelity_round_trips(&GIT);
+    fidelity_integrity_failure(&GIT);
+}
+
+#[test]
+#[ignore = "requires DIRT_TEST_RESTIC and private Linux namespaces"]
+fn restic_conformance_fidelity_report() {
+    fidelity_round_trips(&RESTIC);
+    fidelity_integrity_failure(&RESTIC);
 }
 
 #[test]

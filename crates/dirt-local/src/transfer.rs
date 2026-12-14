@@ -4,11 +4,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use dirt_backend::verify_tree::{Field, Report};
 use dirt_backend::{CaptureKey, CaptureSeal, Scope};
-use dirt_capture::{
-    level2,
-    verify_tree::{self, Field, Report},
-};
 use dirt_core::identity::{CaptureId, DatasetId, RepositoryId};
 use dirt_platform::{RandomSource, durable, new_capture_id};
 
@@ -173,14 +170,18 @@ impl Local<'_> {
         let native_seal = self.bind_restore_objects(&record, &checked)?;
         checkpoint("restored");
         self.advance(op, Phase::RestoreSealed(native_seal))?;
-        let report = level2::materialize_verified(
+        let report = dirt_backend::materialize::materialize_verified(
             &native_metadata(&native),
             &native_data(&native),
             &record,
             &checked,
             &restore_output(&stage),
             true,
-        )?;
+        )
+        .map_err(|error| match error {
+            dirt_backend::materialize::Error::Objects(error) => error.into(),
+            dirt_backend::materialize::Error::Tree(failure) => Error::RestoreTree(failure),
+        })?;
         if !report.matches_except_denied_devices() {
             return Err(Error::RestoreDifference(Box::new(report)));
         }
@@ -270,10 +271,9 @@ impl Local<'_> {
                 {
                     return Err(Error::CaptureMismatch(op.capture));
                 }
-                let manifest = &checked.metadata.manifest;
-                let mut report =
-                    verify_tree::verify(&destination, manifest, &verify_tree::PlatformXattrs)?;
-                report.report_denied_devices(manifest, denied);
+                let report =
+                    dirt_backend::materialize::verify_installed(&destination, &checked, denied)
+                        .map_err(Error::RestoreTree)?;
                 if !report.matches_except_denied_devices() {
                     return Err(Error::RestoreDifference(Box::new(report)));
                 }

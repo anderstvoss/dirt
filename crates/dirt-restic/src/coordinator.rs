@@ -54,10 +54,17 @@ impl From<OperationError> for BackendError {
             | Error::BlobSize { .. }
             | Error::ConflictingRecord(_)
             | Error::Tree { .. }
-            | Error::Protocol(_) => ErrorKind::Integrity,
+            | Error::Protocol(_)
+            | Error::Restic {
+                command: "restore",
+                exit: Exit::Failed | Exit::Incomplete,
+                ..
+            } => ErrorKind::Integrity,
             _ => ErrorKind::NativeFailure,
         };
-        Self::new(kind, error.to_string()).with_source(error)
+        Self::new(kind, error.to_string())
+            .with_fidelity_report(error.fidelity_report())
+            .with_source(error)
     }
 }
 

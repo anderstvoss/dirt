@@ -4,7 +4,7 @@ use std::path::Path;
 
 use dirt_core::manifest::Manifest;
 
-pub use dirt_capture::verify_tree::{
+pub use dirt_backend::verify_tree::{
     Difference, Field, PlatformXattrs, Report, Verification, Xattrs,
 };
 
@@ -17,5 +17,5 @@ pub fn verify(
     manifest: &Manifest,
     xattrs: &dyn Xattrs,
 ) -> Result<Report, crate::Error> {
-    Ok(dirt_capture::verify_tree::verify(root, manifest, xattrs)?)
+    Ok(dirt_backend::verify_tree::verify(root, manifest, xattrs)?)
 }
