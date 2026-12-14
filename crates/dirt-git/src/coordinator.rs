@@ -554,6 +554,15 @@ impl RepositoryBackend for GitDestination<'_> {
         })
     }
 
+    fn prepare_restore(&self, key: CaptureKey) -> Result<RecoveryPayload> {
+        let presence = self.presence(key)?;
+        if presence.complete && presence.record {
+            self.repository
+                .check_restore_compatibility(crate::refs::Key(key.dataset, key.capture))?;
+        }
+        self.prepare_verification()
+    }
+
     fn retrieve(
         &self,
         _scope: Scope<'_>,

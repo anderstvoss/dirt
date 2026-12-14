@@ -7,7 +7,6 @@ use dirt_core::{
     graph::CaptureRecord,
     hash::HashAlgorithm,
     identity::CaptureId,
-    manifest::EntryKind,
     part::Part,
     state::record_digest,
 };
@@ -58,17 +57,15 @@ impl CaptureSeal {
             .map_err(|error| integrity(id).with_source(error))?;
         let mut payloads = BTreeMap::new();
         let empty = HASH.hasher(1).finalize();
-        for entry in metadata.manifest.entries() {
-            if let EntryKind::RegularFile { digest, size } = &entry.kind {
-                if *size == 0 && digest.0 != empty {
-                    return Err(integrity(id));
-                }
-                let item = (digest.clone(), *size);
-                if let Some(previous) = payloads.insert(digest.to_string(), item)
-                    && previous.1 != *size
-                {
-                    return Err(integrity(id));
-                }
+        for (digest, size) in metadata.manifest.payloads() {
+            if size == 0 && digest.0 != empty {
+                return Err(integrity(id));
+            }
+            let item = (digest.clone(), size);
+            if let Some(previous) = payloads.insert(digest.to_string(), item)
+                && previous.1 != size
+            {
+                return Err(integrity(id));
             }
         }
         let digest = record_digest(record, HASH).map_err(|e| integrity(id).with_source(e))?;

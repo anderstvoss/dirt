@@ -199,3 +199,8 @@ Capture and publication carry FIFO and device entries in the filesystem
 part. A journaled restore records the paths of devices denied by
 `mknodat` before installing the tree. Recovery verifies the installed tree
 and surfaces the same partial result.
+
+`RestorePolicy::PreserveEmptyRoot` preserves the existing empty target's
+attributes through atomic exchange and recovery. A missing destination uses
+captured root attributes. The filesystem report names differences introduced
+by preservation.

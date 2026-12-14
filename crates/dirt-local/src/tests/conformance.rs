@@ -7,7 +7,7 @@ use std::{
         fd::AsRawFd as _,
         unix::{
             ffi::OsStrExt as _,
-            fs::{FileTypeExt as _, symlink},
+            fs::{FileTypeExt as _, MetadataExt as _, symlink},
             net::UnixListener,
         },
     },
@@ -54,7 +54,7 @@ trait Backend {
     ) -> Result<Report, Error>;
 
     fn restore_native(&self, record: &CaptureRecord, path: &Path) -> Result<Report, Box<Report>>;
-    fn damage_blob(&self, lab: &Lab, publication: &Publication);
+    fn damage_blob(&self, lab: &Lab, publication: &Publication, payload: &[u8]);
 
     fn native_pair(&self, local: &Local<'_>, record: &CaptureRecord) -> NativePair;
 
@@ -180,7 +180,7 @@ impl Backend for dirt_git::Repository {
             .map_err(|error| Box::new(error.fidelity_report()))
     }
 
-    fn damage_blob(&self, _: &Lab, publication: &Publication) {
+    fn damage_blob(&self, _: &Lab, publication: &Publication, _: &[u8]) {
         let tree = successful(
             Command::new("/usr/bin/git")
                 .arg("--git-dir")
@@ -294,22 +294,55 @@ impl Backend for Repository {
             .map_err(|error| Box::new(error.fidelity_report()))
     }
 
-    fn damage_blob(&self, lab: &Lab, _: &Publication) {
+    fn damage_blob(&self, lab: &Lab, _: &Publication, payload: &[u8]) {
         let mut hash = HASH.hasher(1);
-        hash.update(PAYLOAD);
+        hash.update(payload);
         let digest = hash.finalize().to_string();
         let (_, hex) = digest.split_once(':').unwrap();
-        let found = successful(
-            lab.native_restic()
-                .args(["find", "--show-pack-id", "--blob", hex]),
+        // Mutate the encrypted blob at the index's offset. Other payload or
+        // metadata blobs can share the same native data pack.
+        successful(
+            Command::new("python3")
+                .current_dir(&lab.0)
+                .arg("-c")
+                .arg(
+                    r#"
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+
+restic = [os.environ["DIRT_TEST_RESTIC"], "--no-cache", "--repo", "repo",
+          "--password-file", "password"]
+matches = set()
+for index in subprocess.check_output(restic + ["list", "index"], text=True).splitlines():
+    data = json.loads(subprocess.check_output(restic + ["cat", "index", index]))
+    for pack in data["packs"]:
+        for blob in pack["blobs"]:
+            if blob["id"] == sys.argv[1] and blob["type"] == "data":
+                matches.add((pack["id"], blob["offset"]))
+if not matches:
+    raise SystemExit("payload blob absent from native indexes")
+for pack, offset in matches:
+    path = Path("repo", "data", pack[:2], pack)
+    mode = stat.S_IMODE(path.stat().st_mode)
+    path.chmod(mode | stat.S_IWUSR)
+    try:
+        with path.open("r+b") as stream:
+            stream.seek(offset)
+            value = stream.read(1)
+            if not value:
+                raise SystemExit("payload blob outside native pack")
+            stream.seek(offset)
+            stream.write(bytes([value[0] ^ 255]))
+    finally:
+        path.chmod(mode)
+"#,
+                )
+                .arg(hex),
         );
-        let pack = found
-            .lines()
-            .find_map(|line| line.strip_prefix("Object belongs to pack "))
-            .unwrap();
-        let pack = SnapshotId::parse(pack).unwrap();
-        let pack = pack.as_str();
-        damage(lab.0.join("repo/data").join(&pack[..2]).join(pack));
     }
 
     fn native_pair(&self, local: &Local<'_>, record: &CaptureRecord) -> NativePair {
@@ -443,6 +476,18 @@ pub(super) fn child(lab: &Lab, kind: &str, operation: &str) {
     match operation {
         "publish" => {
             local.publish_to(id, destination(), &OsRandom).unwrap();
+        }
+        "preserve-root" => {
+            local
+                .restore_from_repository(
+                    record.dataset(),
+                    id,
+                    destination(),
+                    &lab.0.join("restored"),
+                    RestorePolicy::PreserveEmptyRoot,
+                    &OsRandom,
+                )
+                .unwrap();
         }
         "restore" => {
             let path = lab.0.join("restored");
@@ -711,7 +756,8 @@ fn device_denial(fixture: &Fixture) {
     }
     let backend = (fixture.init)(&lab);
     let local = open(&lab, [(destination(), backend.as_ref())]);
-    let manifest = decode_manifest("dirt-manifest 1\nfifo p mode=640\nnode%20%FF c 1:3\n").unwrap();
+    let manifest =
+        decode_manifest("dirt-manifest 1\n/ d\nfifo p mode=640\nnode%20%FF c 1:3\n").unwrap();
     let filesystem = Part::filesystem(&manifest, None).unwrap();
     let record = CaptureRecord::try_new(
         new_capture_id(&OsRandom).unwrap(),
@@ -883,6 +929,203 @@ fn fidelity_round_trips(fixture: &Fixture) {
     }
 }
 
+fn root_metadata(path: &Path) -> (u32, u32, u32, i64, i64, dirt_platform::Attributes) {
+    let info = fs::metadata(path).unwrap();
+    let attrs = dirt_platform::read_xattrs(path).unwrap();
+    (
+        info.mode() & 0o7777,
+        info.uid(),
+        info.gid(),
+        info.mtime(),
+        info.mtime_nsec(),
+        attrs.attributes,
+    )
+}
+
+fn metadata_schema(fixture: &Fixture) {
+    let lab = Lab::new();
+    let backend = (fixture.init)(&lab);
+    let local = open(&lab, [(destination(), backend.as_ref())]);
+    let source = lab.0.join("source");
+    let captured_time = dirt_core::manifest::Timestamp {
+        seconds: 1,
+        nanoseconds: 123_456_789,
+    };
+    let mut acl = 2_u32.to_le_bytes().to_vec();
+    for (tag, permission, id) in [
+        (1_u16, 7_u16, u32::MAX),
+        (2, 5, fs::metadata(&source).unwrap().uid() ^ 1),
+        (4, 4, u32::MAX),
+        (16, 5, u32::MAX),
+        (32, 0, u32::MAX),
+    ] {
+        acl.extend_from_slice(&tag.to_le_bytes());
+        acl.extend_from_slice(&permission.to_le_bytes());
+        acl.extend_from_slice(&id.to_le_bytes());
+    }
+    dirt_platform::set_xattr(&source, b"system.posix_acl_access", &acl).unwrap();
+    dirt_platform::set_xattr(&source, b"system.posix_acl_default", &acl).unwrap();
+    dirt_platform::set_xattr(&source, b"user.fixture", b"source").unwrap();
+    dirt_platform::set_mtime(&source, captured_time).unwrap();
+    let expected = root_metadata(&source);
+    let record = lab.capture(&local);
+    local
+        .publish_to(record.id(), destination(), &OsRandom)
+        .unwrap();
+    let restored = lab.0.join("root-round-trip");
+    assert_exact_tree(&backend.restore(&local, &record, &restored).unwrap());
+    assert_eq!(root_metadata(&restored), expected);
+    let missing = lab.0.join("preserve-missing");
+    assert_exact_tree(
+        &local
+            .restore_from_repository(
+                record.dataset(),
+                record.id(),
+                destination(),
+                &missing,
+                RestorePolicy::PreserveEmptyRoot,
+                &OsRandom,
+            )
+            .unwrap(),
+    );
+    assert_eq!(root_metadata(&missing), expected);
+
+    select(&lab, &record);
+    for boundary in ["restore-rename", "restore-clean"] {
+        let target = lab.0.join("restored");
+        fs::create_dir(&target).unwrap();
+        dirt_platform::set_xattr(&target, b"user.fixture", b"target").unwrap();
+        dirt_platform::set_mode(&target, 0o710).unwrap();
+        dirt_platform::set_mtime(
+            &target,
+            dirt_core::manifest::Timestamp {
+                seconds: 2,
+                nanoseconds: 987_654_321,
+            },
+        )
+        .unwrap();
+        let kept = root_metadata(&target);
+        fixture.crash(&lab, "preserve-root", boundary);
+        let recovery = recover_after_inherited_lock(&local, RESUME);
+        let [entry] = recovery.operations.as_slice() else {
+            panic!("{recovery:?}");
+        };
+        let RecoveryAction::RestoreCompleted(report) = &entry.action else {
+            panic!("{entry:?}");
+        };
+        let Fidelity::Degraded(issues) = report.filesystem_fidelity() else {
+            panic!("{report:?}");
+        };
+        assert_eq!(issues.len(), 5, "{issues:?}");
+        assert!(
+            report
+                .differences
+                .iter()
+                .all(|diff| diff.path.is_root() && matches!(diff.field, Field::PreservedRoot(_)))
+        );
+        assert_eq!(root_metadata(&target), kept);
+        assert_eq!(fs::read(target.join("file")).unwrap(), PAYLOAD);
+        fs::remove_dir_all(&target).unwrap();
+    }
+
+    fs::write(source.join("file"), ATTRIBUTE_PAYLOAD).unwrap();
+    let scan = dirt_capture::scan(
+        &LinuxLive,
+        &source,
+        &lab.0,
+        &dirt_capture::Options::default(),
+        &OsClock,
+        &OsRandom,
+        &mut OsNameResolver::default(),
+    )
+    .unwrap();
+    assert_root_birth(&source, &scan.observations);
+    attribute_schema(&lab, backend.as_ref(), &local, scan.spool);
+}
+
+fn assert_root_birth(source: &Path, observations: &dirt_core::observations::Observations) {
+    if let Some(birth) = dirt_platform::birth_time(source).unwrap() {
+        let dirt_core::observations::ObservationTable::Supported(times) = &observations.birth_times
+        else {
+            panic!("{observations:?}");
+        };
+        assert_eq!(times.get(&EntryPath::root()), Some(&birth));
+    }
+}
+
+const ATTRIBUTE_PAYLOAD: &[u8] = b"synthetic attribute blob without a primary stream";
+
+fn attribute_schema(
+    lab: &Lab,
+    backend: &dyn Backend,
+    local: &Local<'_>,
+    spool: dirt_capture::PayloadSpool,
+) {
+    let mut hasher = HASH.hasher(1);
+    hasher.update(ATTRIBUTE_PAYLOAD);
+    let blob = hasher.finalize();
+    let publish = |token: &str, spool: Option<dirt_capture::PayloadSpool>| {
+        let manifest = decode_manifest(&format!("dirt-manifest 1\n/ d {token}\n")).unwrap();
+        let part = Part::filesystem(&manifest, None).unwrap();
+        let record = CaptureRecord::try_new(
+            new_capture_id(&OsRandom).unwrap(),
+            dataset(),
+            OsClock.now(),
+            vec![],
+            full_state_digest(&manifest, HASH).unwrap(),
+            part.digest(HASH),
+        )
+        .unwrap();
+        let store = local.catalog_storage.store();
+        store.put_capture(&record, &part, None).unwrap();
+        if let Some(spool) = spool {
+            spool
+                .retain(&store.payload_dir(record.id()), |_| {})
+                .unwrap();
+        } else {
+            fs::create_dir_all(store.payload_dir(record.id())).unwrap();
+        }
+        let publication = local
+            .publish_to(record.id(), destination(), &OsRandom)
+            .unwrap();
+        (record, publication)
+    };
+    let (record, _) = publish("!dirt.required=fixture", None);
+    let output = lab.0.join("incompatible");
+    let before = fs::read(lab.journal()).unwrap();
+    let error = backend.restore(local, &record, &output).unwrap_err();
+    let Fidelity::Incompatible(issues) = error.fidelity_report().filesystem_fidelity() else {
+        panic!("{error:?}");
+    };
+    assert!(matches!(issues.as_slice(),
+        [TreeIssue::Operation { path: Some(path), reason }] if path.is_root() && reason.contains("dirt.required")));
+    assert_eq!(fs::read(lab.journal()).unwrap(), before);
+    assert!(!output.exists());
+
+    let (record, publication) = publish(
+        &format!("dirt.payload@{},{blob}", ATTRIBUTE_PAYLOAD.len()),
+        Some(spool),
+    );
+    let output = lab.0.join("ancillary");
+    let report = backend.restore(local, &record, &output).unwrap();
+    assert_eq!(report.repository_integrity, Fidelity::Exact);
+    assert_eq!(report.byte_fidelity(), Fidelity::Exact);
+    assert!(
+        matches!(report.filesystem_fidelity(), Fidelity::Unverified(issues)
+        if matches!(issues.as_slice(), [TreeIssue::Entry(diff)]
+            if diff.path.is_root() && diff.field == (Field::ExtendedUnverified { key: "dirt.payload".into() })))
+    );
+    assert!(fs::read_dir(&output).unwrap().next().is_none());
+    backend.damage_blob(lab, &publication, ATTRIBUTE_PAYLOAD);
+    let output = lab.0.join("corrupt-reference");
+    let error = backend.restore(local, &record, &output).unwrap_err();
+    assert!(
+        matches!(error, Error::Backend(ref error) if error.kind == ErrorKind::Integrity),
+        "{error:?}"
+    );
+    assert!(!output.exists());
+}
+
 fn assert_exact_tree(report: &Report) {
     assert_eq!(report.repository_integrity, Fidelity::Exact);
     assert_eq!(report.byte_fidelity(), Fidelity::Exact);
@@ -898,7 +1141,7 @@ fn fidelity_integrity_failure(fixture: &Fixture) {
     let publication = local
         .publish_to(record.id(), destination(), &OsRandom)
         .unwrap();
-    backend.damage_blob(&lab, &publication);
+    backend.damage_blob(&lab, &publication, PAYLOAD);
 
     let native = lab.0.join("damaged-native");
     let coordinated = lab.0.join("damaged-local");
@@ -1410,6 +1653,7 @@ fn restic_conformance_round_trip_orphans_and_device_denial() {
 fn git_conformance_fidelity_report() {
     fidelity_round_trips(&GIT);
     fidelity_integrity_failure(&GIT);
+    metadata_schema(&GIT);
 }
 
 #[test]
@@ -1417,6 +1661,7 @@ fn git_conformance_fidelity_report() {
 fn restic_conformance_fidelity_report() {
     fidelity_round_trips(&RESTIC);
     fidelity_integrity_failure(&RESTIC);
+    metadata_schema(&RESTIC);
 }
 
 #[test]

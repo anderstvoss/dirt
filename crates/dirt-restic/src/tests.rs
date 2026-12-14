@@ -130,6 +130,7 @@ fn verifier_reports_each_difference_and_unverified_field() {
                 nanoseconds: u32::try_from(file_meta.mtime_nsec()).unwrap() ^ 1,
             }),
             xattrs: Some(BTreeMap::new()),
+            extended: std::collections::BTreeMap::new(),
             hardlink_group: None,
         },
     ));
@@ -181,14 +182,26 @@ fn verifier_reports_each_difference_and_unverified_field() {
     );
     assert_eq!(
         report.unverified,
-        [Difference {
-            path: manifest.entries()[0].path.clone(),
-            field: Field::Xattrs
-        }]
+        [
+            Difference {
+                path: EntryPath::root(),
+                field: Field::RootMetadata
+            },
+            Difference {
+                path: manifest.entries()[0].path.clone(),
+                field: Field::Xattrs
+            }
+        ]
     );
 
     let report = tree::verify(root, &manifest, &TestXattrs).unwrap();
-    assert!(report.unverified.is_empty());
+    assert_eq!(
+        report.unverified,
+        [Difference {
+            path: EntryPath::root(),
+            field: Field::RootMetadata
+        }]
+    );
     assert!(
         report
             .differences
@@ -225,11 +238,7 @@ fn verifier_checks_hardlink_equivalence_in_both_directions() {
     fs::remove_file(root.join("c")).unwrap();
     fs::hard_link(root.join("a"), root.join("b")).unwrap();
     fs::write(root.join("c"), b"file").unwrap();
-    assert!(
-        tree::verify(root, &manifest, &UnsupportedXattrs)
-            .unwrap()
-            .is_match()
-    );
+    assert_legacy_tree_match(&tree::verify(root, &manifest, &UnsupportedXattrs).unwrap());
 }
 
 #[test]
@@ -616,11 +625,7 @@ fn opaque_staging_materialization_and_offline_recovery() {
         materialize::from_manifest(&manifest, |_| Some(blob.clone()), &rust_output).unwrap();
     assert!(applications.metadata_failures.is_empty());
     assert!(applications.denied_devices.is_empty());
-    assert!(
-        tree::verify(&rust_output, &manifest, &PlatformXattrs)
-            .unwrap()
-            .is_match()
-    );
+    assert_legacy_tree_match(&tree::verify(&rust_output, &manifest, &PlatformXattrs).unwrap());
 
     let script = write_recovery_script(&lab.0);
     let python_output = lab.0.join("python");
@@ -639,11 +644,7 @@ fn opaque_staging_materialization_and_offline_recovery() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(
-        tree::verify(&python_output, &manifest, &PlatformXattrs)
-            .unwrap()
-            .is_match()
-    );
+    assert_legacy_tree_match(&tree::verify(&python_output, &manifest, &PlatformXattrs).unwrap());
 
     prepend_unknown_critical_section(&meta);
     let output = recover(&lab.0.join("failed"));
@@ -791,6 +792,7 @@ fn materialization_fixture(root: &Path) -> (PathBuf, Manifest) {
         mode: Some(0o400),
         mtime: Some(when),
         xattrs: Some([(raw_xattr.clone(), b"a/b=\0\xff".to_vec())].into()),
+        extended: std::collections::BTreeMap::new(),
         hardlink_group: Some(HardlinkGroup(b"same".to_vec())),
     };
     let mut builder = ManifestBuilder::default();
@@ -949,4 +951,19 @@ fn lock_hosts(cli: &Cli, active: &[SnapshotId]) -> BTreeSet<String> {
         hosts.insert(field("hostname").to_owned());
     }
     hosts
+}
+
+fn assert_legacy_tree_match(report: &Report) {
+    use tree::{Difference, Field};
+    assert!(
+        report.tree_checked && report.differences.is_empty(),
+        "{report:?}"
+    );
+    assert_eq!(
+        report.unverified,
+        [Difference {
+            path: EntryPath::root(),
+            field: Field::RootMetadata
+        }]
+    );
 }

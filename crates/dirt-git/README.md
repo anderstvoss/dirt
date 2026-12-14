@@ -145,3 +145,7 @@ the filesystem. Use a fresh destination. Run the script on a trusted capture
 and review the reported metadata application failures and device skips.
 The script recreates FIFOs and reports a partial restore after device
 creation returns `EPERM`.
+
+Git stores extended attribute payloads in the existing digest-sharded
+layout and verifies them without interpreting their keys. Restore checks
+critical attribute compatibility before staging.

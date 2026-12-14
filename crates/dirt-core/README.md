@@ -19,3 +19,8 @@ The Linux manifest represents FIFOs and block and character devices without
 file payloads. The content-tree projection keeps their kind and each device's
 major and minor. Capture provenance lists skipped Unix socket paths.
 See [issue #72](https://github.com/anderstvoss/dirt/issues/72).
+
+The v1 manifest supports an optional root row and ordered typed attributes.
+Both contribute to full-state identity. Content-tree identity projects them
+out. Reserved native keys and class markers are described in the encoding
+specification.

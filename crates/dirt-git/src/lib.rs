@@ -436,6 +436,7 @@ impl Repository {
         stage: &Path,
         retrieved: impl FnOnce() -> io::Result<()>,
     ) -> Result<Report, Error> {
+        self.check_restore_compatibility(refs::Key(dataset, capture))?;
         let (record, checked) = self.retrieve_restore(dataset, capture, &stage.join("native"))?;
         retrieved()?;
         let report = dirt_backend::materialize::materialize_verified(

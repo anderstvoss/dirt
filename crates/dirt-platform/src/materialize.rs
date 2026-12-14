@@ -7,12 +7,13 @@ use std::{
     os::unix::{
         ffi::OsStrExt as _,
         fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, symlink},
+        io::AsRawFd as _,
     },
     path::{Path, PathBuf},
 };
 
 use rustix::{
-    fs::{CWD, FileType, Mode, makedev, mknodat},
+    fs::{CWD, FileType, Mode, OFlags, makedev, mknodat, open},
     io::Errno,
 };
 
@@ -35,6 +36,50 @@ pub fn path_in(root: &Path, path: &EntryPath) -> PathBuf {
     let mut local = root.to_path_buf();
     local.extend(path.components().iter().map(|part| OsStr::from_bytes(part)));
     local
+}
+
+/// Directory identity pinned without following the final path component.
+pub struct PinnedDirectory(fs::File);
+
+impl PinnedDirectory {
+    /// # Errors
+    /// Fails when the path cannot be opened as a directory.
+    pub fn open(path: &Path) -> io::Result<Self> {
+        open(
+            path,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map(|fd| Self(fs::File::from(fd)))
+        .map_err(Into::into)
+    }
+
+    /// # Errors
+    /// Fails if descriptor metadata cannot be read.
+    pub fn stat(&self) -> io::Result<fs::Metadata> {
+        self.0.metadata()
+    }
+
+    /// # Errors
+    /// Fails if the directory entries cannot be read.
+    pub fn is_empty(&self) -> io::Result<bool> {
+        let path = format!("/proc/self/fd/{}", self.0.as_raw_fd());
+        Ok(fs::read_dir(path)?.next().transpose()?.is_none())
+    }
+
+    /// # Errors
+    /// Fails if a required attribute cannot be read.
+    pub fn xattrs(&self, path: &Path) -> Result<crate::XattrRead, PlatformError> {
+        crate::linux::read_pinned_xattrs(&self.0, path)
+    }
+
+    /// # Errors
+    /// Fails if descriptor metadata cannot be read.
+    pub fn matches(&self, path: &Path) -> io::Result<bool> {
+        let expected = self.stat()?;
+        let actual = fs::symlink_metadata(path)?;
+        Ok(actual.is_dir() && expected.dev() == actual.dev() && expected.ino() == actual.ino())
+    }
 }
 
 /// A metadata application rejected by the filesystem.
@@ -110,6 +155,20 @@ pub fn build_with_payloads(
     manifest: &Manifest,
     destination: &Path,
     durable: bool,
+    write_payload: impl FnMut(&ContentDigest, &Path) -> Result<(), PlatformError>,
+) -> Result<Outcome, PlatformError> {
+    build_with_root(manifest, destination, durable, None, write_payload)
+}
+
+/// Builds a private tree, optionally selecting preserved destination root metadata.
+///
+/// # Errors
+/// Returns creation, payload writer and durability failures.
+pub fn build_with_root(
+    manifest: &Manifest,
+    destination: &Path,
+    durable: bool,
+    preserved: Option<&EntryMetadata>,
     mut write_payload: impl FnMut(&ContentDigest, &Path) -> Result<(), PlatformError>,
 ) -> Result<Outcome, PlatformError> {
     let mkdir = |path: &Path| {
@@ -209,7 +268,30 @@ pub fn build_with_payloads(
     if durable {
         sync_root(destination, manifest, &outcome.denied_devices)?;
     }
+    let root_metadata = preserved.or_else(|| manifest.root().map(|root| &root.metadata));
+    if let Some(metadata) = root_metadata {
+        apply_root(destination, metadata, durable, &mut outcome)?;
+    }
     Ok(outcome)
+}
+
+fn apply_root(
+    path: &Path,
+    metadata: &EntryMetadata,
+    durable: bool,
+    outcome: &mut Outcome,
+) -> Result<(), PlatformError> {
+    outcome
+        .metadata_failures
+        .extend(apply(path, metadata, false, durable)?.into_iter().map(
+            |(field, operation, reason)| Application {
+                path: EntryPath::root(),
+                field,
+                operation,
+                reason,
+            },
+        ));
+    Ok(())
 }
 
 fn sync_root(

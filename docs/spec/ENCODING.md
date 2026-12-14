@@ -4,8 +4,8 @@ Each object is valid UTF-8, with no initial BOM. Every line ends in LF (byte 0A)
 including the last. Blank lines, extra final newlines, tabs, CR and trailing
 spaces are forbidden. Tokens are separated by exactly one ASCII space, as shown
 below. There is no other whitespace between tokens. A reader must accept only
-bytes the encoder would produce for the decoded value. Unknown object types,
-versions, fields and tokens are errors. Once a version is frozen, a new field
+bytes the encoder would produce for the decoded value. Unknown object types, versions and
+fields are errors outside the extension points described below. Once a version is frozen, a new field
 requires a new version.
 
 ## Byte strings
@@ -60,8 +60,10 @@ field permits it.
 
 ## Manifest
 
-Start with `dirt-manifest 1`. The root is implicit. An empty manifest has only
-the header. Each subsequent line is one entry, starting with its relative path.
+Start with `dirt-manifest 1`. An optional first entry `/ d` describes the
+root directory. It permits directory metadata and forbids a hardlink key.
+Without that row, the root is implicit and its metadata is unverified.
+Each other entry starts with its relative path.
 Escape each path component and join with literal `/`. Components must be
 nonempty and may contain neither NUL nor slash. The components `.` and `..`
 are invalid. Compare paths lexicographically as sequences of raw byte
@@ -100,6 +102,30 @@ absent fields.
 5. `hardlink=KEY`, a byte string scoped to this manifest. Only regular files
    may carry it. Members with the same key must agree on size, digest, and
    any mode, ownership, mtime or xattrs observed on more than one member.
+
+After the legacy fields, write any extended attributes as
+`[!]NAMESPACE.NAME[=VALUE | @SIZE,DIGEST]`. Each key component matches
+`[a-z][a-z0-9-]{0,63}`. Sort by raw key bytes excluding the optional
+leading `!`, and reject duplicate keys. `!` marks a critical attribute.
+An unmarked attribute is ancillary. Inline values use the xattr-value
+escape rules, including raw slash and equals. The payload form uses the
+canonical file size and digest scalars. A hardlink group must agree on
+each attribute observed on more than one member, including its class.
+
+The registry assigns profiles, classes and value types. Registered class
+mismatches are codec errors. `linux.data` is ancillary on regular files
+and rejects all values until #81 defines its extent grammar. The reserved
+Windows keys are `win.attrs`, `!win.sd`, `!win.reparse` and the
+`!win.stream-NAME` family. The reserved macOS keys are `mac.finder`,
+`mac.flags` and `!mac.rsrc`. Stream and resource fork values are planned
+payload references. Reserved fields have no platform reader yet.
+
+Unknown attributes and reserved values round trip as canonical opaque data.
+Restore refuses an unsupported critical attribute before staging the tree.
+It reports unknown ancillary attributes as unverified, with the entry and
+key. An unsupported known ancillary value degrades filesystem fidelity.
+Referenced payloads must pass the same size and digest checks as file
+content regardless of key and class.
 
 The Linux scanner rejects FIFOs and devices with a link count greater than
 one, including aliases outside the capture root. The manifest can express
@@ -171,7 +197,9 @@ per table, without a marker on every unrecorded entry.
 UID and GID use the same unsigned decimal form as ownership. Encode each
 name as a byte string using the path-component escape set. The `name=`
 prefix allows a recorded empty byte string. Birth rows use the manifest's
-canonical relative path and the mtime timestamp syntax. Paths identify
+canonical relative path and the mtime timestamp syntax. The birth-time
+table also accepts `birth / TIME`, first when present. Capture validation
+requires a manifest root row for this observation. Paths identify
 observed entries in the capture's manifest. The observations codec checks
 path syntax and order independently of the manifest.
 
@@ -285,7 +313,9 @@ File content digests hash the exact file bytes with no prefix. Content-tree,
 full-state and record digests hash an ASCII domain prefix and LF, followed
 by the canonical object bytes including their final LF. Their prefixes
 including the separator are `dirt/content-tree/v1\n`, `dirt/full-state/v1\n`
-and `dirt/record/v1\n`. The full-state input is the canonical manifest.
+and `dirt/record/v1\n`. The full-state input is the canonical manifest, including the optional
+root line and all extended tokens. Payload references bind their size and
+content digest in that input.
 The record digest covers the full record including its part references.
 
 A section digest uses `dirt/section/NAME/v1\n` followed by the exact
@@ -303,7 +333,8 @@ algorithm registers its tag and digest length while retaining the grammar.
 
 After the domain prefix and LF, write the canonical v1 manifest with all
 entry metadata omitted. Remove `mode`, `owner`, `mtime`, the `xattrs` marker and all
-its `x=NAME=VALUE` tokens, and `hardlink`. Keep the `dirt-manifest 1` header,
+its `x=NAME=VALUE` tokens, `hardlink`, and every extended token.
+Drop the entire root row. Keep the `dirt-manifest 1` header,
 path order, entry kinds, regular file sizes and content digests, and raw
 symlink targets in their canonical encoding. Keep the FIFO kind and each
 device kind with its major and minor. Keep all directory entries,

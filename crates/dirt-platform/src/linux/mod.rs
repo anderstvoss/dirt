@@ -28,7 +28,7 @@ fn final_entry(path: &Path) -> &Path {
     Path::new(std::ffi::OsStr::from_bytes(&bytes[..end]))
 }
 pub(crate) use copy::{copy_payload, copy_tree};
-pub(crate) use xattrs::{read_xattrs, remove_xattr, set_xattr};
+pub(crate) use xattrs::{read_pinned_xattrs, read_xattrs, remove_xattr, set_xattr};
 
 pub(super) fn random_bytes(mut bytes: &mut [u8]) -> Result<(), PlatformError> {
     while !bytes.is_empty() {

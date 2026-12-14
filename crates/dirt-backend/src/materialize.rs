@@ -3,9 +3,10 @@
 use std::{collections::BTreeSet, fs, io, os::unix::ffi::OsStrExt as _, path::Path};
 
 use dirt_core::{
+    attribute::Class,
     encoding::digest_parts,
     graph::CaptureRecord,
-    manifest::{EntryKind, EntryPath, Manifest},
+    manifest::{EntryKind, EntryMetadata, EntryPath, Manifest},
     provenance::Provenance,
 };
 use dirt_platform::{PlatformError, materialize};
@@ -34,6 +35,9 @@ impl TreeFailure {
         };
         let path = path.and_then(|path| {
             let relative = path.strip_prefix(root).ok()?;
+            if relative.as_os_str().is_empty() {
+                return Some(EntryPath::root());
+            }
             EntryPath::new(
                 relative
                     .iter()
@@ -67,6 +71,43 @@ impl From<level2::Error> for Error {
     }
 }
 
+/// Checks that this reader can restore every critical attribute before staging.
+///
+/// # Errors
+/// Names the entry and key of the first unsupported critical attribute.
+pub fn check_compatibility(checked: &CheckedParts) -> Result<(), Box<TreeFailure>> {
+    for entry in checked.metadata.manifest.all_entries() {
+        for (key, attribute) in &entry.metadata.extended {
+            if attribute.class == Class::Critical {
+                let reason = format!(
+                    "unsupported critical attribute {} on {}",
+                    key.as_str(),
+                    entry.path
+                );
+                let issue = TreeIssue::Operation {
+                    path: Some(entry.path.clone()),
+                    reason: reason.clone(),
+                };
+                let report = Report {
+                    tree_failure: Some((issue, true)),
+                    acquisition_coverage: crate::fidelity::coverage(
+                        checked.metadata.provenance.as_ref(),
+                    ),
+                    ..Report::default()
+                };
+                let source = PlatformError::Filesystem {
+                    operation: "check manifest compatibility",
+                    path: entry.path.to_string().into(),
+                    field: dirt_platform::Field::Entry,
+                    source: io::Error::new(io::ErrorKind::Unsupported, reason),
+                };
+                return Err(Box::new(TreeFailure { source, report }));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Verifies the record and linked bundles from staged metadata, then restores
 /// and verifies the filesystem tree using the manifest as authority. The data
 /// directory must be disposable private staging. Each downloaded blob is
@@ -82,16 +123,39 @@ pub fn materialize_verified(
     output: &Path,
     durable: bool,
 ) -> Result<Report, Error> {
+    materialize_verified_with_root(meta, data, record, checked, output, durable, None)
+}
+
+/// Materializes using an optionally preserved target root.
+///
+/// # Errors
+/// Returns a verification or filesystem error.
+pub fn materialize_verified_with_root(
+    meta: &Path,
+    data: &Path,
+    record: &CaptureRecord,
+    checked: &CheckedParts,
+    output: &Path,
+    durable: bool,
+    preserved: Option<&EntryMetadata>,
+) -> Result<Report, Error> {
     level2::verify_downloaded_metadata(meta, record, checked)?;
     let manifest = &checked.metadata.manifest;
     verify_payloads(data, &blobs(manifest)?)?;
-    let mut report = materialize_payload(data, manifest, output, durable).map_err(|error| {
-        Error::Tree(Box::new(TreeFailure::new(
-            output,
-            error,
-            checked.metadata.provenance.as_ref(),
-        )))
+    check_compatibility(checked).map_err(|mut failure| {
+        failure
+            .report
+            .record_verified_capture(checked.metadata.provenance.as_ref());
+        Error::Tree(failure)
     })?;
+    let mut report =
+        materialize_payload(data, manifest, output, durable, preserved).map_err(|error| {
+            Error::Tree(Box::new(TreeFailure::new(
+                output,
+                error,
+                checked.metadata.provenance.as_ref(),
+            )))
+        })?;
     report.record_verified_capture(checked.metadata.provenance.as_ref());
     Ok(report)
 }
@@ -105,10 +169,30 @@ pub fn verify_installed(
     checked: &CheckedParts,
     denied: &BTreeSet<EntryPath>,
 ) -> Result<Report, Box<TreeFailure>> {
+    verify_installed_with_root(root, checked, denied, None)
+}
+
+/// Verifies the installed trees and the optionally preserved root metadata.
+///
+/// # Errors
+/// Returns compatibility and filesystem verification failures.
+pub fn verify_installed_with_root(
+    root: &Path,
+    checked: &CheckedParts,
+    denied: &BTreeSet<EntryPath>,
+    preserved: Option<&EntryMetadata>,
+) -> Result<Report, Box<TreeFailure>> {
+    check_compatibility(checked).map_err(|mut failure| {
+        failure
+            .report
+            .record_verified_capture(checked.metadata.provenance.as_ref());
+        failure
+    })?;
     let manifest = &checked.metadata.manifest;
     let provenance = checked.metadata.provenance.as_ref();
-    let mut report = verify_tree::verify(root, manifest, &PlatformXattrs)
-        .map_err(|error| Box::new(TreeFailure::new(root, error, provenance)))?;
+    let mut report =
+        verify_tree::verify_fields_with_root(root, manifest, Some(&PlatformXattrs), preserved)
+            .map_err(|error| Box::new(TreeFailure::new(root, error, provenance)))?;
     report.report_denied_devices(manifest, denied);
     report.record_verified_capture(provenance);
     Ok(report)
@@ -119,6 +203,7 @@ fn materialize_payload(
     manifest: &Manifest,
     output: &Path,
     durable: bool,
+    preserved: Option<&EntryMetadata>,
 ) -> Result<Report, PlatformError> {
     let mut remaining = std::collections::HashMap::new();
     let mut linked = BTreeSet::new();
@@ -135,36 +220,38 @@ fn materialize_payload(
         }
     }
     let mut writable_shards = BTreeSet::new();
-    let outcome = materialize::build_with_payloads(manifest, output, durable, |digest, path| {
-        let invalid = || PlatformError::Filesystem {
-            operation: "resolve verified payload",
-            path: path.to_owned(),
-            field: dirt_platform::Field::Content,
-            source: io::ErrorKind::InvalidData.into(),
-        };
-        let (_, hex) = digest_parts(&digest.0).map_err(|_| invalid())?;
-        let source = blob_path(data, &hex).ok_or_else(invalid)?;
-        let uses = remaining.get_mut(digest).ok_or_else(invalid)?;
-        dirt_platform::copy_payload(&source, path)?;
-        *uses -= 1;
-        if *uses == 0 {
-            let shard = source.parent().ok_or_else(invalid)?;
-            if writable_shards.insert(shard.to_owned()) {
-                // Restic readback restores the stored 0500 shard directories.
-                // Only the caller-owned native download needs write access.
-                dirt_platform::set_mode(shard, 0o700)?;
-            }
-            fs::remove_file(&source).map_err(|error| PlatformError::Filesystem {
-                operation: "release downloaded payload",
-                path: source,
+    let outcome =
+        materialize::build_with_root(manifest, output, durable, preserved, |digest, path| {
+            let invalid = || PlatformError::Filesystem {
+                operation: "resolve verified payload",
+                path: path.to_owned(),
                 field: dirt_platform::Field::Content,
-                source: error,
-            })?;
-            remaining.remove(digest);
-        }
-        Ok(())
-    })?;
-    let mut report = verify_tree::verify(output, manifest, &PlatformXattrs)?;
+                source: io::ErrorKind::InvalidData.into(),
+            };
+            let (_, hex) = digest_parts(&digest.0).map_err(|_| invalid())?;
+            let source = blob_path(data, &hex).ok_or_else(invalid)?;
+            let uses = remaining.get_mut(digest).ok_or_else(invalid)?;
+            dirt_platform::copy_payload(&source, path)?;
+            *uses -= 1;
+            if *uses == 0 {
+                let shard = source.parent().ok_or_else(invalid)?;
+                if writable_shards.insert(shard.to_owned()) {
+                    // Restic readback restores the stored 0500 shard directories.
+                    // Only the caller-owned native download needs write access.
+                    dirt_platform::set_mode(shard, 0o700)?;
+                }
+                fs::remove_file(&source).map_err(|error| PlatformError::Filesystem {
+                    operation: "release downloaded payload",
+                    path: source,
+                    field: dirt_platform::Field::Content,
+                    source: error,
+                })?;
+                remaining.remove(digest);
+            }
+            Ok(())
+        })?;
+    let mut report =
+        verify_tree::verify_fields_with_root(output, manifest, Some(&PlatformXattrs), preserved)?;
     report.report_denied_devices(manifest, &outcome.denied_devices);
     for application in outcome.metadata_failures {
         match application.field {

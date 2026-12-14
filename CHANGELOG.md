@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Capture Linux root directory attributes and birth time. Add typed v1 manifest attributes with shared verification of referenced payloads, compatibility checks and an explicit policy to preserve an empty destination root.
+
 - Move level-2 object layout and restore assembly into dirt-backend and release temporary payloads earlier. Git, Restic and coordinator restores report repository integrity, byte fidelity, filesystem fidelity and declared acquisition coverage independently.
 
 - Give catalog, transaction staging, native cache and durable placement separate owners. Report complete durable placement and add an opt-in peak staging measurement for capture, Git and Restic publication, restore and replay.

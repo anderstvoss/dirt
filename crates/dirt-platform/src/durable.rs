@@ -92,6 +92,14 @@ pub fn rename_new(source: &Path, target: &Path) -> io::Result<()> {
     rustix::fs::renameat_with(CWD, source, CWD, target, RenameFlags::NOREPLACE).map_err(Into::into)
 }
 
+/// Atomically exchange two names on the same filesystem.
+///
+/// # Errors
+/// Returns a rename or unsupported filesystem error.
+pub fn exchange(first: &Path, second: &Path) -> io::Result<()> {
+    rustix::fs::renameat_with(CWD, first, CWD, second, RenameFlags::EXCHANGE).map_err(Into::into)
+}
+
 /// Create a private directory and sync its parent.
 ///
 /// # Errors

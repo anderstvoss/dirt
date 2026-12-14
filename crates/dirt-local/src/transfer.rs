@@ -1,17 +1,22 @@
 use std::{
     fs::{self, File},
     io,
+    os::unix::fs::MetadataExt as _,
     path::{Path, PathBuf},
 };
 
 use dirt_backend::verify_tree::{Field, Report};
 use dirt_backend::{CaptureKey, CaptureSeal, Scope};
-use dirt_core::identity::{CaptureId, DatasetId, RepositoryId};
-use dirt_platform::{RandomSource, durable, new_capture_id};
+use dirt_core::{
+    encoding::{decode_manifest, encode_manifest},
+    identity::{CaptureId, DatasetId, RepositoryId},
+    manifest::{Entry, EntryKind, EntryMetadata, EntryPath, ManifestBuilder, Ownership, Timestamp},
+};
+use dirt_platform::{Limit, RandomSource, durable, materialize::PinnedDirectory, new_capture_id};
 
 use super::{
     Capability, Error, Local, OperationId, RecoveryAction, checkpoint,
-    journal::{Intent, Journal, Operation, Phase},
+    journal::{Intent, Journal, Operation, Phase, RootReplacement},
     staging::{
         clean_restore_stage, native_data, native_download, native_metadata, path_exists,
         reserve_restore, restore_output, stage_owned, stage_path, sync_move,
@@ -24,6 +29,8 @@ pub enum RestorePolicy {
     #[default]
     NoReplace,
     ReplaceEmpty,
+    /// Replace an empty directory and carry forward its root attributes.
+    PreserveEmptyRoot,
 }
 
 impl Local<'_> {
@@ -118,15 +125,12 @@ impl Local<'_> {
         let Intent::Restore {
             backend,
             destination,
+            repository,
             ..
         } = op.intent.clone()
         else {
             return Err(Error::InvalidTransition(op.id));
         };
-        let Intent::Restore { repository, .. } = &op.intent else {
-            return Err(Error::InvalidTransition(op.id));
-        };
-        let repository = repository.clone();
         let (id, capture, dataset) = (op.id, op.capture, op.dataset);
         let lock = self.operation_lock(op, true)?;
         let replace_empty = match policy {
@@ -134,7 +138,14 @@ impl Local<'_> {
                 require_absent(&destination)?;
                 false
             }
-            RestorePolicy::ReplaceEmpty => destination_empty(&destination)?,
+            RestorePolicy::ReplaceEmpty | RestorePolicy::PreserveEmptyRoot => {
+                destination_empty(&destination)?
+            }
+        };
+        let preserved = if policy == RestorePolicy::PreserveEmptyRoot && replace_empty {
+            Some(PreservedTarget::read(&destination)?)
+        } else {
+            None
         };
         if let Intent::Restore {
             replace_empty: replace,
@@ -170,19 +181,20 @@ impl Local<'_> {
         let native_seal = self.bind_restore_objects(&record, &checked)?;
         checkpoint("restored");
         self.advance(op, Phase::RestoreSealed(native_seal))?;
-        let report = dirt_backend::materialize::materialize_verified(
+        let report = dirt_backend::materialize::materialize_verified_with_root(
             &native_metadata(&native),
             &native_data(&native),
             &record,
             &checked,
             &restore_output(&stage),
             true,
+            preserved.as_ref().map(|target| &target.metadata),
         )
         .map_err(|error| match error {
             dirt_backend::materialize::Error::Objects(error) => error.into(),
             dirt_backend::materialize::Error::Tree(failure) => Error::RestoreTree(failure),
         })?;
-        if !report.matches_except_denied_devices() {
+        if !installable(&report, preserved.is_some()) {
             return Err(Error::RestoreDifference(Box::new(report)));
         }
         durable::sync_dir(&stage)?;
@@ -193,17 +205,18 @@ impl Local<'_> {
                 (diff.field == Field::DeviceNotRestored).then_some(diff.path.clone())
             })
             .collect();
-        self.advance(op, Phase::Materialized(denied))?;
         let output = restore_output(&stage);
-        if replace_empty {
-            // Linux directory rename refuses nonempty directories, symlinks
-            // and files even if an unrelated writer races the check.
-            destination_empty(&destination)?;
-            fs::rename(output, &destination)?;
-        } else {
-            durable::rename_new(&output, &destination)?;
-        }
-        checkpoint("restore-rename");
+        let replacement = preserved
+            .as_ref()
+            .map(|target| target.replacement(&output))
+            .transpose()?;
+        self.advance(op, Phase::Materialized(denied, replacement.clone()))?;
+        install_root(
+            &output,
+            &destination,
+            replace_empty,
+            preserved.as_ref().zip(replacement.as_ref()),
+        )?;
         sync_move(&stage, &destination)?;
         self.advance(op, Phase::Moved)?;
         self.finish_restore(op, &stage)?;
@@ -228,16 +241,8 @@ impl Local<'_> {
         let binding = adapter.restore_fingerprint(&repository)?;
         let stage = stage_path(&destination, op.id)?;
         let owned = stage_owned(&stage, op.id)?;
-        if matches!(op.phase(), Phase::Materialized(_)) {
-            // Only the installation rename can consume a verified output.
-            // Rollback records RestoreAborting before it removes any staging.
-            if !owned {
-                return Err(Error::StagingOwnership(stage));
-            }
-            if !path_exists(&restore_output(&stage))? {
-                sync_move(&stage, &destination)?;
-                self.advance(op, Phase::Moved)?;
-            }
+        if detect_restore_move(op, &stage, &destination, owned)? {
+            self.advance(op, Phase::Moved)?;
         }
         if op.phase() == &Phase::Moved {
             self.check_registration(
@@ -271,10 +276,28 @@ impl Local<'_> {
                 {
                     return Err(Error::CaptureMismatch(op.capture));
                 }
-                let report =
-                    dirt_backend::materialize::verify_installed(&destination, &checked, denied)
-                        .map_err(Error::RestoreTree)?;
-                if !report.matches_except_denied_devices() {
+                let preserved = if let Some(replacement) = op.root_replacement() {
+                    if directory_identity(&destination)? != Some(replacement.staged) {
+                        return Err(Error::DestinationOccupied(destination));
+                    }
+                    Some(
+                        decode_manifest(&replacement.manifest)
+                            .map_err(|_| Error::InvalidTransition(op.id))?,
+                    )
+                } else {
+                    None
+                };
+                let report = dirt_backend::materialize::verify_installed_with_root(
+                    &destination,
+                    &checked,
+                    denied,
+                    preserved
+                        .as_ref()
+                        .and_then(|manifest| manifest.root())
+                        .map(|entry| &entry.metadata),
+                )
+                .map_err(Error::RestoreTree)?;
+                if !installable(&report, preserved.is_some()) {
                     return Err(Error::RestoreDifference(Box::new(report)));
                 }
                 report
@@ -329,5 +352,192 @@ fn destination_empty(destination: &Path) -> Result<bool, Error> {
             Ok(true)
         }
         Ok(_) => Err(Error::DestinationOccupied(destination.into())),
+    }
+}
+
+fn installable(report: &Report, preserving: bool) -> bool {
+    report.matches_except_denied_devices()
+        && (!preserving
+            || report.differences.iter().all(|difference| {
+                !difference.path.is_root()
+                    || matches!(
+                        difference.field,
+                        Field::PreservedRoot(_) | Field::ExtendedUnsupported { .. }
+                    )
+            }))
+}
+
+struct PreservedTarget {
+    pin: PinnedDirectory,
+    metadata: EntryMetadata,
+    stamp: fs::Metadata,
+}
+
+impl PreservedTarget {
+    fn read(path: &Path) -> Result<Self, Error> {
+        let pin = PinnedDirectory::open(path)?;
+        let stamp = pin.stat()?;
+        let attrs = pin.xattrs(path)?;
+        if attrs
+            .limits
+            .iter()
+            .any(|limit| matches!(limit, Limit::XattrsUnsupported { .. }))
+        {
+            return Err(
+                io::Error::new(io::ErrorKind::Unsupported, "cannot preserve root xattrs").into(),
+            );
+        }
+        let metadata = EntryMetadata {
+            mode: Some(stamp.mode() & 0o7777),
+            owner: Some(Ownership {
+                uid: stamp.uid(),
+                gid: stamp.gid(),
+            }),
+            mtime: Some(Timestamp {
+                seconds: stamp.mtime(),
+                nanoseconds: u32::try_from(stamp.mtime_nsec()).map_err(io::Error::other)?,
+            }),
+            xattrs: Some(attrs.attributes),
+            ..EntryMetadata::default()
+        };
+        let target = Self {
+            pin,
+            metadata,
+            stamp,
+        };
+        target.validate(path)?;
+        Ok(target)
+    }
+
+    fn validate(&self, path: &Path) -> Result<(), Error> {
+        let current = self.pin.stat()?;
+        if self.pin.matches(path)?
+            && self.pin.is_empty()?
+            && (current.ctime(), current.ctime_nsec())
+                == (self.stamp.ctime(), self.stamp.ctime_nsec())
+        {
+            Ok(())
+        } else {
+            Err(Error::DestinationOccupied(path.into()))
+        }
+    }
+
+    fn replacement(&self, output: &Path) -> Result<RootReplacement, Error> {
+        let staged =
+            directory_identity(output)?.ok_or_else(|| Error::StagingOwnership(output.into()))?;
+        let mut builder = ManifestBuilder::default();
+        builder.push(Entry {
+            path: EntryPath::root(),
+            kind: EntryKind::Directory,
+            metadata: self.metadata.clone(),
+        });
+        let manifest = builder.build().map_err(io::Error::other)?;
+        Ok(RootReplacement {
+            original: (self.stamp.dev(), self.stamp.ino()),
+            staged,
+            manifest: encode_manifest(&manifest).map_err(io::Error::other)?,
+        })
+    }
+}
+
+fn directory_identity(path: &Path) -> io::Result<Option<(u64, u64)>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => Ok(Some((metadata.dev(), metadata.ino()))),
+        Ok(_) => Err(io::ErrorKind::NotADirectory.into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn detect_restore_move(
+    op: &Operation,
+    stage: &Path,
+    destination: &Path,
+    owned: bool,
+) -> Result<bool, Error> {
+    if !matches!(op.phase(), Phase::Materialized(..)) {
+        return Ok(false);
+    }
+    if !owned {
+        return Err(Error::StagingOwnership(stage.into()));
+    }
+    let output = restore_output(stage);
+    let moved = if let Some(replacement) = op.root_replacement() {
+        match directory_identity(&output) {
+            Ok(Some(identity)) if identity == replacement.staged => false,
+            _ => {
+                complete_exchange(&output, destination, replacement)?;
+                true
+            }
+        }
+    } else {
+        // Only installation consumes a verified output. Rollback journals
+        // RestoreAborting before it removes staging.
+        !path_exists(&output)?
+    };
+    if moved {
+        sync_move(stage, destination)?;
+    }
+    Ok(moved)
+}
+
+fn install_root(
+    output: &Path,
+    destination: &Path,
+    replace_empty: bool,
+    preservation: Option<(&PreservedTarget, &RootReplacement)>,
+) -> Result<(), Error> {
+    if let Some((target, replacement)) = preservation {
+        target.validate(destination)?;
+        durable::exchange(output, destination)?;
+        checkpoint("restore-rename");
+        complete_exchange(output, destination, replacement)?;
+    } else {
+        if replace_empty {
+            // Rename refuses nonempty directories, symlinks and files.
+            destination_empty(destination)?;
+            fs::rename(output, destination)?;
+        } else {
+            durable::rename_new(output, destination)?;
+        }
+        checkpoint("restore-rename");
+    }
+    Ok(())
+}
+
+fn complete_exchange(
+    output: &Path,
+    destination: &Path,
+    replacement: &RootReplacement,
+) -> Result<(), Error> {
+    if directory_identity(destination)? != Some(replacement.staged) {
+        return Err(Error::DestinationOccupied(destination.into()));
+    }
+    match directory_identity(output) {
+        Ok(None) => Ok(()),
+        Ok(Some(identity)) if identity == replacement.original => {
+            let remove_if_unchanged = || -> Result<(), Error> {
+                let previous = PreservedTarget::read(output)?;
+                let expected = decode_manifest(&replacement.manifest).map_err(io::Error::other)?;
+                if expected
+                    .root()
+                    .is_none_or(|entry| entry.metadata != previous.metadata)
+                {
+                    return Err(Error::DestinationOccupied(destination.into()));
+                }
+                previous.validate(output)?;
+                fs::remove_dir(output)?;
+                Ok(())
+            };
+            if let Err(error) = remove_if_unchanged() {
+                durable::exchange(output, destination)?;
+                return Err(error);
+            }
+            Ok(())
+        }
+        _ => {
+            durable::exchange(output, destination)?;
+            Err(Error::DestinationOccupied(destination.into()))
+        }
     }
 }

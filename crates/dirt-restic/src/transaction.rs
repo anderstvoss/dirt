@@ -342,6 +342,7 @@ impl Repository {
         self.operation(|| {
             self.require_identity(repository)?;
             let (snapshot, copy, parts) = self.checked_capture(id)?;
+            dirt_backend::materialize::check_compatibility(&parts).map_err(Error::RestoreTree)?;
             self.cli.restore_data(&snapshot, &staging.join("native"))?;
             restored()?;
             let report = Self::materialize_download(&snapshot, &copy, &parts, staging, true)?;
@@ -370,7 +371,7 @@ impl Repository {
         })
     }
 
-    fn download_verified(
+    pub(super) fn download_verified(
         &self,
         snapshot: &SnapshotId,
         copy: &RecordCopy,

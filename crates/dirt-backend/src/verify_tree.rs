@@ -12,7 +12,11 @@ use std::{
 };
 
 use dirt_core::{
-    manifest::{DeviceKind, EntryKind, EntryPath, HardlinkGroup, Manifest, Ownership},
+    attribute::Class,
+    manifest::{
+        DeviceKind, EntryKind, EntryMetadata, EntryPath, HardlinkGroup, Manifest, Ownership,
+        Timestamp,
+    },
     provenance::Provenance,
 };
 
@@ -48,6 +52,14 @@ pub enum Field {
     Digest,
     Target,
     Mode,
+    RootMetadata,
+    ExtendedUnverified {
+        key: String,
+    },
+    ExtendedUnsupported {
+        key: String,
+    },
+    PreservedRoot(RootDifference),
     Ownership {
         expected: Ownership,
         actual: Ownership,
@@ -71,6 +83,26 @@ pub enum Field {
         name: Vec<u8>,
         operation: &'static str,
         reason: io::ErrorKind,
+    },
+}
+
+/// Captured root values that differ from an explicitly preserved destination.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RootDifference {
+    Mode {
+        captured: u32,
+        preserved: u32,
+    },
+    Ownership {
+        captured: Ownership,
+        preserved: Ownership,
+    },
+    Mtime {
+        captured: Timestamp,
+        preserved: Timestamp,
+    },
+    Xattr {
+        name: Vec<u8>,
     },
 }
 
@@ -234,7 +266,10 @@ impl FidelityReport {
             Verification::Mismatch
         } else if self.is_match() {
             Verification::FullStateMatch
-        } else if !self.unverified.is_empty()
+        } else if self
+            .unverified
+            .iter()
+            .any(|difference| !reportable_unverified(&difference.field))
             || self.can_install()
             || self.differences.iter().any(|difference| {
                 matches!(
@@ -281,11 +316,19 @@ impl FidelityReport {
     #[must_use]
     pub fn matches_except_denied_devices(&self) -> bool {
         self.tree_checked
-            && self.unverified.is_empty()
+            && self.tree_failure.is_none()
             && self
-                .differences
+                .unverified
                 .iter()
-                .all(|diff| diff.field == Field::DeviceNotRestored)
+                .all(|difference| reportable_unverified(&difference.field))
+            && self.differences.iter().all(|diff| {
+                matches!(
+                    diff.field,
+                    Field::DeviceNotRestored
+                        | Field::ExtendedUnsupported { .. }
+                        | Field::PreservedRoot(_)
+                ) || (diff.path.is_root() && matches!(diff.field, Field::Ownership { .. }))
+            })
     }
 
     #[must_use]
@@ -303,9 +346,16 @@ impl FidelityReport {
             })
             .collect();
         self.tree_checked
-            && self.unverified.is_empty()
+            && self.tree_failure.is_none()
+            && self
+                .unverified
+                .iter()
+                .all(|difference| reportable_unverified(&difference.field))
             && self.differences.iter().all(|diff| match &diff.field {
-                Field::Ownership { .. } | Field::DeviceNotRestored => true,
+                Field::Ownership { .. }
+                | Field::DeviceNotRestored
+                | Field::ExtendedUnsupported { .. }
+                | Field::PreservedRoot(_) => true,
                 Field::Xattr { name } | Field::XattrApplication { name, .. } => {
                     reportable.contains(&(&diff.path, name))
                 }
@@ -320,6 +370,13 @@ impl FidelityReport {
             field,
         });
     }
+}
+
+fn reportable_unverified(field: &Field) -> bool {
+    matches!(
+        field,
+        Field::RootMetadata | Field::ExtendedUnverified { .. }
+    )
 }
 
 type Entries = BTreeMap<EntryPath, (PathBuf, Metadata)>;
@@ -469,11 +526,53 @@ pub fn verify_fields(
     manifest: &Manifest,
     xattrs: Option<&dyn Xattrs>,
 ) -> Result<Report, PlatformError> {
+    verify_fields_with_root(root, manifest, xattrs, None)
+}
+
+pub(crate) fn verify_fields_with_root(
+    root: &Path,
+    manifest: &Manifest,
+    xattrs: Option<&dyn Xattrs>,
+    preserved: Option<&EntryMetadata>,
+) -> Result<Report, PlatformError> {
     let mut actual = entries(root)?;
     let mut report = Report {
         tree_checked: true,
         ..Report::default()
     };
+    report_extensions(manifest, &mut report);
+    let root_path = EntryPath::root();
+    if let Some(expected) = preserved.or_else(|| manifest.root().map(|entry| &entry.metadata)) {
+        let pinned = dirt_platform::materialize::PinnedDirectory::open(root)
+            .map_err(|error| read_error("pin root", root, dirt_platform::Field::Entry, error))?;
+        let actual = pinned
+            .stat()
+            .map_err(|error| read_error("stat root", root, dirt_platform::Field::Entry, error))?;
+        let read = || xattrs.map(|_| pinned.xattrs(root)).transpose();
+        verify_metadata(&root_path, expected, &actual, read, &mut report)?;
+        if let Some(preserved) = preserved {
+            if let Some(entry) = manifest.root() {
+                report_preserved_root(&entry.metadata, preserved, &mut report);
+            } else {
+                report.unverified.push(Difference {
+                    path: root_path,
+                    field: Field::RootMetadata,
+                });
+            }
+        }
+        if !pinned.matches(root).map_err(|error| {
+            read_error("validate root", root, dirt_platform::Field::Entry, error)
+        })? {
+            return Err(PlatformError::ChangedEntry {
+                path: root.to_owned(),
+            });
+        }
+    } else {
+        report.unverified.push(Difference {
+            path: root_path,
+            field: Field::RootMetadata,
+        });
+    }
     let mut links = Links::default();
     for entry in manifest.entries() {
         let Some((path, meta)) = actual.remove(&entry.path) else {
@@ -484,71 +583,156 @@ pub fn verify_fields(
         if matches!(entry.kind, EntryKind::RegularFile { .. }) && meta.is_file() {
             links.add(&entry.path, entry.metadata.hardlink_group.as_ref(), &meta);
         }
-        let metadata = &entry.metadata;
-        if metadata
-            .mode
-            .is_some_and(|mode| mode != meta.mode() & 0o7777)
-        {
-            report.difference(&entry.path, Field::Mode);
-        }
-        let owner = Ownership {
-            uid: meta.uid(),
-            gid: meta.gid(),
-        };
-        if let Some(expected) = metadata.owner.filter(|expected| *expected != owner) {
-            report.difference(
-                &entry.path,
-                Field::Ownership {
-                    expected,
-                    actual: owner,
-                },
-            );
-        }
-        if metadata.mtime.is_some_and(|t| {
-            t.seconds != meta.mtime() || i64::from(t.nanoseconds) != meta.mtime_nsec()
-        }) {
-            report.difference(&entry.path, Field::Mtime);
-        }
-        if let Some(expected) = &metadata.xattrs {
-            let observed = xattrs
+        let read = || {
+            xattrs
                 .map(|reader| reader.read(&path))
-                .transpose()?
-                .flatten();
-            let unavailable = if let Some(read) = observed {
-                let unsupported = read
-                    .limits
-                    .iter()
-                    .any(|limit| matches!(limit, Limit::XattrsUnsupported { .. }));
-                let trusted_hidden = read.limits.contains(&Limit::TrustedXattrsMayBeHidden);
-                report.limits.extend(read.limits);
-                if unsupported {
-                    Some(Field::XattrsUnsupported)
-                } else {
-                    compare_xattrs(
-                        &entry.path,
-                        expected,
-                        &read.attributes,
-                        trusted_hidden,
-                        &mut report,
-                    );
-                    None
-                }
-            } else {
-                Some(Field::Xattrs)
-            };
-            if let Some(field) = unavailable {
-                report.unverified.push(Difference {
-                    path: entry.path.clone(),
-                    field,
-                });
-            }
-        }
+                .transpose()
+                .map(Option::flatten)
+        };
+        verify_metadata(&entry.path, &entry.metadata, &meta, read, &mut report)?;
     }
     links.report(&mut report);
     for path in actual.into_keys() {
         report.difference(&path, Field::Extra);
     }
     Ok(report)
+}
+
+fn verify_metadata(
+    entry_path: &EntryPath,
+    metadata: &EntryMetadata,
+    meta: &Metadata,
+    read_xattrs: impl FnOnce() -> Result<Option<XattrRead>, PlatformError>,
+    report: &mut Report,
+) -> Result<(), PlatformError> {
+    if metadata
+        .mode
+        .is_some_and(|mode| mode != meta.mode() & 0o7777)
+    {
+        report.difference(entry_path, Field::Mode);
+    }
+    let owner = Ownership {
+        uid: meta.uid(),
+        gid: meta.gid(),
+    };
+    if let Some(expected) = metadata.owner.filter(|expected| *expected != owner) {
+        report.difference(
+            entry_path,
+            Field::Ownership {
+                expected,
+                actual: owner,
+            },
+        );
+    }
+    if metadata
+        .mtime
+        .is_some_and(|t| t.seconds != meta.mtime() || i64::from(t.nanoseconds) != meta.mtime_nsec())
+    {
+        report.difference(entry_path, Field::Mtime);
+    }
+    if let Some(expected) = &metadata.xattrs {
+        let observed = read_xattrs()?;
+        let unavailable = if let Some(read) = observed {
+            let unsupported = read
+                .limits
+                .iter()
+                .any(|limit| matches!(limit, Limit::XattrsUnsupported { .. }));
+            let trusted_hidden = read.limits.contains(&Limit::TrustedXattrsMayBeHidden);
+            report.limits.extend(read.limits);
+            if unsupported {
+                Some(Field::XattrsUnsupported)
+            } else {
+                compare_xattrs(
+                    entry_path,
+                    expected,
+                    &read.attributes,
+                    trusted_hidden,
+                    report,
+                );
+                None
+            }
+        } else {
+            Some(Field::Xattrs)
+        };
+        if let Some(field) = unavailable {
+            report.unverified.push(Difference {
+                path: entry_path.clone(),
+                field,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn report_preserved_root(captured: &EntryMetadata, preserved: &EntryMetadata, report: &mut Report) {
+    let root = EntryPath::root();
+    let mut difference = |field| report.difference(&root, Field::PreservedRoot(field));
+    if let (Some(captured), Some(preserved)) = (captured.mode, preserved.mode)
+        && captured != preserved
+    {
+        difference(RootDifference::Mode {
+            captured,
+            preserved,
+        });
+    }
+    if let (Some(captured), Some(preserved)) = (captured.owner, preserved.owner)
+        && captured != preserved
+    {
+        difference(RootDifference::Ownership {
+            captured,
+            preserved,
+        });
+    }
+    if let (Some(captured), Some(preserved)) = (captured.mtime, preserved.mtime)
+        && captured != preserved
+    {
+        difference(RootDifference::Mtime {
+            captured,
+            preserved,
+        });
+    }
+    if let Some(captured) = &captured.xattrs {
+        if let Some(preserved) = &preserved.xattrs {
+            let names: BTreeSet<_> = captured.keys().chain(preserved.keys()).collect();
+            for name in names {
+                if captured.get(name) != preserved.get(name) {
+                    difference(RootDifference::Xattr { name: name.clone() });
+                }
+            }
+        } else {
+            report.unverified.push(Difference {
+                path: root,
+                field: Field::Xattrs,
+            });
+        }
+    }
+}
+
+fn report_extensions(manifest: &Manifest, report: &mut Report) {
+    for entry in manifest.all_entries() {
+        for (key, attribute) in &entry.metadata.extended {
+            if attribute.class == Class::Ancillary {
+                if key
+                    .registration()
+                    .is_some_and(|row| row.validator.is_some())
+                {
+                    report.difference(
+                        &entry.path,
+                        Field::ExtendedUnsupported {
+                            key: key.as_str().to_owned(),
+                        },
+                    );
+                } else {
+                    report.unverified.push(Difference {
+                        path: entry.path.clone(),
+                        field: Field::ExtendedUnverified {
+                            key: key.as_str().to_owned(),
+                        },
+                    });
+                }
+            }
+        }
+    }
 }
 
 fn compare_xattrs(

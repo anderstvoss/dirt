@@ -113,6 +113,9 @@ fn all_indexed_vectors_match() {
                 crate::manifest::ManifestError::InvalidDeviceNumber(_) => {
                     "InvalidDeviceNumber".to_owned()
                 }
+                crate::manifest::ManifestError::InvalidAttribute { .. } => {
+                    "InvalidAttribute".to_owned()
+                }
                 _ => panic!("{name}: unexpected manifest error {error:?}"),
             },
             other => format!("{other:?}"),
@@ -228,6 +231,7 @@ fn generated_manifests_round_trip_independent_of_push_order() {
                             .map(|_| (generate.raw(), generate.raw()))
                             .collect()
                     }),
+                    extended: std::collections::BTreeMap::new(),
                     hardlink_group: (flags & 8 != 0 && file).then(|| {
                         let mut key = vec![suffix];
                         key.extend(generate.raw());
@@ -471,4 +475,51 @@ fn record_timestamp_requires_canonical_digits_and_no_zone() {
         let error = decode_record(&text).unwrap_err();
         assert_eq!((error.line, error.reason), (4, Kind::Number), "{invalid}");
     }
+}
+
+#[test]
+fn legacy_vector_files_are_byte_identical() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/spec/vectors");
+    for line in include_str!("legacy-vector-checksums.txt").lines() {
+        let (expected, name) = line.split_once("  ").unwrap();
+        let mut hash = HashAlgorithm::Sha256.hasher(1);
+        hash.update(&fs::read(root.join(name)).unwrap());
+        assert_eq!(
+            hash.finalize().to_string(),
+            format!("sha256:{expected}"),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn extended_vector_projections_match() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/spec/vectors");
+    for name in [
+        "root-attributes",
+        "root-empty",
+        "attribute-ancillary",
+        "attribute-critical",
+        "attribute-unknown-critical",
+        "attribute-payload",
+        "attribute-order",
+    ] {
+        let manifest =
+            decode_manifest(&fs::read_to_string(root.join(format!("{name}.txt"))).unwrap())
+                .unwrap();
+        let expected = fs::read_to_string(root.join(format!("{name}-projection.txt"))).unwrap();
+        assert_eq!(encode_content_tree(&manifest).unwrap(), expected, "{name}");
+    }
+}
+
+#[test]
+fn hardlink_attributes_agree_when_both_present() {
+    let prefix = "dirt-manifest 1\n";
+    let payload =
+        "f 0 sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 hardlink=pair";
+    let text = format!("{prefix}a {payload} dirt.note=a\nb {payload} dirt.note=b\n");
+    assert!(matches!(
+        decode_manifest(&text).unwrap_err().reason,
+        Kind::Manifest(ManifestError::InconsistentHardlinkGroup { .. })
+    ));
 }

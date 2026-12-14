@@ -4,7 +4,8 @@ use crate::observations::{ObservationTable, Observations};
 
 use super::{
     DecodeError, EncodeError, EscapeSet, Kind, Parsed, at_line, checked_line, escape, field,
-    number, object_lines, parse_path, parse_time, unescape, validate_time, write_path, write_time,
+    number, object_lines, parse_metadata_path, parse_time, unescape, validate_time, write_path,
+    write_time,
 };
 
 const HEADER: &str = "dirt-observations 1";
@@ -88,7 +89,7 @@ pub fn decode_observations(text: &str) -> Result<Observations, DecodeError> {
         "birth-times ",
         "birth ",
         Kind::EntryOrder,
-        |path, time| Ok((parse_path(path)?, parse_time(time)?)),
+        |path, time| Ok((parse_metadata_path(path)?, parse_time(time)?)),
     )?;
     if let Some((line, index)) = lines.next() {
         return at_line(index, checked_line(Some(line)).and(Err(Kind::Field)));

@@ -211,6 +211,22 @@ impl Repository {
             .map(|(record, _, _)| record)
     }
 
+    pub(crate) fn check_restore_compatibility(&self, key: Key) -> Result<(), Error> {
+        let pair = self.pair(key)?.required()?;
+        let (record, meta, _) = self.checked_commit(key, &pair.complete, true)?;
+        if self.verify_record(key, &pair.record)? != record {
+            return Err(Error::Corruption("record pair"));
+        }
+        let filesystem = self.object("blob", require(&meta, "filesystem", &Kind::Blob)?)?;
+        let capture = record
+            .capture()
+            .map(|_| self.object("blob", require(&meta, "capture", &Kind::Blob)?))
+            .transpose()?;
+        let checked = level2::validate_objects(&record, filesystem, capture)
+            .map_err(|_| Error::Corruption("invalid capture metadata"))?;
+        dirt_backend::materialize::check_compatibility(&checked).map_err(Error::RestoreTree)
+    }
+
     pub(crate) fn verify_complete(
         &self,
         key: Key,

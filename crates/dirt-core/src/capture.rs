@@ -208,10 +208,13 @@ fn validate_observations(
     let entries = manifest.entries();
     if let ObservationTable::Supported(times) = &observations.birth_times {
         for path in times.keys() {
-            if entries
-                .binary_search_by(|entry| entry.path.cmp(path))
-                .is_err()
-            {
+            if if path.is_root() {
+                manifest.root().is_none()
+            } else {
+                entries
+                    .binary_search_by(|entry| entry.path.cmp(path))
+                    .is_err()
+            } {
                 return Err(CaptureError::UnknownBirthTimePath(path.clone()));
             }
         }
@@ -219,7 +222,7 @@ fn validate_observations(
 
     let mut users = recorded_ids(&observations.users);
     let mut groups = recorded_ids(&observations.groups);
-    for entry in entries {
+    for entry in manifest.all_entries() {
         if users.is_empty() && groups.is_empty() {
             break;
         }

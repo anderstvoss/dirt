@@ -1,4 +1,4 @@
-//! Validated, I/O-free filesystem manifests. The root directory is implicit.
+//! Validated, I/O-free filesystem manifests. The root directory may carry metadata.
 //!
 //! A manifest is capture data and stays outside the capture record, which
 //! refers to the captured state by digest only.
@@ -6,11 +6,12 @@
 use std::{collections::BTreeMap, fmt};
 
 use crate::{
+    attribute::{Attribute, AttributeKey, Value},
     digest::ContentDigest,
     encoding::{write_path, write_path_component},
 };
 
-/// Nonempty path ordered lexicographically by raw bytes within each component.
+/// Root or a relative path ordered lexicographically by raw bytes within each component.
 ///
 /// A parent sorts before its descendants. For example, `a` sorts before
 /// `a/b`, which sorts before `a-b`. Bytewise sorting of slash-joined paths
@@ -53,6 +54,17 @@ impl fmt::Display for PathError {
 impl std::error::Error for PathError {}
 
 impl EntryPath {
+    /// The capture root as a metadata path.
+    #[must_use]
+    pub fn root() -> Self {
+        Self(Vec::new())
+    }
+
+    #[must_use]
+    pub fn is_root(&self) -> bool {
+        self.0.is_empty()
+    }
+
     /// Creates an entry path without interpreting component encoding.
     ///
     /// # Errors
@@ -162,6 +174,7 @@ pub struct EntryMetadata {
     pub mtime: Option<ModificationTime>,
     pub xattrs: Option<BTreeMap<Vec<u8>, Vec<u8>>>,
     pub hardlink_group: Option<HardlinkGroup>,
+    pub extended: BTreeMap<AttributeKey, Attribute>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -187,6 +200,11 @@ pub enum ManifestError {
         kind: UnsupportedKind,
     },
     InvalidDeviceNumber(EntryPath),
+    InvalidRootKind(EntryPath),
+    InvalidAttribute {
+        path: EntryPath,
+        key: AttributeKey,
+    },
     HardlinkOnNonRegularFile(EntryPath),
     InconsistentHardlinkGroup {
         first: EntryPath,
@@ -211,6 +229,10 @@ impl fmt::Display for ManifestError {
                 output,
                 "entry {path} has a device number outside the Linux range"
             ),
+            Self::InvalidRootKind(path) => write!(output, "root {path} must be a directory"),
+            Self::InvalidAttribute { path, key } => {
+                write!(output, "invalid attribute {} on {path}", key.as_str())
+            }
             Self::HardlinkOnNonRegularFile(path) => {
                 write!(output, "hardlink group on non-regular entry {path}")
             }
@@ -228,10 +250,38 @@ impl std::error::Error for ManifestError {}
 /// The plaintext encoding will use this order.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Manifest {
+    root: Option<Entry>,
     entries: Vec<Entry>,
 }
 
 impl Manifest {
+    #[must_use]
+    pub fn root(&self) -> Option<&Entry> {
+        self.root.as_ref()
+    }
+
+    pub fn all_entries(&self) -> impl Iterator<Item = &Entry> {
+        self.root.iter().chain(&self.entries)
+    }
+
+    /// Primary file content and referenced extended attribute payloads.
+    pub fn payloads(&self) -> impl Iterator<Item = (&ContentDigest, u64)> {
+        self.all_entries().flat_map(|entry| {
+            let content = match &entry.kind {
+                EntryKind::RegularFile { size, digest } => Some((digest, *size)),
+                _ => None,
+            };
+            content
+                .into_iter()
+                .chain(entry.metadata.extended.values().filter_map(|attribute| {
+                    match &attribute.value {
+                        Value::Payload { size, digest } => Some((digest, *size)),
+                        Value::Inline(_) => None,
+                    }
+                }))
+        })
+    }
+
     #[must_use]
     pub fn entries(&self) -> &[Entry] {
         &self.entries
@@ -268,6 +318,19 @@ impl ManifestBuilder {
         let mut hardlinks = BTreeMap::new();
         for entry in entries.iter() {
             let path = &entry.path;
+            if path.is_root() && entry.kind != EntryKind::Directory {
+                return Err(ManifestError::InvalidRootKind(path.clone()));
+            }
+            for (key, attribute) in &entry.metadata.extended {
+                if let Some(row) = key.registration()
+                    && !row.accepts(attribute, &entry.kind)
+                {
+                    return Err(ManifestError::InvalidAttribute {
+                        path: path.clone(),
+                        key: key.clone(),
+                    });
+                }
+            }
             if let EntryKind::Unsupported(kind) = entry.kind {
                 return Err(ManifestError::UnsupportedKind {
                     path: path.clone(),
@@ -279,7 +342,7 @@ impl ManifestBuilder {
             {
                 return Err(ManifestError::InvalidDeviceNumber(path.clone()));
             }
-            let (_, parent) = path.name_and_parent();
+            let parent = path.0.split_last().map_or(&[][..], |(_, parent)| parent);
             if !parent.is_empty() {
                 match entries.binary_search_by(|entry| entry.path.components().cmp(parent)) {
                     Ok(index) if entries[index].kind == EntryKind::Directory => {}
@@ -314,7 +377,12 @@ impl ManifestBuilder {
                 metadata.check(path, &entry.metadata)?;
             }
         }
+        let root = entries
+            .first()
+            .is_some_and(|entry| entry.path.is_root())
+            .then(|| entries.remove(0));
         Ok(Manifest {
+            root,
             entries: self.entries,
         })
     }
@@ -328,6 +396,7 @@ struct HardlinkMetadata<'a> {
     owner: Observation<'a, Ownership>,
     mtime: Observation<'a, ModificationTime>,
     xattrs: Observation<'a, BTreeMap<Vec<u8>, Vec<u8>>>,
+    extended: BTreeMap<&'a AttributeKey, Observation<'a, Attribute>>,
 }
 
 impl<'a> HardlinkMetadata<'a> {
@@ -339,7 +408,11 @@ impl<'a> HardlinkMetadata<'a> {
         check_observation(&mut self.mode, path, metadata.mode.as_ref())?;
         check_observation(&mut self.owner, path, metadata.owner.as_ref())?;
         check_observation(&mut self.mtime, path, metadata.mtime.as_ref())?;
-        check_observation(&mut self.xattrs, path, metadata.xattrs.as_ref())
+        check_observation(&mut self.xattrs, path, metadata.xattrs.as_ref())?;
+        for (key, attribute) in &metadata.extended {
+            check_observation(self.extended.entry(key).or_default(), path, Some(attribute))?;
+        }
+        Ok(())
     }
 }
 

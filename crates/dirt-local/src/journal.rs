@@ -80,6 +80,50 @@ fn envelope(payload: &RecoveryPayload, restore: bool) -> String {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct RootReplacement {
+    pub(super) original: (u64, u64),
+    pub(super) staged: (u64, u64),
+    pub(super) manifest: String,
+}
+
+impl RootReplacement {
+    fn encode(&self) -> String {
+        format!(
+            "{},{},{},{},{}",
+            self.original.0,
+            self.original.1,
+            self.staged.0,
+            self.staged.1,
+            hex(self.manifest.as_bytes())
+        )
+    }
+
+    fn decode(encoded: &str) -> Option<Self> {
+        let fields: Vec<_> = encoded.split(',').collect();
+        let [old_dev, old_ino, new_dev, new_ino, bytes] = fields.as_slice() else {
+            return None;
+        };
+        let manifest = String::from_utf8(unhex(bytes)?).ok()?;
+        let decoded = dirt_core::encoding::decode_manifest(&manifest).ok()?;
+        let root = decoded.root()?;
+        if !decoded.entries().is_empty()
+            || root.metadata.mode.is_none()
+            || root.metadata.owner.is_none()
+            || root.metadata.mtime.is_none()
+            || root.metadata.xattrs.is_none()
+            || !root.metadata.extended.is_empty()
+        {
+            return None;
+        }
+        Some(Self {
+            original: (old_dev.parse().ok()?, old_ino.parse().ok()?),
+            staged: (new_dev.parse().ok()?, new_ino.parse().ok()?),
+            manifest,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Phase {
     Intent,
     Acquiring(String),
@@ -94,7 +138,7 @@ pub(crate) enum Phase {
     Native(Checkpoint),
     Restored,
     RestoreSealed(SealDigest),
-    Materialized(BTreeSet<EntryPath>),
+    Materialized(BTreeSet<EntryPath>, Option<RootReplacement>),
     Moved,
     RolledBack,
     RestoreAborting,
@@ -122,13 +166,21 @@ impl Phase {
             Self::Native(point) => (point.name(), Borrowed(point.detail())),
             Self::RestoreSealed(digest) => ("restore-sealed", digest.to_string().into()),
             Self::Restored => ("restored", Borrowed("-")),
-            Self::Materialized(paths) if paths.is_empty() => ("materialized", Borrowed("-")),
-            Self::Materialized(paths) => {
-                let paths = paths
-                    .iter()
-                    .map(|path| hex(&path.components().join(&b'/')))
-                    .collect::<Vec<_>>();
-                ("materialized", paths.join(",").into())
+            Self::Materialized(paths, root) => {
+                let paths = if paths.is_empty() {
+                    "-".into()
+                } else {
+                    paths
+                        .iter()
+                        .map(|path| hex(&path.components().join(&b'/')))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                };
+                let detail = root.as_ref().map_or_else(
+                    || paths.clone(),
+                    |root| format!("{paths}/{}", root.encode()),
+                );
+                ("materialized", detail.into())
             }
             Self::Moved => ("moved", Borrowed("-")),
             Self::RolledBack => ("rolled-back", Borrowed("-")),
@@ -155,22 +207,30 @@ impl Phase {
             ("store-published", "-") => Self::StorePublished,
             ("restore-sealed", digest) => Self::RestoreSealed(digest.parse().ok()?),
             ("restored", "-") => Self::Restored,
-            ("materialized", "-") => Self::Materialized(BTreeSet::new()),
-            ("materialized", paths) => Self::Materialized(
-                paths
-                    .split(',')
-                    .map(|path| {
-                        let bytes = unhex(path)?;
-                        EntryPath::new(
-                            bytes
-                                .split(|byte| *byte == b'/')
-                                .map(<[u8]>::to_vec)
-                                .collect(),
-                        )
-                        .ok()
-                    })
-                    .collect::<Option<_>>()?,
-            ),
+            ("materialized", detail) => {
+                let (paths, root) = match detail.split_once('/') {
+                    Some((paths, root)) => (paths, Some(RootReplacement::decode(root)?)),
+                    None => (detail, None),
+                };
+                let denied = if paths == "-" {
+                    BTreeSet::new()
+                } else {
+                    paths
+                        .split(',')
+                        .map(|path| {
+                            let bytes = unhex(path)?;
+                            EntryPath::new(
+                                bytes
+                                    .split(|byte| *byte == b'/')
+                                    .map(<[u8]>::to_vec)
+                                    .collect(),
+                            )
+                            .ok()
+                        })
+                        .collect::<Option<_>>()?
+                };
+                Self::Materialized(denied, root)
+            }
             ("moved", "-") => Self::Moved,
             ("rolled-back", "-") => Self::RolledBack,
             ("restore-aborting", "-") => Self::RestoreAborting,
@@ -238,7 +298,14 @@ impl Operation {
 
     pub(super) fn denied_devices(&self) -> Option<&BTreeSet<EntryPath>> {
         self.phases.iter().find_map(|phase| match phase {
-            Phase::Materialized(paths) => Some(paths),
+            Phase::Materialized(paths, _) => Some(paths),
+            _ => None,
+        })
+    }
+
+    pub(super) fn root_replacement(&self) -> Option<&RootReplacement> {
+        self.phases.iter().find_map(|phase| match phase {
+            Phase::Materialized(_, root) => root.as_ref(),
             _ => None,
         })
     }
@@ -297,11 +364,11 @@ impl Operation {
             self::Intent::Restore { .. } => matches!(
                 (self.phase(), next),
                 (Intent, Restored | RestoreSealed(_))
-                    | (Restored | RestoreSealed(_), Materialized(_))
-                    | (Materialized(_), Moved)
+                    | (Restored | RestoreSealed(_), Materialized(..))
+                    | (Materialized(..), Moved)
                     | (Moved, Done)
                     | (
-                        Intent | Restored | RestoreSealed(_) | Materialized(_),
+                        Intent | Restored | RestoreSealed(_) | Materialized(..),
                         RestoreAborting
                     )
                     | (RestoreAborting, Cancelled)

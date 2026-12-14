@@ -146,6 +146,7 @@ impl Lab {
                         nanoseconds: u32::try_from(meta.mtime_nsec()).unwrap(),
                     }),
                     xattrs: None,
+                    extended: std::collections::BTreeMap::new(),
                     hardlink_group: (name == raw_file || name == "hardlink")
                         .then(|| HardlinkGroup(b"pair".to_vec())),
                 },
@@ -298,12 +299,11 @@ fn publish_list_restore_round_trip() {
     );
     let destination = lab.root.join("destination");
     fs::create_dir(&destination).unwrap();
-    assert!(
-        adapter
+    assert_legacy_tree_match(
+        &adapter
             .restore_capture(record.id(), &destination)
             .unwrap()
-            .value
-            .is_match()
+            .value,
     );
     assert_eq!(fs::read(destination.join("hardlink")).unwrap(), b"file\r\n");
     assert!(destination.join("empty").is_dir());
@@ -633,7 +633,7 @@ fn restore_reapplies_manifest_mode_after_a_successful_chown() {
         .restore_capture(record.id(), &destination)
         .unwrap()
         .value;
-    assert!(report.is_match());
+    assert_legacy_tree_match(&report);
     let restored = fs::metadata(destination.join("file")).unwrap();
     assert_eq!(
         (restored.uid(), restored.gid()),
@@ -678,12 +678,11 @@ fn foreign_group_round_trips_on_a_non_root_capture() {
         )
         .unwrap();
     let destination = lab.root.join("destination");
-    assert!(
-        adapter
+    assert_legacy_tree_match(
+        &adapter
             .restore_capture(record.id(), &destination)
             .unwrap()
-            .value
-            .is_match()
+            .value,
     );
     assert_eq!(
         fs::metadata(destination.join("file")).unwrap().gid(),
@@ -939,7 +938,7 @@ fn read_only_file_and_directory_round_trip_with_xattrs() {
         .restore_capture(capture.id(), &destination)
         .unwrap()
         .value;
-    assert!(report.is_match(), "{report:?}");
+    assert_legacy_tree_match(&report);
     assert_eq!(
         observed_metadata(&destination.join("folder")),
         folder_metadata
@@ -1010,7 +1009,7 @@ fn manifest_round_trips_raw_xattr_names_and_named_acls() {
         .restore_capture(record.id(), &destination)
         .unwrap()
         .value;
-    assert!(report.is_match());
+    assert_legacy_tree_match(&report);
     let actual_file = observed_metadata(&destination.join("folder/file"));
     let actual_dir = observed_metadata(&destination.join("folder"));
     assert_eq!(actual_file.mode, Some(0o450));
@@ -1131,12 +1130,11 @@ fn privileged_xattr_round_trip(name: &[u8], fixture: impl FnOnce(&Path) -> Vec<u
         )
         .unwrap();
     let destination = lab.root.join("destination");
-    assert!(
-        adapter
+    assert_legacy_tree_match(
+        &adapter
             .restore_capture(record.id(), &destination)
             .unwrap()
-            .value
-            .is_match()
+            .value,
     );
     let restored = observed_metadata(&destination.join("file"));
     assert_eq!(restored.xattrs.unwrap().get(name), Some(&value));
@@ -1226,7 +1224,7 @@ fn device_denial_is_reported_by_restic_and_python_recovery() {
     successful(Command::new("mkfifo").arg(source.join("fifo")));
     let capture = scanned(&source);
     let mut builder = ManifestBuilder::default();
-    for entry in capture.manifest.entries() {
+    for entry in capture.manifest.all_entries() {
         builder.push(entry.clone());
     }
     let device = EntryPath::new(vec![b"device node".to_vec()]).unwrap();
@@ -1641,12 +1639,11 @@ fn sparse_zero_runs_survive_blob_restore_and_materialization() {
         )
         .unwrap();
     let destination = lab.root.join("destination");
-    assert!(
-        adapter
+    assert_legacy_tree_match(
+        &adapter
             .restore_capture(capture.id(), &destination)
             .unwrap()
-            .value
-            .is_match()
+            .value,
     );
     let restored = destination.join("zero-run");
     assert_eq!(fs::read(&restored).unwrap(), contents);
@@ -1808,4 +1805,19 @@ fn require_or_skip(requirement: &str, reason: &str) {
         "required {requirement}: {reason}"
     );
     eprintln!("skipped {reason}");
+}
+
+fn assert_legacy_tree_match(report: &dirt_backend::FidelityReport) {
+    use dirt_backend::verify_tree::{Difference, Field};
+    assert!(
+        report.tree_checked && report.differences.is_empty(),
+        "{report:?}"
+    );
+    assert_eq!(
+        report.unverified,
+        [Difference {
+            path: EntryPath::root(),
+            field: Field::RootMetadata
+        }]
+    );
 }

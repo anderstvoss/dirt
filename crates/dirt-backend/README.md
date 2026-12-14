@@ -45,3 +45,7 @@ extent limitations.
 
 See the [architecture dependency diagram](../../ARCHITECTURE.md#local-operations-and-recovery)
 and the [coordinator guide](../dirt-local/README.md).
+
+Attribute payload references pass through the same layout and seal checks as
+file content. Restore refuses unsupported critical attributes and reports
+unknown ancillary attributes and legacy root coverage as unverified.

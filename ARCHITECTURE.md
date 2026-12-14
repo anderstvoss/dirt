@@ -125,7 +125,10 @@ fresh view and private spool under the original capture ID and time. The
 scanner hashes and spools from one read. Restic verifies that spool against
 the manifest and publishes from it. Git consumes the same spool. The scanner records the successful
 attempt's times, number of attempts, declared exclusions and limits in
-`provenance`. The in-memory report also holds failed attempts and diagnostics.
+`provenance`. The in-memory report also holds failed attempts and diagnostics. The Linux
+scanner captures the pinned root's mode, numeric ownership, nanosecond mtime,
+xattrs and ACLs in the optional manifest root row. Its birth time is an
+observation keyed by `/` when the filesystem supplies it.
 
 A capture record stores the UTC reservation time registered at intent. A
 retry keeps that time. Provenance records the accepted acquisition interval.
@@ -211,7 +214,13 @@ The coordinator binds those objects to a restore seal before materializing
 from the manifest, verifying the tree and installing it atomically. Installation defaults to an absent destination and
 requires explicit permission to replace an empty directory. Recovery records
 the move before verifying the installed tree and reports any device creation
-denials recorded during staging. Linux ext4 conformance tests exercise both
+denials recorded during staging. By default the coordinator applies the
+captured root after applying descendant metadata, then verifies root attributes
+through a descriptor. `PreserveEmptyRoot` carries forward an existing empty
+target's attributes. The coordinator pins that inode and journals the selected
+attributes and both inode identities before exchanging the roots. It checks
+the displaced directory before removal and verifies the installed root during
+recovery. Linux ext4 conformance tests exercise both
 adapters through process aborts before and after installation.
 
 `FidelityReport` carries independent repository integrity, byte fidelity,
@@ -224,10 +233,15 @@ kinds, modes, ownership, mtimes, xattrs (including Linux ACLs), hardlinks
 and special objects. A denied device is a named filesystem difference even
 when ordinary file bytes match. Acquisition coverage records exclusions and
 declared limits, including skipped sockets. A missing provenance section
-leaves acquisition coverage unverified. The v1 implicit root has no captured
-attributes, and sparse maps remain a declared acquisition limit. The
-existing target-tree verdict and installation policy derive from the same
-per-entry evidence.
+leaves acquisition coverage unverified. A legacy implicit root reports
+unverified root metadata. The filesystem report names any fields that differ
+because the caller preserved an existing root. The manifest's typed attributes
+and root row belong to full-state identity. Content-tree identity keeps the
+primary byte streams and ordinary entry structure. Git and Restic carry
+attribute payload references through the existing digest-sharded layout and
+seal. The reader refuses unsupported critical attributes before staging and
+reports unknown ancillary attributes as unverified by entry and key.
+Sparse maps remain a declared acquisition limit pending #81.
 
 ## Future synchronization and availability
 
