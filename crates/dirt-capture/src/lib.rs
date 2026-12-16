@@ -139,4 +139,17 @@ pub trait SourceEntry {
         before: &Stamp,
         consume: &mut dyn FnMut(&mut dyn Read) -> io::Result<()>,
     ) -> Result<(), PlatformError>;
+
+    /// Streams the payload and returns the observed logical data ranges, or
+    /// `None` when this provider cannot observe them.
+    ///
+    /// # Errors
+    /// Fails when required content cannot be read or the inode changes.
+    fn stream_with_data_ranges(
+        &self,
+        before: &Stamp,
+        consume: &mut dyn FnMut(&mut dyn Read) -> io::Result<()>,
+    ) -> Result<Option<Vec<std::ops::Range<u64>>>, PlatformError> {
+        self.stream(before, consume).map(|()| None)
+    }
 }

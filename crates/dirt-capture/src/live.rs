@@ -90,4 +90,12 @@ impl SourceEntry for Node {
     ) -> Result<(), PlatformError> {
         self.stream(before, consume)
     }
+
+    fn stream_with_data_ranges(
+        &self,
+        before: &Stamp,
+        consume: &mut dyn FnMut(&mut dyn Read) -> io::Result<()>,
+    ) -> Result<Option<Vec<std::ops::Range<u64>>>, PlatformError> {
+        self.stream_with_data_ranges(before, consume)
+    }
 }

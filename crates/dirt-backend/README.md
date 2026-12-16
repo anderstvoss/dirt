@@ -49,3 +49,8 @@ and the [coordinator guide](../dirt-local/README.md).
 Attribute payload references pass through the same layout and seal checks as
 file content. Restore refuses unsupported critical attributes and reports
 unknown ancillary attributes and legacy root coverage as unverified.
+The materializer writes recorded `linux.data` ranges by default and
+verifies target allocation independently of file bytes. It reports
+different maps as degraded and unavailable maps as unverified, with the
+entry path. `SparsePolicy::Dense` opts into writing all bytes of mapped
+files without changing the logical capture.

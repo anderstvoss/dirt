@@ -227,7 +227,7 @@ fn assert_observations(
         );
     }
     assert!(
-        capture
+        !capture
             .report
             .limits
             .contains(&DeclaredLimit::SparseExtentLayout)
@@ -446,6 +446,8 @@ enum Inject {
     WatchUnavailable,
     Coalesced,
     MissingStream,
+    SparseUnsupported,
+    BetweenMapAndRead,
 }
 
 type Hook<'a> = &'a dyn Fn(usize, &[u8]);
@@ -610,16 +612,35 @@ impl SourceEntry for InstrumentedNode<'_> {
         before: &Stamp,
         consume: &mut dyn FnMut(&mut dyn Read) -> io::Result<()>,
     ) -> Result<(), PlatformError> {
+        self.stream_with_data_ranges(before, consume).map(|_| ())
+    }
+
+    fn stream_with_data_ranges(
+        &self,
+        before: &Stamp,
+        consume: &mut dyn FnMut(&mut dyn Read) -> io::Result<()>,
+    ) -> Result<Option<Vec<std::ops::Range<u64>>>, PlatformError> {
         if matches!(self.inject, Inject::MissingStream) {
-            return Ok(());
+            return Ok(None);
         }
-        if self.name == b"a" && matches!(self.inject, Inject::Coalesced) {
-            self.node.stream(&self.node.stamp()?, consume)?;
+        if matches!(self.inject, Inject::BetweenMapAndRead) {
+            return self.node.stream_with_data_ranges(before, &mut |reader| {
+                (self.hook)(self.attempt, &self.name);
+                consume(reader)
+            });
+        }
+        let map = if self.name == b"a" && matches!(self.inject, Inject::Coalesced) {
+            self.node
+                .stream_with_data_ranges(&self.node.stamp()?, consume)?
         } else {
-            self.node.stream(before, consume)?;
-        }
+            self.node.stream_with_data_ranges(before, consume)?
+        };
         (self.hook)(self.attempt, &self.name);
-        Ok(())
+        Ok(if matches!(self.inject, Inject::SparseUnsupported) {
+            None
+        } else {
+            map
+        })
     }
 }
 
@@ -1141,4 +1162,108 @@ fn missing_required_xattr_verification_reports_partial_state() {
     assert!(root.path.is_root());
     assert_eq!(file.field, VerifiedField::Xattrs);
     assert_eq!(file.path, manifest.entries()[0].path);
+}
+
+fn sparse_file(path: &Path, size: u64, offsets: &[u64]) {
+    use std::os::unix::fs::FileExt as _;
+    let file = File::create(path).unwrap();
+    file.set_len(size).unwrap();
+    for offset in offsets {
+        file.write_all_at(&[42; 4096], *offset).unwrap();
+    }
+    file.sync_all().unwrap();
+}
+
+#[test]
+fn captures_canonical_sparse_maps_and_keeps_dense_files_unchanged() {
+    type SparseCase = (&'static str, u64, &'static [u64], Option<&'static [u8]>);
+    let lab = Lab::new();
+    let cases: &[SparseCase] = &[
+        ("all-hole", 16384, &[], Some(b"")),
+        ("leading", 8192, &[4096], Some(b"4096+4096")),
+        ("trailing", 8192, &[0], Some(b"0+4096")),
+        (
+            "multiple",
+            24576,
+            &[4096, 8192, 16384],
+            Some(b"4096+8192,16384+4096"),
+        ),
+        ("dense", 8192, &[0, 4096], None),
+        ("empty", 0, &[], None),
+    ];
+    for (name, size, offsets, _) in cases {
+        sparse_file(&lab.source.join(name), *size, offsets);
+    }
+    fs::hard_link(lab.source.join("multiple"), lab.source.join("alias")).unwrap();
+    let captured = lab.scan(&Options::default()).unwrap();
+    let entry = |name: &str| {
+        captured
+            .manifest
+            .entries()
+            .iter()
+            .find(|entry| entry.path.components()[0] == name.as_bytes())
+            .unwrap()
+    };
+    let key = dirt_core::attribute::AttributeKey::new(dirt_core::attribute::LINUX_DATA).unwrap();
+    for (name, _, _, expected) in cases {
+        let value = entry(name).metadata.extended.get(&key);
+        assert_eq!(
+            value.map(|attr| &attr.value),
+            expected
+                .map(|v| dirt_core::attribute::Value::Inline(v.to_vec()))
+                .as_ref(),
+            "{name}"
+        );
+    }
+    assert_eq!(entry("alias").metadata, entry("multiple").metadata);
+    assert!(
+        !captured
+            .provenance
+            .limits
+            .contains(&DeclaredLimit::SparseExtentLayout)
+    );
+}
+
+#[test]
+fn rejects_mutation_between_sparse_map_and_payload_read() {
+    use std::os::unix::fs::FileExt as _;
+    let lab = Lab::new();
+    let path = lab.source.join("sparse");
+    sparse_file(&path, 16384, &[0]);
+    let mutate = |_, name: &[u8]| {
+        assert_eq!(name, b"sparse");
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.write_all_at(&[0; 4096], 8192).unwrap();
+        file.sync_all().unwrap();
+    };
+    let result = lab.with(
+        &inject(Inject::BetweenMapAndRead, &mutate),
+        &Options::default(),
+        &Samples::default(),
+    );
+    assert!(matches!(
+        result,
+        Err(ScanError::Failed { reason: FailedCapture::Mutated { paths }, .. })
+            if paths.contains(&vec![b"sparse".to_vec()])
+    ));
+}
+
+#[test]
+fn unsupported_extent_query_reports_coverage_without_guessing() {
+    let lab = Lab::new();
+    sparse_file(&lab.source.join("sparse"), 16384, &[8192]);
+    let result = lab
+        .with(
+            &inject(Inject::SparseUnsupported, &|_, _| {}),
+            &Options::default(),
+            &Samples::default(),
+        )
+        .unwrap();
+    assert!(result.manifest.entries()[0].metadata.extended.is_empty());
+    assert!(
+        result
+            .provenance
+            .limits
+            .contains(&DeclaredLimit::SparseExtentLayout)
+    );
 }

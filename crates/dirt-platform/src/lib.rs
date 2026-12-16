@@ -22,6 +22,8 @@ mod linux;
 pub mod materialize;
 mod names;
 pub mod source;
+#[cfg(target_os = "linux")]
+pub mod sparse;
 
 pub use clock::{CaptureStart, Clock, OsClock};
 #[cfg(target_os = "linux")]

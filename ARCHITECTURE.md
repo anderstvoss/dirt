@@ -1,6 +1,6 @@
 # Dirt architecture
 
-Dirt (DIrectory Revision Tree) captures, preserves and restores opaque filesystem states independently of storage backend. The first buildout is local-only Rust on Linux/Windows x86-64 and ARM64 and macOS ARM64. Restic and Git native executables are the initial engines. This document records owner directions and provisional contracts and identifies implemented capabilities. See [decision register](docs/planning/OPEN_DECISIONS.md), [roadmap](docs/planning/ROADMAP.md) and [experiment registry](docs/experiments/EXPERIMENT_PLAN.md). Latest issue decisions supersede earlier recovered requirements.
+Dirt (DIrectory Revision Tree) captures, preserves and restores opaque filesystem states independently of storage backend. The first buildout is Linux-first Rust, exercised on x86-64 and ARM64. Native Windows (x86-64 and ARM64) and macOS (ARM64) filesystem support is tracked in [#45](https://github.com/anderstvoss/dirt/issues/45). Restic and Git native executables are the initial engines. This document records owner directions and provisional contracts and identifies implemented capabilities. See [decision register](docs/planning/OPEN_DECISIONS.md), [roadmap](docs/planning/ROADMAP.md) and [experiment registry](docs/experiments/EXPERIMENT_PLAN.md). Latest issue decisions supersede earlier recovered requirements.
 
 ## Scope and non-goals
 
@@ -12,7 +12,7 @@ Expose composable capabilities, not fixed lifecycle types: dataset create/import
 
 - A dataset is a stable namespace for an immutable revision DAG; multiple roots and parent vectors are representable from inception. Ordinary capture records the checked-out base as parent; capturing an earlier base creates a branch. Missing parents remain unresolved IDs, never fabricated roots or rewritten ancestry.
 - A capture is an immutable historical event with an ID, ancestry, source context, filesystem state identity and provenance. The provisional identity model uses [random UUIDv4 for capture IDs](https://github.com/anderstvoss/dirt/issues/51#decisions-owner-2026-12-10), generated dataset UUIDs, versioned independent content and state digests, and persistent instance/repository/workspace IDs (#14). Identical states may have distinct capture IDs. Native Git OIDs and Restic snapshot IDs are locators, not identity.
-- The filesystem state is the actual organization of entries, exact opaque binary file bytes and supported filesystem metadata, not a synthetic directory or archive. The manifest is a candidate canonical description; its serialization, hashing and metadata coverage are to be tested. Do not embed changing provenance in file bytes. Distinguish content digest, content-tree digest, full state digest and capture identity. Replication/encoding changes do not mutate state or historical records.
+- The filesystem state is the actual organization of entries, exact opaque binary file bytes and supported filesystem metadata, not a synthetic directory or archive. The manifest has a strict versioned plaintext encoding, checked with digest vectors and Linux end-to-end fixtures. The supported metadata envelope depends on the profile. Do not embed changing provenance in file bytes. Distinguish content digest, content-tree digest, full state digest and capture identity. Replication/encoding changes do not mutate state or historical records.
 - A complete capture is the minimum durable placement and replication unit. It includes file data, the `filesystem` part with `entries` and optional `observations`, and capture metadata consisting of the record and optional `capture` part with `provenance`. Backends reconstruct each canonical UTF-8 section from a bundle or from individual section objects. Every capture publishes its own complete set of logical objects. Physical deduplication belongs to the backend. The separate record supports history catalog rebuild and tree-only sync. See the [canonical encoding specification](docs/spec/ENCODING.md).
 - A workspace is an optional materialized directory with a base capture. Multiple workspaces may diverge; backup-only instances need no workspace. Release/unmaterialize safely, with explicit dirty-state capture/discard and lease protection. The pending (+) node is a workspace's prospective capture, not a historical event. Full ephemeral/persistent checkouts first; future virtual mounts/lazy writable views deferred.
 
@@ -29,8 +29,8 @@ The Linux Restic adapter implements the level-2 paired layout approved in
 store the record, its sidecar, the `filesystem` bundle, the optional
 `capture` bundle, and the recovery README under `/meta`. A verified record
 snapshot marks publication. The local metadata store writes the same logical
-parts and record under each capture ID. Both use independent
-native host tokens and mirror the record's capture time. Reads cross-check
+parts and record under each capture ID. The complete and record snapshots use independent
+native host tokens and mirror the record's capture reservation time. Reads cross-check
 the native representation against the logical objects, and a caller-owned
 local index detects deleted publications. Restore materializes a verified
 manifest into an explicit destination using the platform crate. Decision 19
@@ -62,7 +62,10 @@ payload byte. The placement query checks installed local payload and the
 native pair in each registered repository. It reports native inventory
 presence separately from full repository verification and journal completion.
 A record-only catalog entry or a native record marker whose complete object
-is missing does not satisfy placement.
+is missing does not satisfy placement. Capture retains a permanent local
+payload today. The pending-data contract, remote-only capture demonstration,
+local eviction and multi-destination thresholds are deferred to the 2/3
+review. Storage-only and record-only roles remain design targets.
 
 ### Measured staging on arm64 ext4
 
@@ -111,6 +114,11 @@ Post-split storage roles and sample counts
 | Restic publish | 0.16 | 256.14 | 295.73 | 295.73 | 256.02 | 256.34 | 0.16 | 261.4 | 8061 |
 | Restic restore | 0.16 | 256.02 | 256.14 | 300.33 | 256.02 | 256.34 | 0.16 | 391.7 | 11923 |
 | Restic interrupted publish replay | 0.16 | 0.02 | 301.32 | 301.32 | 256.02 | 256.34 | 0.16 | 231.1 | 7030 |
+
+The sparse rerun adds one 64 MiB logical file with two 4 KiB data runs to
+the same workload. Run the manual measurement with
+`DIRT_TEST_PEAK_SPARSE=1`. The sparse run's role peaks and elapsed times
+are tracked in [#81](https://github.com/anderstvoss/dirt/issues/81).
 
 Git releases outbound staging before verifying the complete commit and releases each extraction after its check. Direct transfer releases its source extraction before target readback. Both adapters release each verified download blob after its final copy into the materialized tree. Restic publication still checks the materialized tree before it publishes the record marker.
 
@@ -230,7 +238,7 @@ also compares the record and seal with its catalog when available. Byte
 verification compares file streams and symlink targets with the manifest's
 content identities. The filesystem check compares the represented paths,
 kinds, modes, ownership, mtimes, xattrs (including Linux ACLs), hardlinks
-and special objects. A denied device is a named filesystem difference even
+logical data-and-hole ranges, and special objects. A denied device is a named filesystem difference even
 when ordinary file bytes match. Acquisition coverage records exclusions and
 declared limits, including skipped sockets. A missing provenance section
 leaves acquisition coverage unverified. A legacy implicit root reports
@@ -241,7 +249,22 @@ primary byte streams and ordinary entry structure. Git and Restic carry
 attribute payload references through the existing digest-sharded layout and
 seal. The reader refuses unsupported critical attributes before staging and
 reports unknown ancillary attributes as unverified by entry and key.
-Sparse maps remain a declared acquisition limit pending #81.
+Linux observes regular-file allocation on the same pinned descriptor used
+for payload acquisition. The ancillary `linux.data` attribute represents
+the ranges where the filesystem reported data. It is omitted for empty files
+and when there are no observed holes. An unsupported query omits the attribute
+and adds `limit sparse-extent-layout` to acquisition provenance. A filesystem
+can conservatively report zero-filled ranges as data. Physical allocation
+addresses and fragmentation are outside the capture profile.
+
+The shared materializer writes captured data ranges into private staging,
+leaves gaps unwritten and sets the logical size. It verifies the byte digest
+and compares the observed logical map. A different map degrades filesystem
+fidelity by path. A target without extent queries reports unverified
+filesystem fidelity by path. The caller can choose `SparsePolicy::Dense`
+to write every byte of files with captured maps and receive the same
+allocation comparison. Captured and published objects remain immutable.
+Older manifests without a map have no allocation to verify.
 
 ## Future synchronization and availability
 
@@ -251,4 +274,4 @@ Only a holder updates its own inventory observations (instance/repository, captu
 
 ## Boundaries and deferred work
 
-Local core and native adapter experiments now; distributed phase later before headless stable 1.0. GUI after 1.0, temporal transfers/merges/arbitrary placement after GUI (#7); supersession is future tagging/visualization, not a core edge. IPFS architectural benchmark #12 and work-character profiles #17 are future research. External consumers own application semantics, isolation and orchestration; use generic hooks/leases without coupling dirt to consumers. See [original recovered requirements](docs/planning/ORIGINAL_REQUIREMENTS.md) for historical context.
+Workstream A consolidates the Linux capture and restore substrate. Workstream B covers workspace and product capabilities. The distributed phase precedes stable 1.0, which includes a simple GUI and CLI over a client-agnostic management boundary ([#63](https://github.com/anderstvoss/dirt/issues/63)). Temporal transfers, merges and the Multiverse Browser remain later work (#7). IPFS architectural benchmark #12 and work-character profiles #17 are future research. External consumers own application semantics, isolation and orchestration; use generic hooks/leases without coupling dirt to consumers. See [original recovered requirements](docs/planning/ORIGINAL_REQUIREMENTS.md) for historical context.

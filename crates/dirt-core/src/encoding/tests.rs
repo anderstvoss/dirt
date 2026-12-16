@@ -514,6 +514,7 @@ fn extended_vector_projections_match() {
         "attribute-unknown-critical",
         "attribute-payload",
         "attribute-order",
+        "attribute-linux-data",
     ] {
         let manifest =
             decode_manifest(&fs::read_to_string(root.join(format!("{name}.txt"))).unwrap())
@@ -533,4 +534,40 @@ fn hardlink_attributes_agree_when_both_present() {
         decode_manifest(&text).unwrap_err().reason,
         Kind::Manifest(ManifestError::InconsistentHardlinkGroup { .. })
     ));
+}
+
+#[test]
+fn linux_data_has_the_registered_class_kind_and_consistent_hardlinks() {
+    let file = "f 9 sha256:a92bfd02c450af0360dea55f99018b267c91eb4d4dbe50142135af7282c612e6";
+    for row in [
+        "a d linux.data=".to_owned(),
+        format!("a {file} !linux.data="),
+        format!(
+            "a {file} linux.data@9,sha256:a92bfd02c450af0360dea55f99018b267c91eb4d4dbe50142135af7282c612e6"
+        ),
+        "a f 0 sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 linux.data="
+            .to_owned(),
+    ] {
+        assert!(
+            matches!(
+                decode_manifest(&format!("dirt-manifest 1\n{row}\n"))
+                    .unwrap_err()
+                    .reason,
+                Kind::Manifest(ManifestError::InvalidAttribute { .. })
+            ),
+            "{row}"
+        );
+    }
+    for other in ["", " linux.data=1+2"] {
+        let text = format!(
+            "dirt-manifest 1\na {file} hardlink=pair linux.data=\nb {file} hardlink=pair{other}\n"
+        );
+        assert!(
+            matches!(
+                decode_manifest(&text).unwrap_err().reason,
+                Kind::Manifest(ManifestError::InconsistentHardlinkGroup { .. })
+            ),
+            "{other}"
+        );
+    }
 }
