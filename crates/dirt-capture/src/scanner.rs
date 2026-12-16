@@ -2,10 +2,12 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt, io,
     num::NonZeroU16,
+    ops::Range,
     path::Path,
 };
 
 use dirt_core::{
+    attribute::{Attribute, AttributeKey, Class, Value},
     digest::ContentDigest,
     graph::{CaptureRecord, CatalogError},
     hash::HashAlgorithm,
@@ -366,10 +368,7 @@ fn scan_impl(
         finished: first_attempt,
         attempts: Vec::new(),
         exclusions: options.exclusions.clone(),
-        limits: BTreeSet::from([
-            DeclaredLimit::UnsavedApplicationState,
-            DeclaredLimit::SparseExtentLayout,
-        ]),
+        limits: BTreeSet::from([DeclaredLimit::UnsavedApplicationState]),
     };
     if report.provider.consistency == crate::Consistency::LiveMutationDetected {
         report.limits.insert(DeclaredLimit::LiveDetectionGaps);
@@ -597,7 +596,7 @@ struct Files {
 struct FileGroup {
     anchor: Vec<u8>,
     members: usize,
-    digest: Option<ContentDigest>,
+    payload: Option<AcquiredPayload>,
 }
 
 impl Files {
@@ -609,7 +608,7 @@ impl Files {
                     entry.insert(FileGroup {
                         anchor: path.join(&b'/'),
                         members: 1,
-                        digest: None,
+                        payload: None,
                     });
                     required += u128::from(stamp.size);
                 }
@@ -628,13 +627,46 @@ impl Files {
         stamp: &Stamp,
         staging: &mut Staging<'_>,
         attempt: &mut Attempt,
-    ) -> Option<(ContentDigest, Option<HardlinkGroup>)> {
+    ) -> Option<(&AcquiredPayload, Option<HardlinkGroup>)> {
         let group = self.inodes.get_mut(&(stamp.device, stamp.inode))?;
-        if group.digest.is_none() {
-            group.digest = staging.read_payload(path, node, stamp, attempt);
+        if group.payload.is_none() {
+            group.payload = staging.read_payload(path, node, stamp, attempt);
         }
         let hardlink = (group.members > 1).then(|| HardlinkGroup(group.anchor.clone()));
-        Some((group.digest.clone()?, hardlink))
+        Some((group.payload.as_ref()?, hardlink))
+    }
+}
+
+struct AcquiredPayload {
+    digest: ContentDigest,
+    ranges: Option<Vec<Range<u64>>>,
+}
+
+impl AcquiredPayload {
+    fn sparse_attribute(
+        &self,
+        size: u64,
+        limits: &mut BTreeSet<DeclaredLimit>,
+    ) -> Option<Attribute> {
+        if size == 0 {
+            return None;
+        }
+        let Some(ranges) = self.ranges.as_deref() else {
+            limits.insert(DeclaredLimit::SparseExtentLayout);
+            return None;
+        };
+        if matches!(ranges, [range] if *range == (0..size)) {
+            return None;
+        }
+        let value = ranges
+            .iter()
+            .map(|range| format!("{}+{}", range.start, range.end.saturating_sub(range.start)))
+            .collect::<Vec<_>>()
+            .join(",");
+        Some(Attribute {
+            class: Class::Ancillary,
+            value: Value::Inline(value.into_bytes()),
+        })
     }
 }
 
@@ -682,7 +714,7 @@ impl Staging<'_> {
         node: &impl SourceEntry,
         stamp: &Stamp,
         attempt: &mut Attempt,
-    ) -> Option<ContentDigest> {
+    ) -> Option<AcquiredPayload> {
         if self.exhausted.is_some() {
             return None;
         }
@@ -712,7 +744,7 @@ impl Staging<'_> {
         let mut digest = None;
         let mut called = false;
         let mut write_error = None;
-        let stream = node.stream(stamp, &mut |reader| {
+        let stream = node.stream_with_data_ranges(stamp, &mut |reader| {
             if std::mem::replace(&mut called, true) {
                 digest = None;
                 return Err(io::Error::other(
@@ -732,17 +764,17 @@ impl Staging<'_> {
         if let Some(error) = write_error {
             self.io_error(path, required, available, error, attempt);
         }
-        let value = attempt.platform(path, stream).and_then(|()| {
+        let value = attempt.platform(path, stream).and_then(|ranges| {
             if digest.is_none() && !stage_failed {
                 attempt.fail(
                     path,
                     FailureKind::ProviderContract("expected one complete payload stream"),
                 );
             }
-            digest
+            digest.map(|digest| AcquiredPayload { digest, ranges })
         });
 
-        if let Some(digest) = &value {
+        if let Some(AcquiredPayload { digest, .. }) = &value {
             match (stamp.size, wrote) {
                 (0, _) => {}
                 (_, true) => {
@@ -836,6 +868,7 @@ fn collect(
             None
         }
     };
+    let mut extended = BTreeMap::new();
     let (kind, hardlink_group) = match stamp.kind {
         Kind::Directory => (EntryKind::Directory, None),
         Kind::Symlink => (
@@ -845,11 +878,14 @@ fn collect(
             None,
         ),
         Kind::File => {
-            let (digest, group) = files.payload(path, node, stamp, staging, attempt)?;
+            let (payload, group) = files.payload(path, node, stamp, staging, attempt)?;
+            if let Some(attribute) = payload.sparse_attribute(stamp.size, limits) {
+                extended.insert(AttributeKey::linux_data(), attribute);
+            }
             (
                 EntryKind::RegularFile {
                     size: stamp.size,
-                    digest,
+                    digest: payload.digest.clone(),
                 },
                 group,
             )
@@ -867,7 +903,7 @@ fn collect(
             owner: Some(stamp.owner),
             xattrs: xattrs?,
             hardlink_group,
-            ..EntryMetadata::default()
+            extended,
         },
     })
 }

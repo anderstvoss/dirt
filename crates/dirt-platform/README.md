@@ -42,7 +42,10 @@ after its directory binding changes. The symlink target comes from
 `readlinkat` with the symlink descriptor. The scanner checks the bindings
 and rejects detected changes. Required metadata includes the `statx`
 mount ID to detect same-device mount boundaries. Inotify on directories and
-multiply linked entries supplements ctime for local writes.
+multiply linked entries supplements ctime for local writes. The readable
+descriptor also supplies logical data and hole ranges through rustix
+`SEEK_DATA` and `SEEK_HOLE`. Unsupported queries return no map. The same
+stamp check covers the range query and the byte stream.
 
 Linux acquisition inspects FIFO and device metadata through pinned `O_PATH`
 handles. Materialization creates special entries with `mknodat` and applies
@@ -53,4 +56,6 @@ handle when it creates a FIFO or device.
 
 Linux materialization applies captured or explicitly selected root attributes
 after descendant metadata. Its pinned directory handle supports descriptor
-metadata checks, root identity validation and xattr reads.
+metadata checks, root identity validation and xattr reads. The shared
+restore layer uses platform range writes to create holes and range queries
+to compare the result against the captured map.

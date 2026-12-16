@@ -1,6 +1,6 @@
 # Planning reconciliation
 
-This consolidation incorporates owner decisions in issues #7–#17 as of the local-first planning review. Historical evidence and original requirements are preserved. No production behavior or new experimental result is implied.
+This historical consolidation incorporates owner decisions in issues #7–#17 as of the local-first planning review. The [Workstream A handoff](https://github.com/anderstvoss/dirt/issues/74), [architecture](../../ARCHITECTURE.md) and [roadmap](ROADMAP.md) have the later implementation decisions and current status.
 
 | Earlier conflict | Current resolution |
 | --- | --- |

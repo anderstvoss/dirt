@@ -53,6 +53,10 @@ pub enum Field {
     Target,
     Mode,
     RootMetadata,
+    /// The target reported a different logical data map from the capture.
+    SparseAllocation,
+    /// The target cannot report logical data and hole ranges.
+    SparseAllocationUnverified,
     ExtendedUnverified {
         key: String,
     },
@@ -312,7 +316,8 @@ impl FidelityReport {
         }
     }
 
-    /// A complete match or an outcome with only denied device nodes.
+    /// Accepts a complete match or the reportable differences allowed by the
+    /// coordinator, including denied devices and sparse allocation differences.
     #[must_use]
     pub fn matches_except_denied_devices(&self) -> bool {
         self.tree_checked
@@ -327,6 +332,7 @@ impl FidelityReport {
                     Field::DeviceNotRestored
                         | Field::ExtendedUnsupported { .. }
                         | Field::PreservedRoot(_)
+                        | Field::SparseAllocation
                 ) || (diff.path.is_root() && matches!(diff.field, Field::Ownership { .. }))
             })
     }
@@ -355,7 +361,8 @@ impl FidelityReport {
                 Field::Ownership { .. }
                 | Field::DeviceNotRestored
                 | Field::ExtendedUnsupported { .. }
-                | Field::PreservedRoot(_) => true,
+                | Field::PreservedRoot(_)
+                | Field::SparseAllocation => true,
                 Field::Xattr { name } | Field::XattrApplication { name, .. } => {
                     reportable.contains(&(&diff.path, name))
                 }
@@ -375,7 +382,7 @@ impl FidelityReport {
 fn reportable_unverified(field: &Field) -> bool {
     matches!(
         field,
-        Field::RootMetadata | Field::ExtendedUnverified { .. }
+        Field::RootMetadata | Field::ExtendedUnverified { .. } | Field::SparseAllocationUnverified
     )
 }
 
@@ -474,6 +481,17 @@ fn verify_kind(
         EntryKind::RegularFile { size, digest } if actual.is_file() => {
             if actual.len() != *size {
                 report.difference(&expected.path, Field::Size);
+            } else if let Some(ranges) =
+                dirt_core::attribute::linux_data(&expected.metadata.extended, *size)
+            {
+                match dirt_platform::sparse::data_ranges_at(path, *size)? {
+                    Some(observed) if observed == ranges => {}
+                    Some(_) => report.difference(&expected.path, Field::SparseAllocation),
+                    None => report.unverified.push(Difference {
+                        path: expected.path.clone(),
+                        field: Field::SparseAllocationUnverified,
+                    }),
+                }
             }
             if crate::level2::file_digest(path, &digest.0)? != digest.0 {
                 report.difference(&expected.path, Field::Digest);
@@ -711,7 +729,9 @@ fn report_preserved_root(captured: &EntryMetadata, preserved: &EntryMetadata, re
 fn report_extensions(manifest: &Manifest, report: &mut Report) {
     for entry in manifest.all_entries() {
         for (key, attribute) in &entry.metadata.extended {
-            if attribute.class == Class::Ancillary {
+            if attribute.class == Class::Ancillary
+                && key.as_str() != dirt_core::attribute::LINUX_DATA
+            {
                 if key
                     .registration()
                     .is_some_and(|row| row.validator.is_some())

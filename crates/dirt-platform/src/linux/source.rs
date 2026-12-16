@@ -393,7 +393,39 @@ impl Node {
         before: &Stamp,
         consume: &mut dyn FnMut(&mut dyn Read) -> io::Result<()>,
     ) -> Result<(), PlatformError> {
-        let content_error = |e| filesystem_error("read payload", &self.path, Field::Content, e);
+        self.read_payload(before, |file| {
+            consume(file).map_err(|error| self.payload_error(error))
+        })
+    }
+
+    /// Observes allocation and streams the bytes under one stamp check.
+    ///
+    /// # Errors
+    /// Fails on an unreadable or changed inode, an extent query error other
+    /// than lack of support, or a reader error.
+    pub fn stream_with_data_ranges(
+        &self,
+        before: &Stamp,
+        consume: &mut dyn FnMut(&mut dyn Read) -> io::Result<()>,
+    ) -> Result<Option<Vec<std::ops::Range<u64>>>, PlatformError> {
+        self.read_payload(before, |file| {
+            let ranges = crate::sparse::data_ranges(file, &self.path, before.size)?;
+            fs::seek(&*file, fs::SeekFrom::Start(0))
+                .map_err(|error| self.payload_error(error.into()))?;
+            consume(file).map_err(|error| self.payload_error(error))?;
+            Ok(ranges)
+        })
+    }
+
+    fn payload_error(&self, error: io::Error) -> PlatformError {
+        filesystem_error("read payload", &self.path, Field::Content, error)
+    }
+
+    fn read_payload<T>(
+        &self,
+        before: &Stamp,
+        consume: impl FnOnce(&mut File) -> Result<T, PlatformError>,
+    ) -> Result<T, PlatformError> {
         if before.kind != Kind::File || self.stamp()? != *before {
             return Err(PlatformError::ChangedEntry {
                 path: self.path.clone(),
@@ -405,7 +437,7 @@ impl Node {
             Mode::empty(),
         )
         .map(File::from)
-        .map_err(|e| content_error(e.into()))?;
+        .map_err(|error| self.payload_error(error.into()))?;
         let check = |file: &File| {
             if self.stamp_of(file, Field::Content)? == *before {
                 Ok(())
@@ -418,7 +450,7 @@ impl Node {
         check(&file)?;
         let result = consume(&mut file);
         check(&file)?;
-        result.map_err(content_error)
+        result
     }
 }
 
