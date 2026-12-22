@@ -71,7 +71,7 @@ Rejected inputs have codec errors and no structured digests.
 | invalid/attribute-unsorted.txt | manifest | AttributeOrder | 2 | Key order ignores the critical marker. |
 | invalid/attribute-duplicate.txt | manifest | AttributeOrder | 2 | A key occurs twice. |
 | invalid/attribute-class.txt | manifest | InvalidAttribute | 2 | Critical reserved key lacks its marker. |
-| invalid/attribute-linux-data-reserved.txt | manifest | InvalidAttribute | 2 | Dense allocation is canonically represented by omitting the key. |
+| invalid/attribute-linux-data-dense.txt | manifest | InvalidAttribute | 2 | Dense allocation is canonically represented by omitting the key. |
 | invalid/attribute-linux-data-adjacent.txt | manifest | InvalidAttribute | 2 | Adjacent ranges must be coalesced. |
 | invalid/attribute-linux-data-overlap.txt | manifest | InvalidAttribute | 2 | Ranges overlap. |
 | invalid/attribute-linux-data-unsorted.txt | manifest | InvalidAttribute | 2 | Offsets decrease. |
