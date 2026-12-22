@@ -1676,6 +1676,12 @@ fn scanner_fixture(source: &Path) -> Vec<u8> {
     let sparse = fs::File::create_new(source.join("sparse")).unwrap();
     sparse.set_len(4 * 1024 * 1024).unwrap();
     sparse.write_all_at(b"synthetic", 2 * 1024 * 1024).unwrap();
+    sparse.write_all_at(&[0; 4096], 3 * 1024 * 1024).unwrap();
+    sparse.sync_all().unwrap();
+    fs::File::create(source.join("all-hole"))
+        .unwrap()
+        .set_len(64 * 1024)
+        .unwrap();
     symlink(raw, dir.join("link")).unwrap();
     fs::set_permissions(&dir, Permissions::from_mode(0o500)).unwrap();
     let fifo = source.join("fifo");

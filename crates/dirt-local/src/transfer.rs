@@ -5,6 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub use dirt_backend::materialize::SparsePolicy;
 use dirt_backend::verify_tree::{Field, Report};
 use dirt_backend::{CaptureKey, CaptureSeal, Scope};
 use dirt_core::{
@@ -94,6 +95,32 @@ impl Local<'_> {
         policy: RestorePolicy,
         random: &dyn RandomSource,
     ) -> Result<Report, Error> {
+        self.restore_with_allocation(
+            dataset,
+            capture,
+            backend,
+            destination,
+            policy,
+            SparsePolicy::Preserve,
+            random,
+        )
+    }
+
+    /// Restores with an explicit allocation policy, independent of destination replacement.
+    ///
+    /// # Errors
+    /// Returns a destination, verification, backend or journal error.
+    #[allow(clippy::too_many_arguments)]
+    pub fn restore_with_allocation(
+        &self,
+        dataset: DatasetId,
+        capture: CaptureId,
+        backend: RepositoryId,
+        destination: &Path,
+        policy: RestorePolicy,
+        sparse: SparsePolicy,
+        random: &dyn RandomSource,
+    ) -> Result<Report, Error> {
         let destination = destination_path(destination)?;
         if policy == RestorePolicy::NoReplace {
             require_absent(&destination)?;
@@ -118,10 +145,15 @@ impl Local<'_> {
                 backend,
             },
         );
-        self.restore_from(&mut op, policy)
+        self.restore_from(&mut op, policy, sparse)
     }
 
-    fn restore_from(&self, op: &mut Operation, policy: RestorePolicy) -> Result<Report, Error> {
+    fn restore_from(
+        &self,
+        op: &mut Operation,
+        policy: RestorePolicy,
+        sparse: SparsePolicy,
+    ) -> Result<Report, Error> {
         let Intent::Restore {
             backend,
             destination,
@@ -181,22 +213,23 @@ impl Local<'_> {
         let native_seal = self.bind_restore_objects(&record, &checked)?;
         checkpoint("restored");
         self.advance(op, Phase::RestoreSealed(native_seal))?;
-        let report = dirt_backend::materialize::materialize_verified_with_root(
+        let report = dirt_backend::materialize::materialize_with_options(
             &native_metadata(&native),
             &native_data(&native),
             &record,
             &checked,
             &restore_output(&stage),
             true,
-            preserved.as_ref().map(|target| &target.metadata),
+            dirt_backend::materialize::Options {
+                preserved_root: preserved.as_ref().map(|target| &target.metadata),
+                sparse,
+            },
         )
         .map_err(|error| match error {
             dirt_backend::materialize::Error::Objects(error) => error.into(),
             dirt_backend::materialize::Error::Tree(failure) => Error::RestoreTree(failure),
         })?;
-        if !installable(&report, preserved.is_some()) {
-            return Err(Error::RestoreDifference(Box::new(report)));
-        }
+        let report = require_installable(report, preserved.is_some())?;
         durable::sync_dir(&stage)?;
         let denied = report
             .differences
@@ -297,10 +330,7 @@ impl Local<'_> {
                         .map(|entry| &entry.metadata),
                 )
                 .map_err(Error::RestoreTree)?;
-                if !installable(&report, preserved.is_some()) {
-                    return Err(Error::RestoreDifference(Box::new(report)));
-                }
-                report
+                require_installable(report, preserved.is_some())?
             } else {
                 adapter.verify_installed(scope, &repository, key, &destination, denied)?
             };
@@ -355,8 +385,8 @@ fn destination_empty(destination: &Path) -> Result<bool, Error> {
     }
 }
 
-fn installable(report: &Report, preserving: bool) -> bool {
-    report.matches_except_denied_devices()
+fn require_installable(report: Report, preserving: bool) -> Result<Report, Error> {
+    if report.matches_except_denied_devices()
         && (!preserving
             || report.differences.iter().all(|difference| {
                 !difference.path.is_root()
@@ -365,6 +395,11 @@ fn installable(report: &Report, preserving: bool) -> bool {
                         Field::PreservedRoot(_) | Field::ExtendedUnsupported { .. }
                     )
             }))
+    {
+        Ok(report)
+    } else {
+        Err(Error::RestoreDifference(Box::new(report)))
+    }
 }
 
 struct PreservedTarget {

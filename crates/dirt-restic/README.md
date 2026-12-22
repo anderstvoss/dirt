@@ -71,10 +71,13 @@ original embedded README bytes. The manifest also determines which xattrs
 are required. The `observations`
 section may contain observed account names and birth times.
 
-Restic restore requests `--sparse`, which can turn long zero runs into
-holes. The Linux materializer keeps the resulting extents on its copy
-fallback. Exact physical allocation and original hole boundaries are
-outside the manifest.
+Native download uses Restic `--sparse` for logical payload blobs. The
+shared materializer uses the captured `linux.data` map when present,
+independently of how Restic allocated the downloaded blob. It writes the
+recorded data ranges and checks the resulting logical map.
+`restore_capture_with_allocation` accepts `SparsePolicy::Dense` to write all
+bytes of mapped files and report the resulting allocation comparison.
+Legacy manifests leave allocation unspecified.
 
 ## Private namespaces and credentials
 

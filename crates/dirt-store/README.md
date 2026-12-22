@@ -18,8 +18,9 @@ after interruption. Conflicts leave the existing objects in place.
 published records and their sidecars independently of the metadata parts.
 File payloads are managed by the scanner spool and data backend.
 
-FIFO and device entries are stored as canonical filesystem metadata. The
-capture bundle carries any skipped socket paths in provenance.
+FIFO and device entries, root attributes and Linux logical sparse maps are
+stored as canonical filesystem metadata. The capture bundle carries any
+skipped socket paths and unavailable extent queries in provenance.
 See [issue #72](https://github.com/anderstvoss/dirt/issues/72).
 
 ## Installed objects

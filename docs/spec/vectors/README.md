@@ -48,9 +48,21 @@ storing the input literally would violate the repository's text-file checks.
 | attribute-payload-projection.txt | Content-tree input for attribute-payload.txt. |
 | attribute-order.txt | Criticality does not affect key order. |
 | attribute-order-projection.txt | Content-tree input for attribute-order.txt. |
+| attribute-linux-data.txt | A file with leading, internal and trailing holes and a second all-hole file. |
+| attribute-linux-data-projection.txt | Dense files with the same bytes and content-tree digest. |
 | observations-root-birth.txt | Root birth time sorting before a descendant. |
 
 Expected structured digests are indexed by filename in [digests/](digests/README.md).
+The historical Python checker there predates explicit root rows. To verify
+the current vectors independently, add this guard at the start of its
+`for entry in entries:` loop, before splitting the fields.
+
+```python
+                if entry.startswith(b"/ "):
+                    continue
+```
+
+Rejected inputs have codec errors and no structured digests.
 
 ## Rejected
 
@@ -59,7 +71,14 @@ Expected structured digests are indexed by filename in [digests/](digests/README
 | invalid/attribute-unsorted.txt | manifest | AttributeOrder | 2 | Key order ignores the critical marker. |
 | invalid/attribute-duplicate.txt | manifest | AttributeOrder | 2 | A key occurs twice. |
 | invalid/attribute-class.txt | manifest | InvalidAttribute | 2 | Critical reserved key lacks its marker. |
-| invalid/attribute-linux-data-reserved.txt | manifest | InvalidAttribute | 2 | The sparse-map value grammar is pending #81. |
+| invalid/attribute-linux-data-dense.txt | manifest | InvalidAttribute | 2 | Dense allocation is canonically represented by omitting the key. |
+| invalid/attribute-linux-data-adjacent.txt | manifest | InvalidAttribute | 2 | Adjacent ranges must be coalesced. |
+| invalid/attribute-linux-data-overlap.txt | manifest | InvalidAttribute | 2 | Ranges overlap. |
+| invalid/attribute-linux-data-unsorted.txt | manifest | InvalidAttribute | 2 | Offsets decrease. |
+| invalid/attribute-linux-data-leading-zero.txt | manifest | InvalidAttribute | 2 | Offset has a leading zero. |
+| invalid/attribute-linux-data-zero-length.txt | manifest | InvalidAttribute | 2 | Length is zero. |
+| invalid/attribute-linux-data-past-eof.txt | manifest | InvalidAttribute | 2 | End exceeds the file size. |
+| invalid/attribute-linux-data-overflow.txt | manifest | InvalidAttribute | 2 | End overflows unsigned 64-bit arithmetic. |
 | invalid/root-hardlink.txt | manifest | HardlinkOnNonRegularFile | 2 | The root cannot be a hardlink. |
 | invalid/root-late.txt | manifest | EntryOrder | 3 | The root row occurs after another entry. |
 | invalid/observations-root-late.txt | observations | EntryOrder | 6 | The root birth time must occur first. |

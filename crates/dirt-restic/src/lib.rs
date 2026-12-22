@@ -35,6 +35,7 @@ use dirt_core::{
     state::record_digest,
 };
 
+use dirt_backend::materialize::{Options as MaterializeOptions, SparsePolicy};
 use dirt_backend::{
     PayloadSpool,
     level2::{self, CheckedParts},
@@ -565,7 +566,14 @@ impl Repository {
             return Err(Error::Protocol("recovery README readback"));
         }
         if dirt_backend::materialize::check_compatibility(&checked).is_ok() {
-            let report = Self::materialize_download(complete, copy, &checked, &readback.0, false)?;
+            let report = Self::materialize_download(
+                complete,
+                copy,
+                &checked,
+                &readback.0,
+                false,
+                SparsePolicy::Preserve,
+            )?;
             if !report.matches_except_denied_devices() {
                 return Err(restore_error(complete, report));
             }
@@ -718,9 +726,10 @@ impl Repository {
         checked: &CheckedParts,
         root: &Path,
         durable: bool,
+        sparse: SparsePolicy,
     ) -> Result<Report, Error> {
         self.cli.restore_data(id, &root.join("native"))?;
-        Self::materialize_download(id, expected, checked, root, durable)
+        Self::materialize_download(id, expected, checked, root, durable, sparse)
     }
 
     fn materialize_download(
@@ -729,15 +738,20 @@ impl Repository {
         checked: &CheckedParts,
         root: &Path,
         durable: bool,
+        sparse: SparsePolicy,
     ) -> Result<Report, Error> {
         let native = root.join("native");
-        dirt_backend::materialize::materialize_verified(
+        dirt_backend::materialize::materialize_with_options(
             &native.join("meta"),
             &native.join("data"),
             &expected.record,
             checked,
             &root.join("data"),
             durable,
+            MaterializeOptions {
+                sparse,
+                ..MaterializeOptions::default()
+            },
         )
         .map_err(|error| match error {
             dirt_backend::materialize::Error::Objects(error) => layout_error(id, error),
@@ -871,17 +885,35 @@ impl Repository {
     /// Leaves the destination alone on corruption, unverified required metadata,
     /// when the capture is missing or the destination is occupied.
     pub fn restore_capture(&self, id: CaptureId, destination: &Path) -> ResultOf<Report> {
-        self.operation(|| self.restore(id, destination))
+        self.restore_capture_with_allocation(id, destination, SparsePolicy::Preserve)
     }
 
-    fn restore(&self, id: CaptureId, destination: &Path) -> Result<Report, Error> {
+    /// Restores with an explicit allocation policy for recorded sparse files.
+    ///
+    /// # Errors
+    /// Returns an error for an occupied destination or failed restore.
+    pub fn restore_capture_with_allocation(
+        &self,
+        id: CaptureId,
+        destination: &Path,
+        sparse: SparsePolicy,
+    ) -> ResultOf<Report> {
+        self.operation(|| self.restore(id, destination, sparse))
+    }
+
+    fn restore(
+        &self,
+        id: CaptureId,
+        destination: &Path,
+        sparse: SparsePolicy,
+    ) -> Result<Report, Error> {
         check_destination(destination)?;
         let destination = env::current_dir()?.join(destination);
         let parent = destination.parent().ok_or(Error::DestinationOccupied)?;
         let (snapshot, copy, parts) = self.checked_capture(id)?;
         dirt_backend::materialize::check_compatibility(&parts).map_err(Error::RestoreTree)?;
         let scratch = Scratch::new(parent)?;
-        let report = self.materialize(&snapshot, &copy, &parts, &scratch.0, false)?;
+        let report = self.materialize(&snapshot, &copy, &parts, &scratch.0, false, sparse)?;
         install_restore(&scratch.0, &destination, &snapshot, report)
     }
 

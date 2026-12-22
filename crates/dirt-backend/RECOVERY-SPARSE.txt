@@ -1,0 +1,48 @@
+def data_ranges(value, size):
+    check(size > 0, "linux.data on an empty file")
+    ranges = []
+    for item in value.split(b",") if value else ():
+        check(re.fullmatch(rb"(0|[1-9][0-9]*)\+[1-9][0-9]*", item), "invalid data range")
+        start, length = map(int, item.split(b"+"))
+        end = start + length
+        check(end <= size and (not ranges or ranges[-1][1] < start), "invalid data range bounds")
+        ranges.append((start, end))
+    check(ranges != [(0, size)], "dense linux.data")
+    return ranges
+
+
+def copy_sparse(source, target, ranges, size, name, token):
+    for start, end in ranges:
+        source.seek(start)
+        target.seek(start)
+        while start < end:
+            chunk = source.read(min(end - start, 65536))
+            check(chunk, "short data range")
+            target.write(chunk)
+            start += len(chunk)
+    target.truncate(size)
+    target.flush()
+    target.seek(0)
+    hasher = hashlib.sha256()
+    for chunk in iter(lambda: target.read(65536), b""):
+        hasher.update(chunk)
+    check(hasher.hexdigest() == token, "sparse map disagrees with the file bytes")
+
+    actual = []
+    offset = 0
+    while offset < size:
+        try:
+            start = os.lseek(target.fileno(), offset, os.SEEK_DATA)
+            end = os.lseek(target.fileno(), start, os.SEEK_HOLE)
+        except OSError as error:
+            if error.errno in (errno.EINVAL, errno.EOPNOTSUPP, errno.ENOSYS):
+                print(f"{name!r}: sparse allocation unverified", file=sys.stderr)
+                return
+            if error.errno == errno.ENXIO:
+                break
+            raise
+        check(offset <= start < end <= size, "invalid restored extent")
+        actual.append((start, end))
+        offset = end
+    if actual != ranges:
+        print(f"{name!r}: sparse allocation differs", file=sys.stderr)
