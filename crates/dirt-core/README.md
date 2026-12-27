@@ -22,5 +22,7 @@ See [issue #72](https://github.com/anderstvoss/dirt/issues/72).
 
 The v1 manifest supports an optional root row and ordered typed attributes.
 Both contribute to full-state identity. Content-tree identity projects them
-out. Reserved native keys and class markers are described in the encoding
-specification.
+out. Ancillary `linux.data` stores logical data ranges for nonempty Linux
+regular files with observed holes. The empty value represents an all-hole
+file. The encoding specification also defines reserved native keys and
+class markers.

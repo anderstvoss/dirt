@@ -60,9 +60,11 @@ publishing the record marker. Restore uses private sibling staging and installs
 through a no-replace rename. All file metadata comes from the filesystem
 bundle. FIFOs and devices appear only in that bundle. The restore continues
 after device creation returns `EPERM` and reports each denied path as
-`DeviceNotRestored` with `Verification::Partial`. The scanner's sparse
-extent map is outside the format. Git restore
-reconstructs sufficiently long all-zero runs as holes.
+`DeviceNotRestored` with `Verification::Partial`. The shared materializer
+uses `linux.data` to reconstruct and verify recorded logical holes.
+`restore_capture_with_allocation` accepts `SparsePolicy::Dense` to write all
+bytes of mapped files and return the resulting allocation comparison in
+filesystem fidelity. Legacy manifests leave allocation unspecified.
 
 ## Destinations and transfers
 

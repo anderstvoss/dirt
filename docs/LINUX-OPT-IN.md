@@ -34,7 +34,7 @@ driver records elapsed time alongside the exact pass count for each invocation.
 | `sparse_zero_runs_survive_blob_restore_and_materialization`, `scanner_store_publish_restore_and_rescan_agree` | Restic, ext4 scratch, sparse files and private namespaces. The scanner fixture also uses xattrs, hardlinks and ACLs. | Runner user on the ext4 loop mount. |
 | `restic_orphan_forget_requires_exact_authorization_and_preserves_other_data`, `restic_reported_incomplete_backup_stays_unpublished`, `publication_intent_alone_has_no_backend_objects_and_can_resume` | Restic, private namespaces, subprocess abort and ext4 scratch for local durability and restore staging. | Runner user. |
 | `device_denial_is_reported_by_restic_and_python_recovery` | Ordinary user without `CAP_MKNOD`, Restic and private namespaces. | The Rust and Python paths restore a FIFO and report the uncreated device. |
-| `restic_conformance_interruption_matrix`, `restic_conformance_round_trip_orphans_and_device_denial`, `restic_conformance_fidelity_report`, `git_and_restic_conformance_equivalence` | Ordinary user without `CAP_MKNOD`, Restic, Git, private namespaces and ext4 with xattrs. | Shared coordinator publication and restore phase matrix, catalogs and inventory, foreign-object preservation, journaled device denial, root preservation, typed attributes and matching Git/Restic restores. |
+| `restic_conformance_interruption_matrix`, `restic_conformance_round_trip_orphans_and_device_denial`, `restic_conformance_fidelity_report`, `git_and_restic_conformance_equivalence` | Ordinary user without `CAP_MKNOD`, Restic, Git, private namespaces and ext4 with xattrs. | Shared coordinator publication and restore phase matrix, catalogs and inventory, foreign-object preservation, journaled device denial, root preservation, typed attributes, exact sparse allocation and reported dense allocation through both Git and Restic. |
 | `real_same_device_bind_mount_is_refused` | Private user and mount namespaces and util-linux. | Runner user with a real bind mount inside the test namespace. |
 | `reports_all_unreadable_fields_and_accepts_only_predeclared_exclusions`, `permission_denied_state_is_typed` (soft skips) | Ordinary user so filesystem permission checks can fail. | Runner user with strict `ordinary` requirement. |
 | `xattrs_are_raw_and_never_follow_the_final_symlink`, `trailing_separator_cannot_redirect_no_follow_operations_to_a_directory` (soft skips) | Filesystem that accepts user xattrs. | Runner user on ext4 with strict `xattr` requirement. |
@@ -85,8 +85,9 @@ it exceeds the required shard budget. With the same strict environment, run
 cargo test --locked -p dirt-local tests::storage_peak::peak_storage_roles -- --ignored --exact --nocapture
 ```
 
-The fixture runs both adapters, including a direct Git transfer to a second
-local bare repository. The storage roles and VM observations are in the
+Set `DIRT_TEST_PEAK_SPARSE=1` to add a 64 MiB logical file with two
+4 KiB data runs to the same workload. The fixture runs both adapters,
+including a direct Git transfer to a second local bare repository. The storage roles and VM observations are in the
 [architecture](../ARCHITECTURE.md#local-storage-roles).
 
 On a machine with real root and the required capabilities, set

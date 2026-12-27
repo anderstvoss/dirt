@@ -3,13 +3,13 @@
 use std::{collections::BTreeSet, fs, io, os::unix::ffi::OsStrExt as _, path::Path};
 
 use dirt_core::{
-    attribute::Class,
+    attribute::{Class, linux_data},
     encoding::digest_parts,
     graph::CaptureRecord,
     manifest::{EntryKind, EntryMetadata, EntryPath, Manifest},
     provenance::Provenance,
 };
-use dirt_platform::{PlatformError, materialize};
+use dirt_platform::{PlatformError, materialize, sparse};
 
 use crate::{
     level2::{self, CheckedParts, blob_path, blobs, verify_payloads},
@@ -108,6 +108,23 @@ pub fn check_compatibility(checked: &CheckedParts) -> Result<(), Box<TreeFailure
     Ok(())
 }
 
+/// Allocation strategy for files with captured Linux data ranges.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SparsePolicy {
+    /// Recreate the captured logical holes.
+    #[default]
+    Preserve,
+    /// Write every byte and report the observed allocation against the map.
+    Dense,
+}
+
+/// Root metadata and allocation options for a private restore.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Options<'a> {
+    pub preserved_root: Option<&'a EntryMetadata>,
+    pub sparse: SparsePolicy,
+}
+
 /// Verifies the record and linked bundles from staged metadata, then restores
 /// and verifies the filesystem tree using the manifest as authority. The data
 /// directory must be disposable private staging. Each downloaded blob is
@@ -126,7 +143,7 @@ pub fn materialize_verified(
     materialize_verified_with_root(meta, data, record, checked, output, durable, None)
 }
 
-/// Materializes using an optionally preserved target root.
+/// Materializes with preserved sparse ranges and optional target root metadata.
 ///
 /// # Errors
 /// Returns a verification or filesystem error.
@@ -139,6 +156,33 @@ pub fn materialize_verified_with_root(
     durable: bool,
     preserved: Option<&EntryMetadata>,
 ) -> Result<Report, Error> {
+    materialize_with_options(
+        meta,
+        data,
+        record,
+        checked,
+        output,
+        durable,
+        Options {
+            preserved_root: preserved,
+            ..Options::default()
+        },
+    )
+}
+
+/// Materializes using the selected allocation and root metadata policies.
+///
+/// # Errors
+/// Returns a verification or filesystem error.
+pub fn materialize_with_options(
+    meta: &Path,
+    data: &Path,
+    record: &CaptureRecord,
+    checked: &CheckedParts,
+    output: &Path,
+    durable: bool,
+    options: Options<'_>,
+) -> Result<Report, Error> {
     level2::verify_downloaded_metadata(meta, record, checked)?;
     let manifest = &checked.metadata.manifest;
     verify_payloads(data, &blobs(manifest)?)?;
@@ -149,7 +193,7 @@ pub fn materialize_verified_with_root(
         Error::Tree(failure)
     })?;
     let mut report =
-        materialize_payload(data, manifest, output, durable, preserved).map_err(|error| {
+        materialize_payload(data, manifest, output, durable, options).map_err(|error| {
             Error::Tree(Box::new(TreeFailure::new(
                 output,
                 error,
@@ -203,7 +247,7 @@ fn materialize_payload(
     manifest: &Manifest,
     output: &Path,
     durable: bool,
-    preserved: Option<&EntryMetadata>,
+    options: Options<'_>,
 ) -> Result<Report, PlatformError> {
     let mut remaining = std::collections::HashMap::new();
     let mut linked = BTreeSet::new();
@@ -220,8 +264,12 @@ fn materialize_payload(
         }
     }
     let mut writable_shards = BTreeSet::new();
-    let outcome =
-        materialize::build_with_root(manifest, output, durable, preserved, |digest, path| {
+    let outcome = materialize::build_entries(
+        manifest,
+        output,
+        durable,
+        options.preserved_root,
+        |entry, digest, size, path| {
             let invalid = || PlatformError::Filesystem {
                 operation: "resolve verified payload",
                 path: path.to_owned(),
@@ -231,7 +279,15 @@ fn materialize_payload(
             let (_, hex) = digest_parts(&digest.0).map_err(|_| invalid())?;
             let source = blob_path(data, &hex).ok_or_else(invalid)?;
             let uses = remaining.get_mut(digest).ok_or_else(invalid)?;
-            dirt_platform::copy_payload(&source, path)?;
+            match linux_data(&entry.metadata.extended, size) {
+                Some(ranges) if options.sparse == SparsePolicy::Preserve => {
+                    sparse::write_ranges(&source, path, size, &ranges)?;
+                }
+                Some(_) => {
+                    sparse::write_ranges(&source, path, size, std::slice::from_ref(&(0..size)))?;
+                }
+                None => dirt_platform::copy_payload(&source, path)?,
+            }
             *uses -= 1;
             if *uses == 0 {
                 let shard = source.parent().ok_or_else(invalid)?;
@@ -249,9 +305,14 @@ fn materialize_payload(
                 remaining.remove(digest);
             }
             Ok(())
-        })?;
-    let mut report =
-        verify_tree::verify_fields_with_root(output, manifest, Some(&PlatformXattrs), preserved)?;
+        },
+    )?;
+    let mut report = verify_tree::verify_fields_with_root(
+        output,
+        manifest,
+        Some(&PlatformXattrs),
+        options.preserved_root,
+    )?;
     report.report_denied_devices(manifest, &outcome.denied_devices);
     for application in outcome.metadata_failures {
         match application.field {

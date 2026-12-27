@@ -548,25 +548,12 @@ fn copy_extents(
     };
     let length = u64::try_from(before.st_size)
         .map_err(|_| input_error(io::ErrorKind::InvalidData.into()))?;
-    let extents_error = |error: Errno| match error {
-        Errno::INVAL | Errno::OPNOTSUPP | Errno::NOSYS => PlatformError::SparseExtentsUnavailable {
-            path: source_path.to_owned(),
-            source: error.into(),
-        },
-        _ => input_error(error.into()),
-    };
     let mut position = 0;
     while position < length {
-        let data = match fs::seek(&*source, SeekFrom::Data(position)) {
-            Err(Errno::NXIO) => break,
-            result => result.map_err(extents_error)?,
+        let Some(extent) = crate::sparse::next_range(source, source_path, position, length)? else {
+            break;
         };
-        let hole = fs::seek(&*source, SeekFrom::Hole(data)).map_err(extents_error)?;
-        if data < position || hole <= data || hole > length {
-            return Err(PlatformError::ChangedEntry {
-                path: source_path.to_owned(),
-            });
-        }
+        let (data, hole) = (extent.start, extent.end);
         fs::seek(&*source, SeekFrom::Start(data)).map_err(|error| input_error(error.into()))?;
         fs::seek(&*destination, SeekFrom::Start(data))
             .map_err(|error| output_error(error.into()))?;

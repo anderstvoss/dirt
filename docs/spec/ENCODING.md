@@ -113,9 +113,8 @@ canonical file size and digest scalars. A hardlink group must agree on
 each attribute observed on more than one member, including its class.
 
 The registry assigns profiles, classes and value types. Registered class
-mismatches are codec errors. `linux.data` is ancillary on regular files
-and rejects all values until #81 defines its extent grammar. The reserved
-Windows keys are `win.attrs`, `!win.sd`, `!win.reparse` and the
+mismatches are codec errors. The Linux data map below is ancillary and
+inline. The reserved Windows keys are `win.attrs`, `!win.sd`, `!win.reparse` and the
 `!win.stream-NAME` family. The reserved macOS keys are `mac.finder`,
 `mac.flags` and `!mac.rsrc`. Stream and resource fork values are planned
 payload references. Reserved fields have no platform reader yet.
@@ -126,6 +125,24 @@ It reports unknown ancillary attributes as unverified, with the entry and
 key. An unsupported known ancillary value degrades filesystem fidelity.
 Referenced payloads must pass the same size and digest checks as file
 content regardless of key and class.
+
+### Linux logical data ranges
+
+On a nonempty regular file with observed holes, use `linux.data=OFF+LEN[,OFF+LEN...]`
+to list the logical data ranges. `OFF` and `LEN` are unsigned decimal
+64-bit integers with no leading zeros. Lengths must be positive. Offsets
+must increase, ranges must stay within the file size, and adjacent and
+overlapping ranges must be coalesced. All unlisted bytes are holes. The
+empty value `linux.data=` means the whole nonempty file was observed as
+a hole.
+
+Omit the token for a zero-length file or a single data range covering the
+whole file. Such a token would be noncanonical. Every member of a
+hardlink group must carry the same map or omit it together. An unsupported
+extent query omits the token and records `limit sparse-extent-layout` in
+provenance. Omission leaves allocation outside the manifest's verified
+scope. The field contains logical byte offsets only. It participates in
+full-state identity and is dropped from the content-tree projection.
 
 The Linux scanner rejects FIFOs and devices with a link count greater than
 one, including aliases outside the capture root. The manifest can express
@@ -248,7 +265,7 @@ and unknown fields, row types or detail tokens.
 | `limit change-notification-unavailable REASON` | `enospc`, `emfile`, `enomem` |
 | `limit live-detection-gaps` | |
 | `limit owner-names-unavailable` | |
-| `limit sparse-extent-layout` | |
+| `limit sparse-extent-layout` | A regular file could not expose its logical data and hole ranges. Older scanners may declare this limit unconditionally. |
 | `limit trusted-xattrs-may-be-hidden` | |
 | `limit unsaved-application-state` | |
 | `limit xattrs-unsupported PATH` | Manifest path order |

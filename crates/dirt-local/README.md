@@ -106,7 +106,9 @@ all destinations clear, it removes owned unpublished state through the
 relevant adapter's orphan cleanup and removes the local sealed objects.
 A durable cancellation phase prevents concurrent coordinator replay from
 publishing the discarded candidate. Local payload retention is the default
-for completed captures. A catalog rebuilt from verified records can still
+for completed captures. Remote-only capture, the pending-data contract
+and multi-destination thresholds are deferred to the 2/3 review. A catalog
+rebuilt from verified records can still
 list a historical capture when its file data is unavailable. `read_capture`
 requires and verifies that data.
 
@@ -143,8 +145,12 @@ absent sibling name. If a process dies between creating that directory and
 setting the marker, recovery can remove the empty reservation. It requires
 the marker before removing staging contents. A restore filesystem must
 support user xattrs, directory sync and the required rename operation.
-Both coordinator paths accept exact target-tree verification or typed
-device creation denials. Restore and moved-tree recovery return a
+Both coordinator paths verify the staged tree before installation.
+Reportable filesystem differences include denied devices and observed
+sparse allocation changes. The coordinator preserves captured sparse maps
+by default. `restore_with_allocation` accepts `SparsePolicy::Dense`
+independently of the chosen destination replacement policy. Restore and
+moved-tree recovery return a
 `FidelityReport` with repository integrity, byte fidelity, filesystem
 fidelity and acquisition coverage. An error exposes any restore fidelity
 evidence through `fidelity_report()`. If a Git pair is missing, recovery cancels the journaled staging
@@ -186,9 +192,11 @@ suite exercises the ordinary Git lane and the opt-in Restic lane. It covers
 per-destination status, record-only catalog recovery, missing pairs, protected
 orphan cleanup, independent datasets and exact Linux restore of the supported
 metadata. A mixed-backend case publishes one capture to both and checks both
-restores against the same manifest. The sparse fixture checks file bytes.
-Sparse extent fidelity is tracked in #81. Restic cases require a Restic
-0.20.0 binary, ext4 scratch outside the checkout and private Linux namespaces.
+restores against the same manifest. Sparse fixtures check exact bytes and
+allocation on ext4, legacy manifests, and path-specific filesystem
+degradation when callers select dense allocation. Restic cases require a
+Restic 0.20.0 binary, ext4 scratch outside the checkout and private Linux
+namespaces.
 
 ```sh
 cargo test --locked -p dirt-local

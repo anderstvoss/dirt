@@ -1,7 +1,8 @@
 # GUI concept reference
 
-> Historical visual reference, not a design decision. The GUI is roadmap
-> stage 5, after headless 1.0. Toolkit, layout and actions remain open.
+This historical visual reference predates the
+[#63 decision](https://github.com/anderstvoss/dirt/issues/63) to include a
+simple GUI in 1.0 alongside the CLI. Toolkit, layout and actions remain open.
 
 ![Static GUI concept](gui-concept.svg)
 

@@ -411,13 +411,33 @@ impl Repository {
         capture: CaptureId,
         destination: &Path,
     ) -> Result<Report, Error> {
+        self.restore_capture_with_allocation(
+            dataset,
+            capture,
+            destination,
+            dirt_backend::materialize::SparsePolicy::Preserve,
+        )
+    }
+
+    /// Restores with an explicit allocation policy for recorded sparse files.
+    ///
+    /// # Errors
+    /// Returns an error for an occupied destination or failed restore.
+    pub fn restore_capture_with_allocation(
+        &self,
+        dataset: DatasetId,
+        capture: CaptureId,
+        destination: &Path,
+        sparse: dirt_backend::materialize::SparsePolicy,
+    ) -> Result<Report, Error> {
         let destination = driver::absolute(destination)?;
         let parent = destination.parent().ok_or(Error::DestinationOccupied)?;
         if destination.symlink_metadata().is_ok() {
             return Err(Error::DestinationOccupied);
         }
         let stage = Scratch::new(parent)?;
-        let report = self.stage_restore(dataset, capture, &stage.0, || Ok(()))?;
+        let report =
+            self.stage_restore_with_allocation(dataset, capture, &stage.0, sparse, || Ok(()))?;
         durable::rename_new(&stage.0.join("data"), &destination)?;
         durable::sync_dir(parent)?;
         Ok(report)
@@ -436,16 +456,37 @@ impl Repository {
         stage: &Path,
         retrieved: impl FnOnce() -> io::Result<()>,
     ) -> Result<Report, Error> {
+        self.stage_restore_with_allocation(
+            dataset,
+            capture,
+            stage,
+            dirt_backend::materialize::SparsePolicy::Preserve,
+            retrieved,
+        )
+    }
+
+    fn stage_restore_with_allocation(
+        &self,
+        dataset: DatasetId,
+        capture: CaptureId,
+        stage: &Path,
+        sparse: dirt_backend::materialize::SparsePolicy,
+        retrieved: impl FnOnce() -> io::Result<()>,
+    ) -> Result<Report, Error> {
         self.check_restore_compatibility(refs::Key(dataset, capture))?;
         let (record, checked) = self.retrieve_restore(dataset, capture, &stage.join("native"))?;
         retrieved()?;
-        let report = dirt_backend::materialize::materialize_verified(
+        let report = dirt_backend::materialize::materialize_with_options(
             &stage.join("native/meta"),
             &stage.join("native/data"),
             &record,
             &checked,
             &stage.join("data"),
             true,
+            dirt_backend::materialize::Options {
+                sparse,
+                ..Default::default()
+            },
         )
         .map_err(|error| match error {
             dirt_backend::materialize::Error::Objects(error) => error.into(),

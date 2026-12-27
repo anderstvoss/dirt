@@ -3,7 +3,10 @@
 use std::{
     collections::HashSet,
     ffi::OsStr,
-    os::unix::{fs::symlink, net::UnixListener},
+    os::{
+        fd::AsRawFd as _,
+        unix::{fs::symlink, net::UnixListener},
+    },
     sync::{Condvar, Mutex},
     time::{Duration, Instant},
 };
@@ -12,6 +15,7 @@ use super::*;
 
 const MIB: u64 = 1024 * 1024;
 const PAYLOAD_BYTES: u64 = 256 * MIB;
+const SPARSE_BYTES: u64 = 64 * MIB;
 const PERIOD: Duration = Duration::from_millis(25);
 
 enum Role {
@@ -133,10 +137,15 @@ impl Peaks {
             time.as_secs_f64(),
             self.samples
         );
+        let payload_budget = if env::var_os("DIRT_TEST_PEAK_SPARSE").is_some() {
+            PAYLOAD_BYTES + SPARSE_BYTES
+        } else {
+            PAYLOAD_BYTES
+        };
         // Git can hold the outbound tree and two extractions of the complete
         // tree at once. Allow additional space for metadata and native temporaries.
         assert!(
-            self.combined_scratch <= 3 * PAYLOAD_BYTES + 32 * MIB,
+            self.combined_scratch <= 3 * payload_budget + 32 * MIB,
             "{name}"
         );
     }
@@ -206,11 +215,21 @@ fn fixture_tree(lab: &Lab) {
     for i in 0..4 {
         fixture_bytes(&mut seed, &source.join(format!("large-{i}")), 62 * MIB);
     }
+    if env::var_os("DIRT_TEST_PEAK_SPARSE").is_some() {
+        use std::os::unix::fs::FileExt as _;
+        let file = File::create(source.join("sparse")).unwrap();
+        file.set_len(SPARSE_BYTES).unwrap();
+        file.write_all_at(&[0x5a; 4096], 4 * MIB).unwrap();
+        file.write_all_at(&[0x6b; 4096], 48 * MIB).unwrap();
+        file.sync_all().unwrap();
+    }
     fs::hard_link(source.join("large-0"), source.join("hardlink-0")).unwrap();
     fs::hard_link(source.join("large-0"), source.join("hardlink-1")).unwrap();
     symlink("large-0", source.join("symlink")).unwrap();
     successful(Command::new("/usr/bin/mkfifo").arg(source.join("fifo")));
-    drop(UnixListener::bind(source.join("socket")).unwrap());
+    let source_fd = File::open(&source).unwrap();
+    let socket_path = format!("/proc/self/fd/{}/socket", source_fd.as_raw_fd());
+    drop(UnixListener::bind(socket_path).unwrap());
     for (name, kind, major, minor) in [
         ("char-device", "c", "1", "3"),
         ("block-device", "b", "7", "0"),

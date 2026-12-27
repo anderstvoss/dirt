@@ -38,6 +38,16 @@ pub fn has_special_files(manifest: &Manifest) -> bool {
 
 #[must_use]
 pub fn recovery_readme(manifest: &Manifest) -> &'static str {
+    static SPARSE_README: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    if manifest.entries().iter().any(|entry| {
+        entry
+            .metadata
+            .extended
+            .keys()
+            .any(|key| key.as_str() == dirt_core::attribute::LINUX_DATA)
+    }) {
+        return SPARSE_README.get_or_init(sparse_recovery_readme);
+    }
     if manifest.root().is_some()
         || manifest
             .entries()
@@ -50,6 +60,41 @@ pub fn recovery_readme(manifest: &Manifest) -> &'static str {
     } else {
         RESTIC_README
     }
+}
+
+// The original embedded script is part of existing native capture objects.
+fn sparse_recovery_readme() -> String {
+    const HELPERS: &str = include_str!("../RECOVERY-SPARSE.txt");
+    EXTENDED_METADATA_README
+        .replace("def entries(", &format!("{HELPERS}\n\ndef entries("))
+        .replace(
+            "                check(key != b\"linux.data\", \"reserved linux.data value\")",
+            r#"                if key == b"linux.data":
+                    check(kind == b"f" and separator == b"=", "invalid linux.data attribute")
+                    extended[key] = data_ranges(decoded(value), content[0])
+                    continue"#,
+        )
+        .replace(
+            "            print(f\"{name or b'/'!r}: ancillary attribute {key!r} unverified\", file=sys.stderr)",
+            r#"            if key != b"linux.data":
+                print(f"{name or b'/'!r}: ancillary attribute {key!r} unverified", file=sys.stderr)"#,
+        )
+        .replace(
+            "            for key, value in extended.items():",
+            r#"            sparse = extended.get(b"linux.data")
+            check(known.setdefault(None, sparse) == sparse, "hardlink sparse map mismatch")
+            for key, value in extended.items():"#,
+        )
+        .replace("for name, kind, content, fields, _ in items:", "for name, kind, content, fields, extended in items:")
+        .replace("with open(path, \"xb\") as target:", "with open(path, \"x+b\") as target:")
+        .replace(
+            "                        shutil.copyfileobj(source, target)",
+            r#"                        ranges = extended.get(b"linux.data")
+                        if ranges is None:
+                            shutil.copyfileobj(source, target)
+                        else:
+                            copy_sparse(source, target, ranges, size, name, token)"#,
+        )
 }
 
 #[derive(Debug)]

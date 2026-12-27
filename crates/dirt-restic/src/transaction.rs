@@ -345,7 +345,14 @@ impl Repository {
             dirt_backend::materialize::check_compatibility(&parts).map_err(Error::RestoreTree)?;
             self.cli.restore_data(&snapshot, &staging.join("native"))?;
             restored()?;
-            let report = Self::materialize_download(&snapshot, &copy, &parts, staging, true)?;
+            let report = Self::materialize_download(
+                &snapshot,
+                &copy,
+                &parts,
+                staging,
+                true,
+                super::SparsePolicy::Preserve,
+            )?;
             if !report.matches_except_denied_devices() {
                 return Err(restore_error(&snapshot, report));
             }

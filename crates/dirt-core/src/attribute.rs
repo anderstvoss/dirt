@@ -1,5 +1,7 @@
 //! Typed manifest attributes and the registry of assigned keys.
 
+use std::ops::Range;
+
 use crate::digest::ContentDigest;
 use crate::manifest::EntryKind;
 
@@ -13,6 +15,11 @@ impl AttributeKey {
     pub fn new(key: &str) -> Option<Self> {
         let (namespace, name) = key.split_once('.')?;
         (valid_component(namespace) && valid_component(name)).then(|| Self(key.to_owned()))
+    }
+
+    #[must_use]
+    pub fn linux_data() -> Self {
+        Self(LINUX_DATA.to_owned())
     }
 
     #[must_use]
@@ -77,7 +84,7 @@ pub struct Registration {
     pub value_type: ValueType,
     pub entry_kinds: EntryKinds,
     /// Reserved native attributes have no validator or reader implementation.
-    pub validator: Option<fn(&Value) -> bool>,
+    pub validator: Option<fn(&Value, &EntryKind) -> bool>,
 }
 
 impl Registration {
@@ -93,7 +100,7 @@ impl Registration {
                     (ValueType::Inline, Value::Inline(_))
                         | (ValueType::Payload, Value::Payload { .. })
                 );
-                valid_kind && valid_type && validate(&attribute.value)
+                valid_kind && valid_type && validate(&attribute.value, kind)
             })
     }
 }
@@ -114,14 +121,69 @@ const fn reserved(
     }
 }
 
+pub const LINUX_DATA: &str = "linux.data";
+
+/// Parses the canonical data ranges of a nonempty file with observed holes.
+#[must_use]
+pub fn parse_linux_data(value: &[u8], size: u64) -> Option<Vec<Range<u64>>> {
+    if size == 0 {
+        return None;
+    }
+    if value.is_empty() {
+        return Some(Vec::new());
+    }
+    let decimal = |scalar: &[u8]| {
+        if scalar.is_empty()
+            || (scalar.len() > 1 && scalar[0] == b'0')
+            || !scalar.iter().all(u8::is_ascii_digit)
+        {
+            return None;
+        }
+        std::str::from_utf8(scalar).ok()?.parse::<u64>().ok()
+    };
+    let mut ranges = Vec::<Range<u64>>::new();
+    for range in value.split(|byte| *byte == b',') {
+        let split = range.iter().position(|byte| *byte == b'+')?;
+        let start = decimal(&range[..split])?;
+        let length = decimal(&range[split + 1..])?;
+        let end = start.checked_add(length)?;
+        if length == 0 || end > size || ranges.last().is_some_and(|prior| prior.end >= start) {
+            return None;
+        }
+        ranges.push(start..end);
+    }
+    if ranges.len() == 1 && ranges[0] == (0..size) {
+        return None;
+    }
+    Some(ranges)
+}
+
+/// Returns the recorded logical data ranges, including an empty all-hole map.
+#[must_use]
+pub fn linux_data(
+    attributes: &std::collections::BTreeMap<AttributeKey, Attribute>,
+    size: u64,
+) -> Option<Vec<Range<u64>>> {
+    let key = AttributeKey::linux_data();
+    let Value::Inline(value) = &attributes.get(&key)?.value else {
+        return None;
+    };
+    parse_linux_data(value, size)
+}
+
+fn validate_linux_data(value: &Value, kind: &EntryKind) -> bool {
+    matches!((value, kind), (Value::Inline(value), EntryKind::RegularFile { size, .. })
+        if parse_linux_data(value, *size).is_some())
+}
+
 pub static REGISTRY: &[Registration] = &[
     Registration {
-        key: "linux.data",
+        key: LINUX_DATA,
         profile: "linux",
         class: Class::Ancillary,
         value_type: ValueType::Inline,
         entry_kinds: EntryKinds::RegularFile,
-        validator: Some(|_| false), // #81 assigns the extent grammar.
+        validator: Some(validate_linux_data),
     },
     reserved("win.sd", "win", Class::Critical, ValueType::Inline),
     reserved("win.attrs", "win", Class::Ancillary, ValueType::Inline),

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Capture observed Linux sparse ranges as ancillary `linux.data` metadata. Default Git, Restic and coordinator restores recreate and verify holes, and callers can explicitly request dense allocation. The fidelity report names allocation differences or unavailable verification independently of byte fidelity.
+
 - Capture Linux root directory attributes and birth time. Add typed v1 manifest attributes with shared verification of referenced payloads, compatibility checks and an explicit policy to preserve an empty destination root.
 
 - Move level-2 object layout and restore assembly into dirt-backend and release temporary payloads earlier. Git, Restic and coordinator restores report repository integrity, byte fidelity, filesystem fidelity and declared acquisition coverage independently.
@@ -25,7 +27,7 @@
 - Estimate staging size up front, enforce space per new blob, and reuse duplicates even when staging space is low.
 - Scan Linux trees through pinned descriptors, retry detected mutations under one capture ID, and report exclusions, limits and unreadable fields.
 - Spool SHA-256 payloads during the scanner's read and publish Restic level-2 captures from the verified spool.
-- Require the UTC `captured` timestamp at full available precision in the still-unfrozen v1 capture record. The record digest now covers the acquisition start time.
+- Require the UTC `captured` timestamp at full available precision in the still-unfrozen v1 capture record. The record digest covers the recorded timestamp. The coordinator preserves the reservation time across retries and records acquisition times separately.
 - Generate random UUIDv4 capture IDs ([issue #51, decision 13](https://github.com/anderstvoss/dirt/issues/51#decisions-owner-2026-12-10)).
 - Reapply manifest mode bits safely after a successful ownership change on Linux.
 - Add the Linux platform crate for OS randomness, owner name observations, birth time and raw xattrs.

@@ -53,7 +53,16 @@ trait Backend {
         path: &Path,
     ) -> Result<Report, Error>;
 
-    fn restore_native(&self, record: &CaptureRecord, path: &Path) -> Result<Report, Box<Report>>;
+    fn restore_native(&self, record: &CaptureRecord, path: &Path) -> Result<Report, Box<Report>> {
+        self.restore_native_with_allocation(record, path, SparsePolicy::Preserve)
+    }
+
+    fn restore_native_with_allocation(
+        &self,
+        record: &CaptureRecord,
+        path: &Path,
+        policy: SparsePolicy,
+    ) -> Result<Report, Box<Report>>;
     fn damage_blob(&self, lab: &Lab, publication: &Publication, payload: &[u8]);
 
     fn native_pair(&self, local: &Local<'_>, record: &CaptureRecord) -> NativePair;
@@ -175,8 +184,13 @@ impl Backend for dirt_git::Repository {
         )
     }
 
-    fn restore_native(&self, record: &CaptureRecord, path: &Path) -> Result<Report, Box<Report>> {
-        self.restore_capture(record.dataset(), record.id(), path)
+    fn restore_native_with_allocation(
+        &self,
+        record: &CaptureRecord,
+        path: &Path,
+        policy: SparsePolicy,
+    ) -> Result<Report, Box<Report>> {
+        self.restore_capture_with_allocation(record.dataset(), record.id(), path, policy)
             .map_err(|error| Box::new(error.fidelity_report()))
     }
 
@@ -288,8 +302,13 @@ impl Backend for Repository {
         )
     }
 
-    fn restore_native(&self, record: &CaptureRecord, path: &Path) -> Result<Report, Box<Report>> {
-        self.restore_capture(record.id(), path)
+    fn restore_native_with_allocation(
+        &self,
+        record: &CaptureRecord,
+        path: &Path,
+        policy: SparsePolicy,
+    ) -> Result<Report, Box<Report>> {
+        self.restore_capture_with_allocation(record.id(), path, policy)
             .map(|operation| operation.value)
             .map_err(|error| Box::new(error.fidelity_report()))
     }
@@ -1126,6 +1145,155 @@ fn attribute_schema(
     assert!(!output.exists());
 }
 
+pub(super) fn sparse_source(lab: &Lab) -> Vec<u8> {
+    use std::os::unix::fs::FileExt as _;
+    let source = lab.0.join("source");
+    let size = 64 * 1024;
+    let sparse = File::create(source.join("sparse")).unwrap();
+    sparse.set_len(size).unwrap();
+    sparse.write_all_at(b"first", 8 * 1024).unwrap();
+    // Preserve the second data range even though all its bytes are zero.
+    sparse.write_all_at(&[0; 4096], 32 * 1024).unwrap();
+    sparse.sync_all().unwrap();
+    fs::hard_link(source.join("sparse"), source.join("sparse-alias")).unwrap();
+    fs::read(source.join("sparse")).unwrap()
+}
+
+fn sparse_fidelity(fixture: &Fixture) {
+    let lab = Lab::new();
+    let backend = (fixture.init)(&lab);
+    let local = open(&lab, [(destination(), backend.as_ref())]);
+    let publish = || {
+        let record = lab.capture(&local);
+        local
+            .publish_to(record.id(), destination(), &OsRandom)
+            .unwrap();
+        record
+    };
+    let legacy = publish();
+    let legacy_tree = local
+        .catalog_storage
+        .store()
+        .get_capture(legacy.id())
+        .unwrap();
+    assert!(
+        legacy_tree
+            .metadata
+            .manifest
+            .entries()
+            .iter()
+            .all(|entry| entry.metadata.extended.is_empty())
+    );
+    let legacy_output = lab.0.join("legacy");
+    assert_exact_tree(&backend.restore_native(&legacy, &legacy_output).unwrap());
+    assert_eq!(
+        fs::read(legacy_output.join("file")).unwrap(),
+        fs::read(lab.0.join("source/file")).unwrap()
+    );
+
+    let expected_bytes = sparse_source(&lab);
+    let record = publish();
+    let capture = local
+        .catalog_storage
+        .store()
+        .get_capture(record.id())
+        .unwrap();
+    let manifest_entry = capture
+        .metadata
+        .manifest
+        .entries()
+        .iter()
+        .find(|entry| entry.path == coverage_path(b"sparse"))
+        .unwrap();
+    let size = expected_bytes.len() as u64;
+    let expected_ranges =
+        dirt_core::attribute::linux_data(&manifest_entry.metadata.extended, size).unwrap();
+    assert_eq!(expected_ranges, vec![8192..12288, 32768..36864]);
+
+    for (case, policy) in [
+        ("sparse", SparsePolicy::Preserve),
+        ("dense", SparsePolicy::Dense),
+    ] {
+        let native = lab.0.join(format!("{case}-native"));
+        let coordinated = lab.0.join(format!("{case}-coordinator"));
+        for (output, report) in [
+            (
+                &native,
+                backend
+                    .restore_native_with_allocation(&record, &native, policy)
+                    .unwrap(),
+            ),
+            (
+                &coordinated,
+                local
+                    .restore_with_allocation(
+                        record.dataset(),
+                        record.id(),
+                        destination(),
+                        &coordinated,
+                        RestorePolicy::NoReplace,
+                        policy,
+                        &OsRandom,
+                    )
+                    .unwrap(),
+            ),
+        ] {
+            assert_sparse_restore(output, &report, policy, &expected_bytes, &expected_ranges);
+        }
+    }
+    local
+        .verify_repository_capture(destination(), record.dataset(), record.id())
+        .unwrap();
+    assert_eq!(
+        local
+            .catalog_storage
+            .store()
+            .get_capture(record.id())
+            .unwrap()
+            .filesystem,
+        capture.filesystem
+    );
+}
+
+fn assert_sparse_restore(
+    output: &Path,
+    report: &Report,
+    policy: SparsePolicy,
+    expected_bytes: &[u8],
+    expected_ranges: &[std::ops::Range<u64>],
+) {
+    let size = expected_bytes.len() as u64;
+    let restored = output.join("sparse");
+    let alias = output.join("sparse-alias");
+    assert_eq!(fs::read(&restored).unwrap(), expected_bytes);
+    assert_eq!(
+        fs::metadata(&restored).unwrap().ino(),
+        fs::metadata(alias).unwrap().ino()
+    );
+    let observed = dirt_platform::sparse::data_ranges_at(&restored, size)
+        .unwrap()
+        .unwrap();
+    if policy == SparsePolicy::Preserve {
+        assert_eq!(observed, expected_ranges);
+        assert_exact_tree(report);
+    } else {
+        assert_eq!(observed.as_slice(), std::slice::from_ref(&(0..size)));
+        assert_eq!(report.repository_integrity, Fidelity::Exact);
+        assert_eq!(report.byte_fidelity(), Fidelity::Exact);
+        let Fidelity::Degraded(issues) = report.filesystem_fidelity() else {
+            panic!("{report:?}")
+        };
+        for path in [b"sparse".as_slice(), b"sparse-alias"] {
+            assert!(
+                issues
+                    .iter()
+                    .any(|issue| matches!(issue, TreeIssue::Entry(diff)
+                if diff.path == coverage_path(path) && diff.field == Field::SparseAllocation))
+            );
+        }
+    }
+}
+
 fn assert_exact_tree(report: &Report) {
     assert_eq!(report.repository_integrity, Fidelity::Exact);
     assert_eq!(report.byte_fidelity(), Fidelity::Exact);
@@ -1616,6 +1784,7 @@ fn interruption_matrix(fixture: &Fixture) {
     let backend = (fixture.init)(&lab);
     let local = open(&lab, [(destination(), backend.as_ref())]);
     publish_matrix(fixture, &lab, backend.as_ref(), &local);
+    sparse_source(&lab);
     restore_matrix(fixture, &lab, &local);
     backend.verify_index(&lab, &local);
     sealed_capture_replays_after_source_change(fixture);
@@ -1654,6 +1823,7 @@ fn git_conformance_fidelity_report() {
     fidelity_round_trips(&GIT);
     fidelity_integrity_failure(&GIT);
     metadata_schema(&GIT);
+    sparse_fidelity(&GIT);
 }
 
 #[test]
@@ -1662,6 +1832,7 @@ fn restic_conformance_fidelity_report() {
     fidelity_round_trips(&RESTIC);
     fidelity_integrity_failure(&RESTIC);
     metadata_schema(&RESTIC);
+    sparse_fidelity(&RESTIC);
 }
 
 #[test]

@@ -298,6 +298,7 @@ fn capture_crash_matrix_and_stable_retry() {
     }
     for &(point, committed) in CAPTURE_INTERRUPTION_POINTS {
         let lab = Lab::new();
+        conformance::sparse_source(&lab);
         lab.crash("capture", point);
         let op = interrupted_capture(&lab);
         let Intent::Capture { start, .. } = op.intent else {
@@ -319,6 +320,19 @@ fn capture_crash_matrix_and_stable_retry() {
             usize::from(committed),
             "{point}"
         );
+        if committed {
+            let capture = local
+                .catalog_storage
+                .store()
+                .get_capture(start.id())
+                .unwrap();
+            assert!(capture.metadata.manifest.entries().iter().any(|entry| {
+                entry
+                    .metadata
+                    .extended
+                    .contains_key(&dirt_core::attribute::AttributeKey::linux_data())
+            }));
+        }
         lab.assert_work_empty();
         if !committed {
             let rolled_back = local.find(op.id).unwrap();

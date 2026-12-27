@@ -171,6 +171,31 @@ pub fn build_with_root(
     preserved: Option<&EntryMetadata>,
     mut write_payload: impl FnMut(&ContentDigest, &Path) -> Result<(), PlatformError>,
 ) -> Result<Outcome, PlatformError> {
+    build_entries(
+        manifest,
+        destination,
+        durable,
+        preserved,
+        |_, digest, _, path| write_payload(digest, path),
+    )
+}
+
+/// Builds a private tree with a writer that can inspect each payload's entry.
+///
+/// # Errors
+/// Returns creation, payload writer and durability failures.
+pub fn build_entries(
+    manifest: &Manifest,
+    destination: &Path,
+    durable: bool,
+    preserved: Option<&EntryMetadata>,
+    mut write_payload: impl FnMut(
+        &dirt_core::manifest::Entry,
+        &ContentDigest,
+        u64,
+        &Path,
+    ) -> Result<(), PlatformError>,
+) -> Result<Outcome, PlatformError> {
     let mkdir = |path: &Path| {
         fs::DirBuilder::new()
             .mode(0o700)
@@ -208,7 +233,7 @@ pub fn build_with_root(
                         .open(&local)
                         .map_err(error)?;
                 } else {
-                    write_payload(digest, &local)?;
+                    write_payload(entry, digest, *size, &local)?;
                 }
                 if let Some(std::collections::btree_map::Entry::Vacant(group)) = link {
                     group.insert((local, entry.metadata.clone()));

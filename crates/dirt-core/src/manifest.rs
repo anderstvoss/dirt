@@ -365,10 +365,15 @@ impl ManifestBuilder {
                 let EntryKind::RegularFile { size, digest } = &entry.kind else {
                     return Err(ManifestError::HardlinkOnNonRegularFile(path.clone()));
                 };
-                let (first, first_size, first_digest, metadata) = hardlinks
+                let sparse = entry
+                    .metadata
+                    .extended
+                    .iter()
+                    .find(|(key, _)| key.as_str() == crate::attribute::LINUX_DATA);
+                let (first, first_size, first_digest, first_sparse, metadata) = hardlinks
                     .entry(group)
-                    .or_insert_with(|| (path, size, digest, HardlinkMetadata::default()));
-                if (size, digest) != (*first_size, *first_digest) {
+                    .or_insert_with(|| (path, size, digest, sparse, HardlinkMetadata::default()));
+                if (size, digest, sparse) != (*first_size, *first_digest, *first_sparse) {
                     return Err(ManifestError::InconsistentHardlinkGroup {
                         first: (*first).clone(),
                         other: path.clone(),

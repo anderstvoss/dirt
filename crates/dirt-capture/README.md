@@ -24,8 +24,8 @@ metadata inventory supplies a space estimate and the expected bindings.
 For regular files it compares device, inode, mount, size, mtime, ctime, mode
 and owner before opening, around streaming on the readable descriptor, and
 against the parent entry. It rechecks directory membership and then makes
-a whole-tree metadata pass. The root contributes to change detection and
-is implicit in the v1 manifest. Raw names and link targets round-trip.
+a whole-tree metadata pass. The pinned root also supplies an explicit
+manifest row by default. Raw names and link targets round-trip.
 Hardlink groups use the first captured path in raw component order as their
 key, so restoring to new inode numbers preserves the full-state digest.
 
@@ -39,9 +39,9 @@ records FIFO and device metadata through pinned handles and rejects those
 kinds when their link count exceeds one. It inventories Unix socket bindings
 for change detection and records each skipped path in capture provenance.
 Unknown entry kinds and unreadable required fields fail with per-path details.
-See [issue #72](https://github.com/anderstvoss/dirt/issues/72) for socket support.
-Unsupported
-xattrs and potentially hidden `trusted.*` attributes are reported as limits.
+Unsupported descendant xattrs and potentially hidden `trusted.*` attributes
+are reported as limits. Socket restore remains open on
+[#72](https://github.com/anderstvoss/dirt/issues/72).
 
 Local inotify events supplement stamps because Linux can assign the same
 ctime to multiple writes in one filesystem clock tick. Watches are installed
@@ -50,9 +50,15 @@ on included directories and multiply linked entries. If the kernel returns
 the provider records the typed limit, releases the watches and continues
 with metadata checks. Event queue overflow makes an attempt unstable.
 Inotify can miss writes through existing mappings and changes made remotely. The checks also have an interval before each watch
-is installed. A readable open file can be captured. Unsaved process memory,
-an atomic cross-file generation and exact sparse extent layout are outside
-the guarantee.
+is installed. A readable open file can be captured. Unsaved process memory
+and atomic cross-file generations are outside the guarantee.
+
+The Linux provider queries `SEEK_DATA` and `SEEK_HOLE` on the readable
+descriptor before streaming. The same stamp and mutation checks cover the
+map and bytes. Hardlink members share the observed map. The scanner emits
+`linux.data` only for a nonempty file with observed holes. If the filesystem
+rejects the query as unsupported, the scanner omits the map and declares
+`limit sparse-extent-layout`.
 
 Birth times and user and group names are optional observations. The Linux
 provider uses descriptor-based `statx` and resolves only IDs present in the
@@ -75,19 +81,18 @@ Nonempty files are hashed and written in the same bounded-buffer read.
 All-zero chunks can become holes in the spool. A payload is stored once
 per digest and shared by its hardlink group. Empty files have the empty
 SHA-256 digest and need no blob. Keep the spool alive and private while
-backends consume it. The Restic adapter verifies the staged blobs before
-backup and again after readback.
+backends consume it. Both adapters verify the staged blobs and native
+readback against the logical objects.
 
 `Scanned::metadata` returns the record and both metadata parts for local
-storage or Restic publication. The record keeps the capture reservation time
+storage or native publication. The record keeps the capture reservation time
 and full-state digest. The `filesystem` part contains the manifest and
 observations. The `capture` part stores provenance with the successful
 attempt's start and end, the number of attempts for that acquisition, declared exclusions and the
 successful attempt's limits. Paths in provenance are capture-relative.
 
 The in-memory report includes overall and per-attempt intervals, detected
-changes, staging estimates and failures. The local store holds metadata and
-Restic also holds and verifies the file payloads.
+changes, staging estimates and failures. The coordinator installs the accepted metadata, seal and payloads before publication.
 
 The Linux scanner reads root metadata from the pinned source inode and records
 the optional root birth time as an observation at `/`. The root row includes

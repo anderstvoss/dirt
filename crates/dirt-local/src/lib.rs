@@ -12,7 +12,7 @@ mod seal;
 mod staging;
 mod transfer;
 pub use placement::CapturePlacement;
-pub use transfer::RestorePolicy;
+pub use transfer::{RestorePolicy, SparsePolicy};
 
 use std::{
     collections::BTreeMap,
